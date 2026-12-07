@@ -2720,188 +2720,9 @@
       ]
     },
     {
-      "name": "xmqtt_client_inbox",
-      "system": "client",
-      "description": "Same closed-loop local QoS1 echo workload through a shared Inbox. Includes Client and peer costs, extra Inbox gate, observer, window32/payload32; not fixed-arrival tail latency or broker/native deployment qualification.",
-      "benchmarks": [
-        {
-          "name": "xmqtt_inbox_5",
-          "source": "extlibs/xmqtt/bench/bench_client_inbox.c",
-          "suite": "xmqtt_client_inbox,time",
-          "inputs": [
-            "extlibs/xmqtt/examples/common/client_peer.h",
-            "extlibs/xmqtt/bench/bench_client_receive.c"
-          ],
-          "args": [
-            "20000",
-            "5",
-            "32",
-            "0"
-          ],
-          "smoke_args": [
-            "128",
-            "5",
-            "8",
-            "0"
-          ],
-          "metrics": {
-            "exchanges_per_sec": {
-              "direction": "higher",
-              "unit": "publish/s"
-            },
-            "latency_p50_us": {
-              "direction": "lower",
-              "unit": "us"
-            },
-            "latency_p99_us": {
-              "direction": "lower",
-              "unit": "us"
-            },
-            "latency_max_us": {
-              "direction": "lower",
-              "unit": "us"
-            }
-          }
-        },
-        {
-          "name": "xmqtt_inbox_4",
-          "source": "extlibs/xmqtt/bench/bench_client_inbox.c",
-          "suite": "xmqtt_client_inbox,time",
-          "inputs": [
-            "extlibs/xmqtt/examples/common/client_peer.h",
-            "extlibs/xmqtt/bench/bench_client_receive.c"
-          ],
-          "args": [
-            "20000",
-            "4",
-            "32",
-            "0"
-          ],
-          "smoke_args": [
-            "128",
-            "4",
-            "8",
-            "0"
-          ],
-          "metrics": {
-            "exchanges_per_sec": {
-              "direction": "higher",
-              "unit": "publish/s"
-            },
-            "latency_p50_us": {
-              "direction": "lower",
-              "unit": "us"
-            },
-            "latency_p99_us": {
-              "direction": "lower",
-              "unit": "us"
-            },
-            "latency_max_us": {
-              "direction": "lower",
-              "unit": "us"
-            }
-          }
-        },
-        {
-          "name": "xmqtt_inbox_5_alloc",
-          "source": "extlibs/xmqtt/bench/bench_client_inbox.c",
-          "suite": "xmqtt_client_inbox,time,memory_stats",
-          "inputs": [
-            "extlibs/xmqtt/examples/common/client_peer.h",
-            "extlibs/xmqtt/bench/bench_client_receive.c"
-          ],
-          "args": [
-            "20000",
-            "5",
-            "32",
-            "1"
-          ],
-          "smoke_args": [
-            "128",
-            "5",
-            "8",
-            "1"
-          ],
-          "metrics": {
-            "exchanges_per_sec": {
-              "direction": "higher",
-              "unit": "publish/s"
-            },
-            "latency_p50_us": {
-              "direction": "lower",
-              "unit": "us"
-            },
-            "latency_p99_us": {
-              "direction": "lower",
-              "unit": "us"
-            },
-            "latency_max_us": {
-              "direction": "lower",
-              "unit": "us"
-            },
-            "heap_blocks_per_exchange": {
-              "direction": "lower",
-              "unit": "blocks/publish"
-            },
-            "heap_bytes_per_exchange": {
-              "direction": "lower",
-              "unit": "bytes/publish"
-            }
-          }
-        },
-        {
-          "name": "xmqtt_inbox_4_alloc",
-          "source": "extlibs/xmqtt/bench/bench_client_inbox.c",
-          "suite": "xmqtt_client_inbox,time,memory_stats",
-          "inputs": [
-            "extlibs/xmqtt/examples/common/client_peer.h",
-            "extlibs/xmqtt/bench/bench_client_receive.c"
-          ],
-          "args": [
-            "20000",
-            "4",
-            "32",
-            "1"
-          ],
-          "smoke_args": [
-            "128",
-            "4",
-            "8",
-            "1"
-          ],
-          "metrics": {
-            "exchanges_per_sec": {
-              "direction": "higher",
-              "unit": "publish/s"
-            },
-            "latency_p50_us": {
-              "direction": "lower",
-              "unit": "us"
-            },
-            "latency_p99_us": {
-              "direction": "lower",
-              "unit": "us"
-            },
-            "latency_max_us": {
-              "direction": "lower",
-              "unit": "us"
-            },
-            "heap_blocks_per_exchange": {
-              "direction": "lower",
-              "unit": "blocks/publish"
-            },
-            "heap_bytes_per_exchange": {
-              "direction": "lower",
-              "unit": "bytes/publish"
-            }
-          }
-        }
-      ]
-    },
-    {
       "name": "xmqtt_client_session",
       "system": "client",
-      "description": "Same closed-loop local QoS1 echo workload through a shared Inbox. Includes Client and peer costs, extra Inbox gate, observer, window32/payload32; not fixed-arrival tail latency or broker/native deployment qualification.",
+      "description": "Closed-loop QoS 1 echo through a Session and the connection-local receive queue. The peer takes each owned message.",
       "benchmarks": [
         {
           "name": "xmqtt_client_session_5",
@@ -4173,7 +3994,7 @@
     {
       "name": "xmqtt_reconnect_ws",
       "system": "client",
-      "description": "Same native URI/HTTP WS/WSS QoS1 workload: manual Session, one batch lease, per-call leases; no fixture Notify/initial message; no production or controlled acceptance",
+      "description": "Same native URI/HTTP WS/WSS QoS1 workload: manual Session, one batch lease, per-call leases, connection-local queues and no fixture Notify/initial message; no production or controlled acceptance",
       "benchmarks": [
         {
           "name": "ws_manual",
@@ -5306,13 +5127,16 @@
     {
       "name": "xmqtt_store_capacity",
       "system": "session",
-      "description": "Fixed scheduled arrivals into a native typed store, with disabled maintenance or foreground transaction-cap rotation",
+      "description": "Fixed scheduled arrivals into a native typed store, with disabled maintenance or APP-scheduled rotation at the transaction cap",
       "benchmarks": [
         {
           "name": "native_mqtt5_off",
           "source": "extlibs/xmqtt/bench/bench_store_capacity.c",
           "suite": "xmqtt_store_compact_online_tests",
           "inputs": [
+            "extlibs/xmqtt/examples/common/journal_files.h",
+            "extlibs/xmqtt/examples/common/journal_slot.h",
+            "extlibs/xmqtt/examples/common/store_compact_online.h",
             "dev/bench/bench_common.h"
           ],
           "args": [
@@ -5410,6 +5234,9 @@
           "source": "extlibs/xmqtt/bench/bench_store_capacity.c",
           "suite": "xmqtt_store_compact_online_tests",
           "inputs": [
+            "extlibs/xmqtt/examples/common/journal_files.h",
+            "extlibs/xmqtt/examples/common/journal_slot.h",
+            "extlibs/xmqtt/examples/common/store_compact_online.h",
             "dev/bench/bench_common.h"
           ],
           "args": [
@@ -5507,6 +5334,9 @@
           "source": "extlibs/xmqtt/bench/bench_store_capacity.c",
           "suite": "xmqtt_store_compact_online_tests",
           "inputs": [
+            "extlibs/xmqtt/examples/common/journal_files.h",
+            "extlibs/xmqtt/examples/common/journal_slot.h",
+            "extlibs/xmqtt/examples/common/store_compact_online.h",
             "dev/bench/bench_common.h"
           ],
           "args": [
@@ -5604,6 +5434,9 @@
           "source": "extlibs/xmqtt/bench/bench_store_capacity.c",
           "suite": "xmqtt_store_compact_online_tests",
           "inputs": [
+            "extlibs/xmqtt/examples/common/journal_files.h",
+            "extlibs/xmqtt/examples/common/journal_slot.h",
+            "extlibs/xmqtt/examples/common/store_compact_online.h",
             "dev/bench/bench_common.h"
           ],
           "args": [
@@ -5835,6 +5668,817 @@
             "xrt_requested_blocks_per_ping": {
               "direction": "lower",
               "unit": "blocks/ping"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "xmqtt_server_routes",
+      "system": "server",
+      "description": "One TCP publisher sends a 128-byte QoS 0 payload to exact-topic subscribers on two XRT workers.",
+      "benchmarks": [
+        {
+          "name": "xmqtt_server_route_1",
+          "source": "extlibs/xmqtt/bench/bench_server.c",
+          "suite": "xmqtt_server,memory_stats",
+          "args": [
+            "1",
+            "10000",
+            "2",
+            "route"
+          ],
+          "smoke_args": [
+            "1",
+            "8",
+            "2",
+            "route"
+          ],
+          "metrics": {
+            "deliveries_per_sec": {
+              "direction": "higher",
+              "unit": "deliveries/s"
+            },
+            "delivery_p50_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p99_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p999_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "xrt_requested_blocks_per_delivery": {
+              "direction": "lower",
+              "unit": "blocks/delivery"
+            }
+          }
+        },
+        {
+          "name": "xmqtt_server_route_64",
+          "source": "extlibs/xmqtt/bench/bench_server.c",
+          "suite": "xmqtt_server,memory_stats",
+          "args": [
+            "64",
+            "512",
+            "2",
+            "route"
+          ],
+          "smoke_args": [
+            "64",
+            "8",
+            "2",
+            "route"
+          ],
+          "metrics": {
+            "deliveries_per_sec": {
+              "direction": "higher",
+              "unit": "deliveries/s"
+            },
+            "delivery_p50_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p99_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p999_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "xrt_requested_blocks_per_delivery": {
+              "direction": "lower",
+              "unit": "blocks/delivery"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "xmqtt_server_wildcards",
+      "system": "server",
+      "description": "One TCP publisher sends 128-byte QoS 0 payloads to 64 subscribers with overlapping exact and root wildcard filters on two XRT workers.",
+      "benchmarks": [
+        {
+          "name": "xmqtt_server_overlap_64",
+          "source": "extlibs/xmqtt/bench/bench_server.c",
+          "suite": "xmqtt_server,memory_stats",
+          "args": [
+            "64",
+            "512",
+            "2",
+            "overlap"
+          ],
+          "smoke_args": [
+            "64",
+            "8",
+            "2",
+            "overlap"
+          ],
+          "metrics": {
+            "deliveries_per_sec": {
+              "direction": "higher",
+              "unit": "deliveries/s"
+            },
+            "delivery_p50_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p99_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p999_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "xrt_requested_blocks_per_delivery": {
+              "direction": "lower",
+              "unit": "blocks/delivery"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "xmqtt_server_shared",
+      "system": "server",
+      "description": "One TCP publisher routes 128-byte QoS 0 payloads to exactly one member of a shared subscription on two XRT workers.",
+      "benchmarks": [
+        {
+          "name": "xmqtt_server_shared_1",
+          "source": "extlibs/xmqtt/bench/bench_server.c",
+          "suite": "xmqtt_server,memory_stats",
+          "args": [
+            "1",
+            "10000",
+            "2",
+            "shared"
+          ],
+          "smoke_args": [
+            "1",
+            "8",
+            "2",
+            "shared"
+          ],
+          "metrics": {
+            "deliveries_per_sec": {
+              "direction": "higher",
+              "unit": "deliveries/s"
+            },
+            "delivery_p50_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p99_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p999_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "xrt_requested_blocks_per_delivery": {
+              "direction": "lower",
+              "unit": "blocks/delivery"
+            }
+          }
+        },
+        {
+          "name": "xmqtt_server_shared_64",
+          "source": "extlibs/xmqtt/bench/bench_server.c",
+          "suite": "xmqtt_server,memory_stats",
+          "args": [
+            "64",
+            "10000",
+            "2",
+            "shared"
+          ],
+          "smoke_args": [
+            "64",
+            "8",
+            "2",
+            "shared"
+          ],
+          "metrics": {
+            "deliveries_per_sec": {
+              "direction": "higher",
+              "unit": "deliveries/s"
+            },
+            "delivery_p50_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p99_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p999_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "xrt_requested_blocks_per_delivery": {
+              "direction": "lower",
+              "unit": "blocks/delivery"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "xmqtt_server_retained",
+      "system": "server",
+      "description": "Repeated exact SUBSCRIBE and validated 128-byte retained replay on two XRT workers.",
+      "benchmarks": [
+        {
+          "name": "xmqtt_server_retained_1",
+          "source": "extlibs/xmqtt/bench/bench_server.c",
+          "suite": "xmqtt_server,memory_stats",
+          "args": [
+            "1",
+            "10000",
+            "2",
+            "retained"
+          ],
+          "smoke_args": [
+            "1",
+            "8",
+            "2",
+            "retained"
+          ],
+          "metrics": {
+            "deliveries_per_sec": {
+              "direction": "higher",
+              "unit": "deliveries/s"
+            },
+            "delivery_p50_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p99_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p999_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "xrt_requested_blocks_per_delivery": {
+              "direction": "lower",
+              "unit": "blocks/delivery"
+            }
+          }
+        },
+        {
+          "name": "xmqtt_server_retained_64",
+          "source": "extlibs/xmqtt/bench/bench_server.c",
+          "suite": "xmqtt_server,memory_stats",
+          "args": [
+            "64",
+            "512",
+            "2",
+            "retained"
+          ],
+          "smoke_args": [
+            "64",
+            "8",
+            "2",
+            "retained"
+          ],
+          "metrics": {
+            "deliveries_per_sec": {
+              "direction": "higher",
+              "unit": "deliveries/s"
+            },
+            "delivery_p50_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p99_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p999_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "xrt_requested_blocks_per_delivery": {
+              "direction": "lower",
+              "unit": "blocks/delivery"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "xmqtt_server_inbound_qos1",
+      "system": "server",
+      "description": "Publish QoS 1, validate the PUBACK and all 128-byte QoS 0 deliveries on two workers.",
+      "benchmarks": [
+        {
+          "name": "xmqtt_server_inbound1_1",
+          "source": "extlibs/xmqtt/bench/bench_server.c",
+          "suite": "xmqtt_server,memory_stats",
+          "args": [
+            "1",
+            "10000",
+            "2",
+            "inbound1"
+          ],
+          "smoke_args": [
+            "1",
+            "8",
+            "2",
+            "inbound1"
+          ],
+          "metrics": {
+            "deliveries_per_sec": {
+              "direction": "higher",
+              "unit": "deliveries/s"
+            },
+            "delivery_p50_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p99_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p999_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "xrt_requested_blocks_per_delivery": {
+              "direction": "lower",
+              "unit": "blocks/delivery"
+            }
+          }
+        },
+        {
+          "name": "xmqtt_server_inbound1_64",
+          "source": "extlibs/xmqtt/bench/bench_server.c",
+          "suite": "xmqtt_server,memory_stats",
+          "args": [
+            "64",
+            "512",
+            "2",
+            "inbound1"
+          ],
+          "smoke_args": [
+            "64",
+            "8",
+            "2",
+            "inbound1"
+          ],
+          "metrics": {
+            "deliveries_per_sec": {
+              "direction": "higher",
+              "unit": "deliveries/s"
+            },
+            "delivery_p50_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p99_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p999_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "xrt_requested_blocks_per_delivery": {
+              "direction": "lower",
+              "unit": "blocks/delivery"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "xmqtt_server_outbound_qos1",
+      "system": "server",
+      "description": "Publish QoS 1, validate sender PUBACK and acknowledge every 128-byte QoS 1 delivery with a receive window of one.",
+      "benchmarks": [
+        {
+          "name": "xmqtt_server_outbound1_1",
+          "source": "extlibs/xmqtt/bench/bench_server.c",
+          "suite": "xmqtt_server,memory_stats",
+          "args": [
+            "1",
+            "10000",
+            "2",
+            "outbound1"
+          ],
+          "smoke_args": [
+            "1",
+            "8",
+            "2",
+            "outbound1"
+          ],
+          "metrics": {
+            "deliveries_per_sec": {
+              "direction": "higher",
+              "unit": "deliveries/s"
+            },
+            "delivery_p50_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p99_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p999_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "xrt_requested_blocks_per_delivery": {
+              "direction": "lower",
+              "unit": "blocks/delivery"
+            }
+          }
+        },
+        {
+          "name": "xmqtt_server_outbound1_64",
+          "source": "extlibs/xmqtt/bench/bench_server.c",
+          "suite": "xmqtt_server,memory_stats",
+          "args": [
+            "64",
+            "512",
+            "2",
+            "outbound1"
+          ],
+          "smoke_args": [
+            "64",
+            "8",
+            "2",
+            "outbound1"
+          ],
+          "metrics": {
+            "deliveries_per_sec": {
+              "direction": "higher",
+              "unit": "deliveries/s"
+            },
+            "delivery_p50_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p99_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p999_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "xrt_requested_blocks_per_delivery": {
+              "direction": "lower",
+              "unit": "blocks/delivery"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "xmqtt_server_outbound_qos2",
+      "system": "server",
+      "description": "Complete the QoS 2 exchange on both sides of the broker for each verified 128-byte delivery with a subscriber receive window of one.",
+      "benchmarks": [
+        {
+          "name": "xmqtt_server_outbound2_1",
+          "source": "extlibs/xmqtt/bench/bench_server.c",
+          "suite": "xmqtt_server,memory_stats",
+          "args": [
+            "1",
+            "10000",
+            "2",
+            "outbound2"
+          ],
+          "smoke_args": [
+            "1",
+            "8",
+            "2",
+            "outbound2"
+          ],
+          "metrics": {
+            "deliveries_per_sec": {
+              "direction": "higher",
+              "unit": "deliveries/s"
+            },
+            "delivery_p50_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p99_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p999_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "xrt_requested_blocks_per_delivery": {
+              "direction": "lower",
+              "unit": "blocks/delivery"
+            }
+          }
+        },
+        {
+          "name": "xmqtt_server_outbound2_64",
+          "source": "extlibs/xmqtt/bench/bench_server.c",
+          "suite": "xmqtt_server,memory_stats",
+          "args": [
+            "64",
+            "512",
+            "2",
+            "outbound2"
+          ],
+          "smoke_args": [
+            "64",
+            "8",
+            "2",
+            "outbound2"
+          ],
+          "metrics": {
+            "deliveries_per_sec": {
+              "direction": "higher",
+              "unit": "deliveries/s"
+            },
+            "delivery_p50_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p99_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p999_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "xrt_requested_blocks_per_delivery": {
+              "direction": "lower",
+              "unit": "blocks/delivery"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "xmqtt_server_session_resume",
+      "system": "server",
+      "description": "Disconnect, publish a 128-byte QoS 1 message to offline sessions, verify Session Present and acknowledge each replay.",
+      "benchmarks": [
+        {
+          "name": "xmqtt_server_resume_1",
+          "source": "extlibs/xmqtt/bench/bench_server.c",
+          "suite": "xmqtt_server,memory_stats",
+          "args": [
+            "1",
+            "1000",
+            "2",
+            "resume"
+          ],
+          "smoke_args": [
+            "1",
+            "8",
+            "2",
+            "resume"
+          ],
+          "metrics": {
+            "deliveries_per_sec": {
+              "direction": "higher",
+              "unit": "deliveries/s"
+            },
+            "delivery_p50_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p99_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p999_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "xrt_requested_blocks_per_delivery": {
+              "direction": "lower",
+              "unit": "blocks/delivery"
+            }
+          }
+        },
+        {
+          "name": "xmqtt_server_resume_64",
+          "source": "extlibs/xmqtt/bench/bench_server.c",
+          "suite": "xmqtt_server,memory_stats",
+          "args": [
+            "64",
+            "64",
+            "2",
+            "resume"
+          ],
+          "smoke_args": [
+            "64",
+            "8",
+            "2",
+            "resume"
+          ],
+          "metrics": {
+            "deliveries_per_sec": {
+              "direction": "higher",
+              "unit": "deliveries/s"
+            },
+            "delivery_p50_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p99_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p999_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "xrt_requested_blocks_per_delivery": {
+              "direction": "lower",
+              "unit": "blocks/delivery"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "xmqtt_server_live_takeover",
+      "system": "server",
+      "description": "Take over online sessions with a 128-byte QoS 1 message outstanding and verify DISCONNECT, Session Present and DUP replay.",
+      "benchmarks": [
+        {
+          "name": "xmqtt_server_takeover_1",
+          "source": "extlibs/xmqtt/bench/bench_server.c",
+          "suite": "xmqtt_server,memory_stats",
+          "args": [
+            "1",
+            "1000",
+            "2",
+            "takeover"
+          ],
+          "smoke_args": [
+            "1",
+            "8",
+            "2",
+            "takeover"
+          ],
+          "metrics": {
+            "deliveries_per_sec": {
+              "direction": "higher",
+              "unit": "deliveries/s"
+            },
+            "delivery_p50_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p99_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p999_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "xrt_requested_blocks_per_delivery": {
+              "direction": "lower",
+              "unit": "blocks/delivery"
+            }
+          }
+        },
+        {
+          "name": "xmqtt_server_takeover_64",
+          "source": "extlibs/xmqtt/bench/bench_server.c",
+          "suite": "xmqtt_server,memory_stats",
+          "args": [
+            "64",
+            "64",
+            "2",
+            "takeover"
+          ],
+          "smoke_args": [
+            "64",
+            "8",
+            "2",
+            "takeover"
+          ],
+          "metrics": {
+            "deliveries_per_sec": {
+              "direction": "higher",
+              "unit": "deliveries/s"
+            },
+            "delivery_p50_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p99_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p999_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "xrt_requested_blocks_per_delivery": {
+              "direction": "lower",
+              "unit": "blocks/delivery"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "xmqtt_server_will",
+      "system": "server",
+      "description": "Register 128-byte MQTT 5 Wills and verify every delivery after Disconnect with Will Message.",
+      "benchmarks": [
+        {
+          "name": "xmqtt_server_will_1",
+          "source": "extlibs/xmqtt/bench/bench_server.c",
+          "suite": "xmqtt_server,memory_stats",
+          "args": [
+            "1",
+            "1000",
+            "2",
+            "will"
+          ],
+          "smoke_args": [
+            "1",
+            "8",
+            "2",
+            "will"
+          ],
+          "metrics": {
+            "deliveries_per_sec": {
+              "direction": "higher",
+              "unit": "deliveries/s"
+            },
+            "delivery_p50_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p99_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p999_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "xrt_requested_blocks_per_delivery": {
+              "direction": "lower",
+              "unit": "blocks/delivery"
+            }
+          }
+        },
+        {
+          "name": "xmqtt_server_will_64",
+          "source": "extlibs/xmqtt/bench/bench_server.c",
+          "suite": "xmqtt_server,memory_stats",
+          "args": [
+            "64",
+            "64",
+            "2",
+            "will"
+          ],
+          "smoke_args": [
+            "64",
+            "8",
+            "2",
+            "will"
+          ],
+          "metrics": {
+            "deliveries_per_sec": {
+              "direction": "higher",
+              "unit": "deliveries/s"
+            },
+            "delivery_p50_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p99_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "delivery_p999_us": {
+              "direction": "lower",
+              "unit": "us"
+            },
+            "xrt_requested_blocks_per_delivery": {
+              "direction": "lower",
+              "unit": "blocks/delivery"
             }
           }
         }

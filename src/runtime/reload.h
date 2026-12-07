@@ -793,6 +793,9 @@ static bool XS_ReloadPrepareServer(
 		}
 		return true;
 	}
+	if ( strcmp(pServer->Class, "mqtt") == 0 ) {
+		return XS_ServerDriverStartEx(pServer, bStartEndpoint, false, sErr, iErrCap);
+	}
 	if ( XS_ClassIsHttp(pServer->Class) || strcmp(pServer->Class, "ws") == 0 ) {
 		XS_VHostTable tCheck;
 

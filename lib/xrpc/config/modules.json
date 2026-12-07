@@ -180,7 +180,11 @@
       "state": "implemented",
       "feature": null,
       "depends": [
-        "xrpc"
+        "xrpc",
+        "net_socket",
+        "executor",
+        "event",
+        "io_standard"
       ],
       "collect_dependency_assets": [
         "examples"
@@ -191,7 +195,8 @@
       "tests": [],
       "single_tests": [],
       "examples": [
-        "extlibs/xrpc/examples/stdio/main.c"
+        "extlibs/xrpc/examples/stdio/main.c",
+        "extlibs/xrpc/examples/tcp_worker/main.c"
       ],
       "benchmarks": [],
       "docs": [
@@ -248,6 +253,7 @@
         "extlibs/xrpc/include/xrpc/types.h"
       ],
       "internal_headers": [
+        "extlibs/xrpc/src/internal/xrpc_encode_internal.h",
         "extlibs/xrpc/src/internal/xrpc_json.h"
       ],
       "sources": [
@@ -691,7 +697,8 @@
       ],
       "benchmarks": [
         "extlibs/xrpc/bench/bench_duplex.c",
-        "extlibs/xrpc/bench/bench_duplex_deadlines.c"
+        "extlibs/xrpc/bench/bench_duplex_deadlines.c",
+        "extlibs/xrpc/bench/bench_duplex_concurrent.c"
       ],
       "docs": [
         "extlibs/xrpc/docs/duplex.md",

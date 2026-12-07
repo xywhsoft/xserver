@@ -3,7 +3,10 @@
 Independent pure-C MQTT extension using public XRT APIs. MQTT 5.0 is the
 primary version with selectable 3.1.1 compatibility. The client is developing.
 The independently selectable [server](docs/server.md) implements TCP handshake,
-Client ID takeover and keep alive. Routing and persistent sessions are in development. See the
+Client ID takeover, keep alive, QoS 0/1/2 routing with exact, wildcard and
+shared subscriptions, bounded retained messages, and in-memory session resume
+with offline delivery. An optional [enhanced authentication module](docs/server.md#mqtt-5-enhanced-authentication)
+supports initial MQTT 5 exchanges and online reauthentication. See the
 [capability and load acceptance plan](../../docs/development/service-extensions-plan.md#mqtt-server-delivery).
 The developing [committed state recovery](docs/store_state.md) validates the
 whole typed journal prefix before publishing independent QoS/Inbox views.
@@ -12,8 +15,10 @@ ordinary Session with one retained wire copy and native parse per outgoing
 packet. Slot/generation/identity and trusted clocks are checked; fresh
 CONNACK is required. The host must retire the previous transport first and
 preserve pending Inbox payloads separately. See the [real-file passive example](examples/store_session/README.md).
-Live durable ACK/commit/lease integration and controlled performance/72h
-qualification remain required.
+The optional [durable Client](docs/client_store.md) journals protocol state and
+exposes new incoming publications through the Client receive queue.
+The [APP migration example](examples/store_inbox/README.md) transfers old
+pending records into an APP-owned journal for processing and confirmation.
 The developing [Session image codec](docs/session_image.md) checkpoints bounded
 outgoing QoS/committed incoming identities under an explicit broker/principal/slot
 binding, validates corruption and quotas, and restores independent clock epochs
@@ -21,19 +26,19 @@ and server-assigned MQTT5 identity. See the [offline example](examples/session_i
 The developing [transactional journal](docs/journal.md) adds bounded, checksummed
 records with two sync barriers and redundant latest commit witnesses on an
 explicitly supplied, already published XRT file. See the [storage-worker example](examples/journal/README.md).
-Full file publication/compaction, live transactional Inbox and acknowledgement
-durability remain pending.
+The application owns file provisioning and generation selection. The
+[maintenance example](docs/store_compact_online.md) shows how it schedules
+compaction and publishes a replacement journal.
 The developing [typed store-delta codec](docs/store_delta.md) validates bounded
 MQTT5/3.1.1 transaction batches with explicit flow/delivery keys, session epochs,
 canonical packets and distinct protocol/delivery completion records. See its
-[three-record receive example](examples/store_delta/README.md). It does not yet
-apply recovered state, drive live commits or emit MQTT acknowledgements.
+[three-record receive example](examples/store_delta/README.md).
 Optional [WSS credential handoff](docs/client_ws_tls_resume.md) now connects
 native ticket-only events to the existing bounded TLS resume cache across
 direct/HTTP/URI channels and ordinary reconnect factories. See the
 [two-channel trusted example](examples/ws_tls_resume/README.md).
 The developing [automatic WS/WSS recovery](docs/reconnect_ws.md) composes the
-existing controller and ordinary connection factories with retained Session/Inbox,
+existing controller and ordinary connection factories with retained Session,
 generation leases, bounded outage clocks and physical retirement. See the
 [two-generation native CLI](examples/reconnect_ws/README.md) and its source-bound
 local/broker/gateway evidence. No new production runtime or public API is added.
@@ -49,14 +54,14 @@ performance acceptance remain required. See the [native CLI](examples/ws_connect
 
 The developing [WS/WSS attachment](docs/client_ws.md) now reuses the ordinary
 Client for Binary MQTT traffic, QoS, subscriptions, selected enhanced auth and
-explicit Session/Inbox recovery. The host supplies an already checked Upgrade
+explicit protocol Session recovery. The host supplies an already checked Upgrade
 and native OPEN connection to these attachment APIs; the connection factories
 above perform native network/HTTP setup. URI input uses the separate factory;
 automatic reconnect composition uses the controller adapter above. See the [local runnable example](examples/ws/README.md).
 The independent [in-memory session state](docs/session.md) leaf now implements
 bounded QoS state, cross-connection replay decisions, incoming identity retention
 and expiry. The optional [Client Session factory](docs/client_session.md) now attaches it
-to numeric TCP with explicit reconnect and a shared Inbox. Optional
+to numeric TCP with explicit reconnect. Optional
 [TLS Client Session](docs/client_session_tls.md) composes numeric, hostname and
 prepared-address TLS, including MQTT5 challenge/final-proof authentication.
 [TCP Dial/Auth Session](docs/client_session_dial.md) adds hostname/prepared TCP
@@ -64,7 +69,7 @@ recovery and numeric/hostname/prepared enhanced-auth factories. The developing
 [automatic reconnect controller](docs/reconnect.md) adds generation leases, bounded
 backoff/deadlines and physical cleanup over a borrowed Engine/task pool. Durable
 [automatic recovery](docs/reconnect_store.md) composes the same controller with
-an Inbox Writer and a fresh or journal-restored Session. The transport callback
+an semantic Writer and a fresh or journal-restored Session. The transport callback
 selects a durable Client factory. Subscription intent after session loss remains
 an application responsibility.
 **Wire primitives, bounded framing, MQTT 5.0 properties and full MQTT 5.0/3.1.1
@@ -82,14 +87,14 @@ provides TLS 1.2/1.3, mutual authentication and the same MQTT operations over
 numeric, hostname and prepared-address factories. Optional
 [TLS1.3 credential handoff](docs/client_tls_resume.md) supplies a bounded latest
 ticket for explicit subsequent connections, including WSS with the separate leaf.
-Durable sessions, application cache policy and complete WebSocket acceptance remain pending.
-The developing WS/WSS stages above have separate evidence. Optional [hostname/prepared-address Dial](docs/client_dial.md)
+Cross-platform performance and 72-hour qualification remain open.
+The WS/WSS paths above have separate interoperability evidence. Optional [hostname/prepared-address Dial](docs/client_dial.md)
 uses bounded Core DNS and candidate racing with the original setup deadline.
-Optional [Client Inbox](docs/client_inbox.md) preserves accepted PUBLISH messages
-and one shared physical object quota through sequential Client/Engine destruction.
-Its ordinary factory preserves application payloads; the optional Client Session
-factories additionally restore protocol state over numeric/hostname/prepared TCP or verified TLS.
-No broker or production/performance acceptance is claimed.
+The [APP Inbox example](examples/inbox/README.md) keeps taken messages across
+Client and Engine destruction. Explicit [Client Session](docs/client_session.md)
+factories restore protocol state over the supported transports. Each connection
+owns its receive queue and object budget. APPs that retain messages from several
+connections set their own aggregate retention limit.
 
 Run the [offline TCP client example](examples/client/main.c) with the xmqtt
 manifest and `--suite xmqtt_client --no-single`. It asserts handshake, QoS-0
@@ -286,9 +291,9 @@ Direct [State-to-Session import](docs/store_session.md) and bounded
 [Journal submission](docs/journal_worker.md) on a borrowed host task pool are
 now developing components, with [runnable worker example](examples/journal_worker/README.md).
 The developing [durable Client](docs/client_store.md) gates MQTT protocol
-progress on journal commits. [Inbox leases](docs/store_inbox.md) govern
-application delivery. Namespace publication, compaction and controlled
-production acceptance remain open.
+progress on journal commits. [APP pending record processing](docs/store_inbox.md) covers
+application delivery. The [online maintenance example](docs/store_compact_online.md)
+shows APP-owned file selection and compaction.
 
 The developing [mutable typed store](docs/store_write.md) now stages legal changes
 on that borrowed host pool and atomically installs committed metadata before

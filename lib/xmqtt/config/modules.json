@@ -2,7 +2,13 @@
   "schema": 1,
   "product": "xmqtt",
   "optional_product_modules": [
-    "xmqtt_server"
+    "xmqtt_server",
+    "xmqtt_server_auth",
+    "xmqtt_server_store",
+    "xmqtt_server_retained_commit",
+    "xmqtt_server_tls",
+    "xmqtt_server_ws",
+    "xmqtt_server_ws_tls"
   ],
   "module_prefix": "XMQTT_MODULE_",
   "package_ownership": "separate",
@@ -144,7 +150,6 @@
         "xmqtt_client_tls",
         "xmqtt_client_tls_resume",
         "xmqtt_session",
-        "xmqtt_client_inbox",
         "xmqtt_client_session",
         "xmqtt_client_session_tls",
         "xmqtt_client_session_dial",
@@ -164,12 +169,9 @@
         "xmqtt_client_store",
         "xmqtt_client_store_tls",
         "xmqtt_client_store_ws",
-        "xmqtt_store_inbox",
         "xmqtt_reconnect_store",
-        "xmqtt_journal_file",
-        "xmqtt_journal_slot",
-        "xmqtt_store_compact",
-        "xmqtt_store_compact_online"
+        "xmqtt_store_checkpoint",
+        "xmqtt_store_checkpoint_online"
       ],
       "public_headers": [
         "extlibs/xmqtt/include/xmqtt.h",
@@ -193,6 +195,7 @@
       "feature": null,
       "depends": [
         "xmqtt_tests",
+        "xmqtt_server_tls_example",
         "xmqtt_client_ws_tests",
         "xmqtt_client_ws_connect_tls_tests",
         "xmqtt_client_ws_uri_tls_tests",
@@ -202,7 +205,7 @@
         "xmqtt_journal_tests",
         "xmqtt_store_delta_tests",
         "xmqtt_store_write_tests",
-        "xmqtt_store_inbox_tests"
+        "xmqtt_store_pending_tests"
       ],
       "collect_dependency_assets": [
         "examples"
@@ -408,6 +411,8 @@
         "net_tcp",
         "cond",
         "map",
+        "avl",
+        "rwlock",
         "hash_keyed",
         "random_secure"
       ],
@@ -434,6 +439,268 @@
         "extlibs/xmqtt/docs/server.md",
         "extlibs/xmqtt/README.md"
       ]
+    },
+    {
+      "name": "xmqtt_server_auth",
+      "state": "developing",
+      "feature": "XMQTT_FEATURE_XMQTT_SERVER_AUTH",
+      "depends": [
+        "xmqtt_server"
+      ],
+      "public_headers": [
+        "extlibs/xmqtt/include/xmqtt/server_auth.h"
+      ],
+      "internal_headers": [],
+      "sources": [],
+      "tests": [],
+      "single_tests": [
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_server_auth_limits.c"
+      ],
+      "examples": [],
+      "benchmarks": [],
+      "docs": [
+        "extlibs/xmqtt/docs/server.md"
+      ]
+    },
+    {
+      "name": "xmqtt_server_auth_example",
+      "state": "implemented",
+      "feature": null,
+      "depends": [
+        "xmqtt_server_auth",
+        "xmqtt_server_tls",
+        "xmqtt_server_ws_tls",
+        "crypto_hmac_sha256",
+        "http1_tls",
+        "websocket_upgrade_stream",
+        "tls_identity_rsa"
+      ],
+      "public_headers": [],
+      "internal_headers": [],
+      "sources": [],
+      "tests": [],
+      "single_tests": [
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_server_auth.c"
+      ],
+      "examples": [
+        "extlibs/xmqtt/examples/server/auth.c"
+      ],
+      "benchmarks": [],
+      "docs": []
+    },
+    {
+      "name": "xmqtt_server_store",
+      "state": "developing",
+      "feature": "XMQTT_FEATURE_XMQTT_SERVER_STORE",
+      "depends": [
+        "xmqtt_server"
+      ],
+      "public_headers": [
+        "extlibs/xmqtt/include/xmqtt/server_store.h"
+      ],
+      "internal_headers": [],
+      "sources": [],
+      "tests": [
+        "extlibs/xmqtt/tests/test_server_store.c"
+      ],
+      "single_tests": [
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_server_store.c"
+      ],
+      "examples": [],
+      "benchmarks": [],
+      "docs": [
+        "extlibs/xmqtt/docs/server.md"
+      ]
+    },
+    {
+      "name": "xmqtt_server_retained_commit",
+      "state": "developing",
+      "feature": "XMQTT_FEATURE_XMQTT_SERVER_RETAINED_COMMIT",
+      "depends": [
+        "xmqtt_server_store"
+      ],
+      "public_headers": [
+        "extlibs/xmqtt/include/xmqtt/server_retained_commit.h"
+      ],
+      "internal_headers": [],
+      "sources": [],
+      "tests": [],
+      "single_tests": [
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_server_retained_limits.c"
+      ],
+      "examples": [],
+      "benchmarks": [],
+      "docs": [
+        "extlibs/xmqtt/docs/server.md"
+      ]
+    },
+    {
+      "name": "xmqtt_server_retained_commit_example",
+      "state": "implemented",
+      "feature": null,
+      "depends": [
+        "xmqtt_server_retained_commit",
+        "xmqtt_codec311",
+        "xmqtt_server_tls",
+        "xmqtt_server_ws_tls",
+        "http1_tls",
+        "websocket_upgrade_stream",
+        "tls_identity_rsa",
+        "file_whole",
+        "crc32",
+        "task_pool"
+      ],
+      "public_headers": [],
+      "internal_headers": [],
+      "sources": [],
+      "tests": [],
+      "single_tests": [
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_server_retained_commit.c"
+      ],
+      "examples": [
+        "extlibs/xmqtt/examples/server/retained_commit.c"
+      ],
+      "benchmarks": [],
+      "docs": []
+    },
+    {
+      "name": "xmqtt_server_checkpoint_example",
+      "state": "implemented",
+      "feature": null,
+      "depends": [
+        "xmqtt_server_retained_commit",
+        "xmqtt_codec311",
+        "file_whole",
+        "buffer",
+        "crc32",
+        "task_pool"
+      ],
+      "public_headers": [],
+      "internal_headers": [],
+      "sources": [],
+      "tests": [],
+      "single_tests": [
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_server_checkpoint.c"
+      ],
+      "examples": [
+        "extlibs/xmqtt/examples/server/checkpoint.c"
+      ],
+      "benchmarks": [],
+      "docs": []
+    },
+    {
+      "name": "xmqtt_server_tls",
+      "state": "developing",
+      "feature": "XMQTT_FEATURE_XMQTT_SERVER_TLS",
+      "depends": [
+        "xmqtt_server",
+        "tls_server",
+        "tls_stream_retire",
+        "tls_record_aes",
+        "tls_schedule_sha256",
+        "tls_key_exchange_x25519"
+      ],
+      "public_headers": [
+        "extlibs/xmqtt/include/xmqtt/server_tls.h"
+      ],
+      "internal_headers": [],
+      "sources": [],
+      "tests": [],
+      "single_tests": [],
+      "examples": [],
+      "benchmarks": [],
+      "docs": [
+        "extlibs/xmqtt/docs/server.md"
+      ]
+    },
+    {
+      "name": "xmqtt_server_tls_example",
+      "state": "implemented",
+      "feature": null,
+      "depends": [
+        "xmqtt_server_tls",
+        "xmqtt_codec311",
+        "tls_identity_rsa"
+      ],
+      "public_headers": [],
+      "internal_headers": [],
+      "sources": [],
+      "tests": [],
+      "single_tests": [
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_server_tls.c"
+      ],
+      "examples": [
+        "extlibs/xmqtt/examples/server/tls.c"
+      ],
+      "benchmarks": [],
+      "docs": []
+    },
+    {
+      "name": "xmqtt_server_ws",
+      "state": "developing",
+      "feature": "XMQTT_FEATURE_XMQTT_SERVER_WS",
+      "depends": [
+        "xmqtt_server",
+        "websocket_stream_ref",
+        "websocket_stream_retire"
+      ],
+      "public_headers": [
+        "extlibs/xmqtt/include/xmqtt/server_ws.h"
+      ],
+      "internal_headers": [],
+      "sources": [],
+      "tests": [],
+      "single_tests": [],
+      "examples": [],
+      "benchmarks": [],
+      "docs": [
+        "extlibs/xmqtt/docs/server.md"
+      ]
+    },
+    {
+      "name": "xmqtt_server_ws_tls",
+      "state": "developing",
+      "feature": "XMQTT_FEATURE_XMQTT_SERVER_WS_TLS",
+      "depends": [
+        "xmqtt_server_ws",
+        "websocket_stream_tls",
+        "tls_stream_retire"
+      ],
+      "public_headers": [],
+      "internal_headers": [],
+      "sources": [],
+      "tests": [],
+      "single_tests": [],
+      "examples": [],
+      "benchmarks": [],
+      "docs": [
+        "extlibs/xmqtt/docs/server.md"
+      ]
+    },
+    {
+      "name": "xmqtt_server_ws_example",
+      "state": "implemented",
+      "feature": null,
+      "depends": [
+        "xmqtt_server_ws_tls",
+        "xmqtt_server_tls",
+        "xmqtt_codec311",
+        "http1_tls",
+        "websocket_upgrade_stream",
+        "tls_identity_rsa"
+      ],
+      "public_headers": [],
+      "internal_headers": [],
+      "sources": [],
+      "tests": [],
+      "single_tests": [
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_server_ws.c"
+      ],
+      "examples": [
+        "extlibs/xmqtt/examples/server/ws.c"
+      ],
+      "benchmarks": [],
+      "docs": []
     },
     {
       "name": "xmqtt_server_dual_tests",
@@ -524,7 +791,8 @@
         "extlibs/xmqtt/examples/qos2_receive/main.c",
         "extlibs/xmqtt/examples/subscriptions/main.c",
         "extlibs/xmqtt/examples/receive_alias/main.c",
-        "extlibs/xmqtt/examples/send_alias/main.c"
+        "extlibs/xmqtt/examples/send_alias/main.c",
+        "extlibs/xmqtt/examples/inbox/main.c"
       ],
       "benchmarks": [
         "extlibs/xmqtt/bench/bench_client_qos1.c",
@@ -814,7 +1082,7 @@
         "xmqtt_client_tls_tests",
         "xmqtt_client_tls_resume_tests",
         "xmqtt_session_tests",
-        "xmqtt_client_inbox_tests",
+        "xmqtt_client_receive_tests",
         "xmqtt_client_session_tests",
         "xmqtt_client_session_tls_tests",
         "xmqtt_client_session_dial_tests",
@@ -832,7 +1100,12 @@
         "xmqtt_journal_slot_tests",
         "xmqtt_store_compact_tests",
         "xmqtt_store_compact_online_tests",
-        "xmqtt_server_dual_tests"
+        "xmqtt_server_dual_tests",
+        "xmqtt_server_auth_example",
+        "xmqtt_server_checkpoint_example",
+        "xmqtt_server_retained_commit_example",
+        "xmqtt_server_tls_example",
+        "xmqtt_server_ws_example"
       ],
       "public_headers": [],
       "internal_headers": [],
@@ -852,7 +1125,7 @@
         "extlibs/xmqtt/tests/test_client_tls_resume.c",
         "extlibs/xmqtt/tests/test_client_tls_resume_select.c",
         "extlibs/xmqtt/tests/test_session.c",
-        "extlibs/xmqtt/tests/test_client_inbox.c",
+        "extlibs/xmqtt/tests/test_client_receive_queue.c",
         "extlibs/xmqtt/tests/test_client_session.c",
         "extlibs/xmqtt/tests/test_client_session_tls.c",
         "extlibs/xmqtt/tests/test_client_store_tls.c",
@@ -874,7 +1147,8 @@
         "extlibs/xmqtt/tests/test_journal_worker_file.c",
         "extlibs/xmqtt/tests/test_journal_worker_concurrent.c",
         "extlibs/xmqtt/tests/test_journal_worker_faults.c",
-        "extlibs/xmqtt/tests/test_server.c"
+        "extlibs/xmqtt/tests/test_server.c",
+        "extlibs/xmqtt/tests/test_server_store.c"
       ],
       "single_tests": [
         "extlibs/xmqtt/tests/single/test_single_xmqtt_wire.c",
@@ -896,7 +1170,7 @@
         "extlibs/xmqtt/tests/single/test_single_xmqtt_client_tls_resume.c",
         "extlibs/xmqtt/tests/single/test_single_xmqtt_client_tls_resume_stats_off.c",
         "extlibs/xmqtt/tests/single/test_single_xmqtt_session.c",
-        "extlibs/xmqtt/tests/single/test_single_xmqtt_client_inbox.c",
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_client_receive_queue.c",
         "extlibs/xmqtt/tests/single/test_single_xmqtt_client_session.c",
         "extlibs/xmqtt/tests/single/test_single_xmqtt_client_session_tls.c",
         "extlibs/xmqtt/tests/single/test_single_xmqtt_client_store_tls.c",
@@ -935,7 +1209,15 @@
         "extlibs/xmqtt/tests/single/test_single_xmqtt_store_compact.c",
         "extlibs/xmqtt/tests/single/test_single_xmqtt_store_compact_online.c",
         "extlibs/xmqtt/tests/single/test_single_xmqtt_server.c",
-        "extlibs/xmqtt/tests/single/test_single_xmqtt_server_dual.c"
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_server_dual.c",
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_server_auth.c",
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_server_auth_limits.c",
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_server_store.c",
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_server_checkpoint.c",
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_server_retained_commit.c",
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_server_retained_limits.c",
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_server_tls.c",
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_server_ws.c"
       ],
       "examples": [
         "extlibs/xmqtt/examples/store_session/main.c",
@@ -968,7 +1250,7 @@
         "extlibs/xmqtt/tests/single/test_single_xmqtt_client_tls_resume.c": "xmqtt_client_tls_resume_tests",
         "extlibs/xmqtt/tests/single/test_single_xmqtt_client_tls_resume_stats_off.c": "xmqtt_client_tls_resume_tests",
         "extlibs/xmqtt/tests/single/test_single_xmqtt_session.c": "xmqtt_session_tests",
-        "extlibs/xmqtt/tests/single/test_single_xmqtt_client_inbox.c": "xmqtt_client_inbox_tests",
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_client_receive_queue.c": "xmqtt_client_receive_tests",
         "extlibs/xmqtt/tests/single/test_single_xmqtt_client_session.c": "xmqtt_client_session_tests",
         "extlibs/xmqtt/tests/single/test_single_xmqtt_client_session_tls.c": "xmqtt_client_session_tls_tests",
         "extlibs/xmqtt/tests/single/test_single_xmqtt_client_store_tls.c": "xmqtt_client_store_tls_tests",
@@ -1004,39 +1286,23 @@
         "extlibs/xmqtt/tests/single/test_single_xmqtt_store_compact.c": "xmqtt_store_compact_tests",
         "extlibs/xmqtt/tests/single/test_single_xmqtt_store_compact_online.c": "xmqtt_store_compact_online_tests",
         "extlibs/xmqtt/tests/single/test_single_xmqtt_server.c": "xmqtt_server",
-        "extlibs/xmqtt/tests/single/test_single_xmqtt_server_dual.c": "xmqtt_server_dual_tests"
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_server_dual.c": "xmqtt_server_dual_tests",
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_server_auth.c": "xmqtt_server_auth_example",
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_server_auth_limits.c": "xmqtt_server_auth",
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_server_store.c": "xmqtt_server_store",
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_server_checkpoint.c": "xmqtt_server_checkpoint_example",
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_server_retained_commit.c": "xmqtt_server_retained_commit_example",
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_server_retained_limits.c": "xmqtt_server_retained_commit",
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_server_tls.c": "xmqtt_server_tls_example",
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_server_ws.c": "xmqtt_server_ws_example"
       }
     },
     {
-      "name": "xmqtt_client_inbox",
-      "state": "developing",
-      "feature": "XMQTT_FEATURE_XMQTT_CLIENT_INBOX",
-      "depends": [
-        "xmqtt_client"
-      ],
-      "public_headers": [
-        "extlibs/xmqtt/include/xmqtt/client_inbox.h"
-      ],
-      "internal_headers": [],
-      "sources": [],
-      "tests": [],
-      "single_tests": [],
-      "examples": [
-        "extlibs/xmqtt/examples/inbox/main.c"
-      ],
-      "benchmarks": [
-        "extlibs/xmqtt/bench/bench_client_inbox.c"
-      ],
-      "docs": [
-        "extlibs/xmqtt/docs/client_inbox.md"
-      ]
-    },
-    {
-      "name": "xmqtt_client_inbox_tests",
+      "name": "xmqtt_client_receive_tests",
       "state": "implemented",
       "feature": null,
       "depends": [
-        "xmqtt_client_inbox",
+        "xmqtt_client",
         "memory_stats",
         "thread"
       ],
@@ -1044,10 +1310,10 @@
       "internal_headers": [],
       "sources": [],
       "tests": [
-        "extlibs/xmqtt/tests/test_client_inbox.c"
+        "extlibs/xmqtt/tests/test_client_receive_queue.c"
       ],
       "single_tests": [
-        "extlibs/xmqtt/tests/single/test_single_xmqtt_client_inbox.c"
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_client_receive_queue.c"
       ],
       "examples": [],
       "benchmarks": [],
@@ -1058,7 +1324,7 @@
       "state": "developing",
       "feature": "XMQTT_FEATURE_XMQTT_CLIENT_SESSION",
       "depends": [
-        "xmqtt_client_inbox",
+        "xmqtt_client",
         "xmqtt_session"
       ],
       "public_headers": [
@@ -2270,6 +2536,7 @@
       "benchmarks": [],
       "docs": [
         "extlibs/xmqtt/docs/store_write.md",
+        "extlibs/xmqtt/docs/store_inbox.md",
         "extlibs/xmqtt/docs/api/reference.md"
       ]
     },
@@ -2326,7 +2593,7 @@
       "feature": "XMQTT_FEATURE_XMQTT_CLIENT_STORE",
       "depends": [
         "xmqtt_client_session",
-        "xmqtt_store_inbox"
+        "xmqtt_store_write"
       ],
       "public_headers": [
         "extlibs/xmqtt/include/xmqtt/client_store.h"
@@ -2510,49 +2777,27 @@
       ]
     },
     {
-      "name": "xmqtt_store_inbox",
-      "state": "developing",
-      "feature": "XMQTT_FEATURE_XMQTT_STORE_INBOX",
-      "depends": [
-        "xmqtt_store_write",
-        "random_secure"
-      ],
-      "public_headers": [
-        "extlibs/xmqtt/include/xmqtt/store_inbox.h"
-      ],
-      "internal_headers": [],
-      "sources": [],
-      "tests": [],
-      "single_tests": [],
-      "examples": [],
-      "benchmarks": [],
-      "docs": [
-        "extlibs/xmqtt/docs/store_inbox.md",
-        "extlibs/xmqtt/docs/api/reference.md"
-      ]
-    },
-    {
-      "name": "xmqtt_store_inbox_tests",
+      "name": "xmqtt_store_pending_tests",
       "state": "implemented",
       "feature": null,
       "depends": [
-        "xmqtt_store_inbox",
+        "xmqtt_store_write",
         "xmqtt_client_store",
         "xmqtt_store_session",
         "vfs",
         "memory_stats",
-        "file_temp"
+        "file_temp",
+        "file_root",
+        "file_lock"
       ],
       "public_headers": [],
       "internal_headers": [],
       "sources": [],
       "tests": [
-        "extlibs/xmqtt/tests/test_store_inbox.c",
-        "extlibs/xmqtt/tests/test_client_store.c"
+        "extlibs/xmqtt/tests/test_store_pending.c"
       ],
       "single_tests": [
-        "extlibs/xmqtt/tests/single/test_single_xmqtt_store_inbox.c",
-        "extlibs/xmqtt/tests/single/test_single_xmqtt_store_inbox_client.c"
+        "extlibs/xmqtt/tests/single/test_single_xmqtt_store_pending.c"
       ],
       "examples": [
         "extlibs/xmqtt/examples/store_inbox/main.c"
@@ -2589,6 +2834,8 @@
       "state": "implemented",
       "feature": null,
       "depends": [
+        "file_root",
+        "file_lock",
         "xmqtt_reconnect_subscriptions",
         "xmqtt_reconnect_store",
         "xmqtt_client_dial",
@@ -2613,37 +2860,14 @@
       "docs": []
     },
     {
-      "name": "xmqtt_journal_file",
-      "state": "developing",
-      "feature": "XMQTT_FEATURE_XMQTT_JOURNAL_FILE",
-      "depends": [
-        "xmqtt_journal",
-        "file_lock",
-        "file_root"
-      ],
-      "public_headers": [
-        "extlibs/xmqtt/include/xmqtt/journal_file.h"
-      ],
-      "internal_headers": [],
-      "sources": [],
-      "tests": [],
-      "single_tests": [],
-      "examples": [
-        "extlibs/xmqtt/examples/journal_file/main.c"
-      ],
-      "benchmarks": [],
-      "docs": [
-        "extlibs/xmqtt/docs/journal_file.md",
-        "extlibs/xmqtt/docs/api/reference.md"
-      ]
-    },
-    {
       "name": "xmqtt_journal_file_tests",
       "state": "implemented",
       "feature": null,
       "depends": [
-        "xmqtt_journal_file",
-        "xmqtt_store_inbox",
+        "file_root",
+        "file_lock",
+        "xmqtt_journal",
+        "xmqtt_store_write",
         "dir_temp",
         "memory_stats"
       ],
@@ -2660,29 +2884,8 @@
         "extlibs/xmqtt/examples/journal_file/main.c"
       ],
       "benchmarks": [],
-      "docs": []
-    },
-    {
-      "name": "xmqtt_journal_slot",
-      "state": "developing",
-      "feature": "XMQTT_FEATURE_XMQTT_JOURNAL_SLOT",
-      "depends": [
-        "xmqtt_journal_file"
-      ],
-      "public_headers": [
-        "extlibs/xmqtt/include/xmqtt/journal_slot.h"
-      ],
-      "internal_headers": [],
-      "sources": [],
-      "tests": [],
-      "single_tests": [],
-      "examples": [
-        "extlibs/xmqtt/examples/journal_slot/main.c"
-      ],
-      "benchmarks": [],
       "docs": [
-        "extlibs/xmqtt/docs/journal_slot.md",
-        "extlibs/xmqtt/docs/api/reference.md"
+        "extlibs/xmqtt/docs/journal_file.md"
       ]
     },
     {
@@ -2690,7 +2893,10 @@
       "state": "implemented",
       "feature": null,
       "depends": [
-        "xmqtt_journal_slot",
+        "file_root",
+        "file_lock",
+        "vfs",
+        "xmqtt_journal",
         "xmqtt_journal_worker",
         "dir_temp",
         "memory_stats"
@@ -2709,26 +2915,23 @@
         "extlibs/xmqtt/examples/journal_slot/main.c"
       ],
       "benchmarks": [],
-      "docs": []
+      "docs": ["extlibs/xmqtt/docs/journal_slot.md"]
     },
     {
-      "name": "xmqtt_store_compact",
+      "name": "xmqtt_store_checkpoint",
       "state": "developing",
-      "feature": "XMQTT_FEATURE_XMQTT_STORE_COMPACT",
+      "feature": "XMQTT_FEATURE_XMQTT_STORE_CHECKPOINT",
       "depends": [
-        "xmqtt_store_state",
-        "xmqtt_journal_slot"
+        "xmqtt_store_state"
       ],
       "public_headers": [
-        "extlibs/xmqtt/include/xmqtt/store_compact.h"
+        "extlibs/xmqtt/include/xmqtt/store_checkpoint.h"
       ],
       "internal_headers": [],
       "sources": [],
       "tests": [],
       "single_tests": [],
-      "examples": [
-        "extlibs/xmqtt/examples/store_compact/main.c"
-      ],
+      "examples": [],
       "benchmarks": [],
       "docs": [
         "extlibs/xmqtt/docs/store_compact.md"
@@ -2739,8 +2942,11 @@
       "state": "implemented",
       "feature": null,
       "depends": [
-        "xmqtt_store_compact",
-        "xmqtt_store_inbox",
+        "file_root",
+        "file_lock",
+        "vfs",
+        "xmqtt_store_checkpoint",
+        "xmqtt_store_write",
         "dir_temp",
         "memory_stats"
       ],
@@ -2753,35 +2959,29 @@
       "single_tests": [
         "extlibs/xmqtt/tests/single/test_single_xmqtt_store_compact.c"
       ],
-      "examples": [
-        "extlibs/xmqtt/examples/store_compact/main.c"
-      ],
+      "examples": [],
       "benchmarks": [],
       "docs": []
     },
     {
-      "name": "xmqtt_store_compact_online",
+      "name": "xmqtt_store_checkpoint_online",
       "state": "developing",
-      "feature": "XMQTT_FEATURE_XMQTT_STORE_COMPACT_ONLINE",
+      "feature": "XMQTT_FEATURE_XMQTT_STORE_CHECKPOINT_ONLINE",
       "depends": [
-        "xmqtt_store_compact",
+        "xmqtt_store_checkpoint",
         "xmqtt_store_write"
       ],
       "public_headers": [
-        "extlibs/xmqtt/include/xmqtt/store_compact_online.h"
+        "extlibs/xmqtt/include/xmqtt/store_checkpoint_online.h"
       ],
       "internal_headers": [
-        "extlibs/xmqtt/src/internal/xmqtt_store_compact_online.h"
+        "extlibs/xmqtt/src/internal/xmqtt_store_checkpoint_online.h"
       ],
       "sources": [],
       "tests": [],
       "single_tests": [],
-      "examples": [
-        "extlibs/xmqtt/examples/store_compact/main.c"
-      ],
-      "benchmarks": [
-        "extlibs/xmqtt/bench/bench_store_capacity.c"
-      ],
+      "examples": [],
+      "benchmarks": [],
       "docs": [
         "extlibs/xmqtt/docs/store_compact_online.md"
       ]
@@ -2791,7 +2991,9 @@
       "state": "implemented",
       "feature": null,
       "depends": [
-        "xmqtt_store_compact_online",
+        "file_root",
+        "file_lock",
+        "xmqtt_store_checkpoint_online",
         "xmqtt_client_store",
         "dir_temp",
         "memory_stats"
@@ -2808,7 +3010,9 @@
       "examples": [
         "extlibs/xmqtt/examples/store_compact/main.c"
       ],
-      "benchmarks": [],
+      "benchmarks": [
+        "extlibs/xmqtt/bench/bench_store_capacity.c"
+      ],
       "docs": []
     }
   ]

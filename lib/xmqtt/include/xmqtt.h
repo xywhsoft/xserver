@@ -19,6 +19,9 @@
 #endif
 #include <xmqtt/codec311.h>
 #include <xmqtt/server.h>
+#include <xmqtt/server_auth.h>
+#include <xmqtt/server_store.h>
+#include <xmqtt/server_retained_commit.h>
 #if defined(XMQTT_FEATURE_XMQTT) && !defined(XMQTT_FEATURE_XMQTT_NEGOTIATION)
 #error "XMQTT_FEATURE_XMQTT requires XMQTT_FEATURE_XMQTT_NEGOTIATION"
 #endif
@@ -26,11 +29,8 @@
 #include <xmqtt/session.h>
 #include <xmqtt/session_image.h>
 #include <xmqtt/journal.h>
-#include <xmqtt/journal_file.h>
-#include <xmqtt/journal_slot.h>
 #include <xmqtt/journal_worker.h>
 #include <xmqtt/store_write.h>
-#include <xmqtt/store_inbox.h>
 #include <xmqtt/client_store.h>
 #if defined(XMQTT_FEATURE_XMQTT) && !defined(XMQTT_FEATURE_XMQTT_CLIENT_STORE_WS)
 #error "XMQTT_FEATURE_XMQTT requires XMQTT_FEATURE_XMQTT_CLIENT_STORE_WS"
@@ -48,11 +48,11 @@
 #endif
 #include <xmqtt/store_delta.h>
 #include <xmqtt/store_state.h>
-#include <xmqtt/store_compact.h>
-#if defined(XMQTT_FEATURE_XMQTT) && !defined(XMQTT_FEATURE_XMQTT_STORE_COMPACT_ONLINE)
-#error "XMQTT_FEATURE_XMQTT requires XMQTT_FEATURE_XMQTT_STORE_COMPACT_ONLINE"
+#include <xmqtt/store_checkpoint.h>
+#if defined(XMQTT_FEATURE_XMQTT) && !defined(XMQTT_FEATURE_XMQTT_STORE_CHECKPOINT_ONLINE)
+#error "XMQTT_FEATURE_XMQTT requires XMQTT_FEATURE_XMQTT_STORE_CHECKPOINT_ONLINE"
 #endif
-#include <xmqtt/store_compact_online.h>
+#include <xmqtt/store_checkpoint_online.h>
 #include <xmqtt/store_session.h>
 #if defined(XMQTT_FEATURE_XMQTT) && !defined(XMQTT_FEATURE_XMQTT_STORE_SESSION)
 #error "MQTT root requires store Session import"
@@ -80,7 +80,6 @@
 #include <xmqtt/client_dial.h>
 #include <xmqtt/client_tls.h>
 #include <xmqtt/client_tls_resume.h>
-#include <xmqtt/client_inbox.h>
 #include <xmqtt/client_session.h>
 #if defined(XMQTT_FEATURE_XMQTT) && !defined(XMQTT_FEATURE_XMQTT_CLIENT_SESSION_DIAL)
 #error "XMQTT_FEATURE_XMQTT requires XMQTT_FEATURE_XMQTT_CLIENT_SESSION_DIAL"

@@ -1,0 +1,17 @@
+{
+  "engine": {"workers": 1},
+  "services": [
+    {
+      "name": "json-rpc",
+      "class": "http",
+      "enabled": true,
+      "ip": "127.0.0.1",
+      "port": 8081,
+      "recv_limit": 32768,
+      "header_limit": 4096,
+      "body_limit": 8192,
+      "idle_timeout": 5000,
+      "devfile": "main.c"
+    }
+  ]
+}

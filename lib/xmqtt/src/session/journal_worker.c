@@ -1,5 +1,5 @@
 #include <xmqtt/journal_worker.h>
-#include "../internal/xmqtt_store_compact_online.h"
+#include "../internal/xmqtt_store_checkpoint_online.h"
 #include "../internal/xmqtt_journal_worker.h"
 #include "../internal/xmqtt_store_write.h"
 #include <xrt/atomic.h>
@@ -14,20 +14,17 @@ typedef struct xmqttjwitem {
     struct xmqttjwitem *Next,*OwnedNext,*OwnedPrevious;
     xmqttjournalworker* Owner;size_t Allocation;double Deadline;xpromise* Promise;xcancel* Cancel;
     xmqttcommitresult Result;
-#if defined(XMQTT_FEATURE_XMQTT_STORE_INBOX)
-    uint64 InboxKey;
-#endif
 } xmqttjwitem;
-#if defined(XMQTT_FEATURE_XMQTT_STORE_COMPACT_ONLINE)
-typedef struct xmqttjwcompact {
-    xmqttstorecompactconfig Config;
-    xmqttstorecompactresult Result;
-} xmqttjwcompact;
-#define XMQTT_JW_COMPACT_PARAM ,const xmqttstorecompactconfig* Compact
-#define XMQTT_JW_COMPACT_ARG(C) ,C
+#if defined(XMQTT_FEATURE_XMQTT_STORE_CHECKPOINT_ONLINE)
+typedef struct xmqttjwcheckpoint {
+    xmqttstorecheckpointrequest Request;
+    xmqttstorecheckpointresult Result;
+} xmqttjwcheckpoint;
+#define XMQTT_JW_CHECKPOINT_PARAM ,const xmqttstorecheckpointrequest* Checkpoint
+#define XMQTT_JW_CHECKPOINT_ARG(C) ,C
 #else
-#define XMQTT_JW_COMPACT_PARAM
-#define XMQTT_JW_COMPACT_ARG(C)
+#define XMQTT_JW_CHECKPOINT_PARAM
+#define XMQTT_JW_CHECKPOINT_ARG(C)
 #endif
 typedef struct xmqttjwpump {
     struct xmqttjwpump* Next;xmqttjournalworker* Owner;xfuture* Future;bool Ran,Dropped;
@@ -37,14 +34,8 @@ struct xmqttjournalworker {
     xtaskpool* Pool;xmqttjournal* Journal;xmutex Gate;xcond Ready;xatomic32 Refs;
     xmqttjwitem *Head,*Tail,*Owned;xmqttjwpump* Pumps;bool Running;size_t TurnAccepted;
     uintptr_t Low,High;
-#if defined(XMQTT_FEATURE_XMQTT_STORE_COMPACT_ONLINE)
-    xmqttautocompactstate* Auto;
-#endif
 #if defined(XMQTT_FEATURE_XMQTT_STORE_WRITE)
     xmqttstoreprepare Prepare;xmqttstorefinish Finish;ptr Store;
-#if defined(XMQTT_FEATURE_XMQTT_STORE_INBOX)
-    xmqttstoresettle Settle;
-#endif
 #endif
 };
 typedef struct xmqttjwscope {struct xmqttjwscope* Previous;xmqttjournalworker* Owner;} xmqttjwscope;
@@ -106,21 +97,13 @@ static void xmqttJWFinish(xmqttjournalworker* W,xmqttjwitem* J)
 {
     xpromise* P=J->Promise;xcancel* C=J->Cancel;J->Promise=NULL;J->Cancel=NULL;xrtCancelDestroy(C);
     xrtMutexLock(&W->Gate);--W->Info.Requests;xmqttJWCount(&W->Info.Completed);xrtCondBroadcast(&W->Ready);
-#if defined(XMQTT_FEATURE_XMQTT_STORE_INBOX)
-    bool Closed=W->Info.Closed;
-#endif
     xrtMutexUnlock(&W->Gate);
-#if defined(XMQTT_FEATURE_XMQTT_STORE_INBOX)
-    /* Run for every accepted item, including a cancelled native pump. The
-     * model is installed and no worker gate is held before this callback. */
-    if(W->Settle)W->Settle(W->Store,J->InboxKey,&J->Result,Closed);
-#endif
     /* Only this owner can complete P. Publication invokes arbitrary watches
      * outside Gate; their retained result still owns the exact object credits. */
     ptr Value=&J->Result;
-#if defined(XMQTT_FEATURE_XMQTT_STORE_COMPACT_ONLINE)
+#if defined(XMQTT_FEATURE_XMQTT_STORE_CHECKPOINT_ONLINE)
     if(!J->Result.Data.Data){
-        xmqttjwcompact* C=(xmqttjwcompact*)(J+1);
+        xmqttjwcheckpoint* C=(xmqttjwcheckpoint*)(J+1);
         C->Result.Status=J->Result.Status;
         C->Result.Cause=J->Result.Cause;
         Value=&C->Result;
@@ -129,14 +112,14 @@ static void xmqttJWFinish(xmqttjournalworker* W,xmqttjwitem* J)
     if(!xrtPromiseResolveOwned(P,Value,xmqttJWResultFree,J))abort();
     xrtPromiseDestroy(P); /* may free J: no access afterwards */
 }
-#if defined(XMQTT_FEATURE_XMQTT_STORE_COMPACT_ONLINE)
+#if defined(XMQTT_FEATURE_XMQTT_STORE_CHECKPOINT_ONLINE)
 typedef struct xmqttjwstop {
     xmqttjournalworker* Worker;
     xmqttjwitem* Item;
     xcancel* Native;
 } xmqttjwstop;
 
-static bool xmqttJWStopCompact(ptr Context)
+static bool xmqttJWStopCheckpoint(ptr Context)
 {
     const xmqttjwstop* S=Context;
     xrtMutexLock(&S->Worker->Gate);
@@ -144,16 +127,15 @@ static bool xmqttJWStopCompact(ptr Context)
     xrtMutexUnlock(&S->Worker->Gate);
     return Stop;
 }
-static void xmqttJWCompact(xmqttjournalworker* W,xmqttjwitem* J,xcancel* Native,
-    const xmqttstorecompactconfig* Config,xmqttstorecompactresult* Result,xmqttjournalinfo After,
-    xmqttcompactionrequest* Request)
+static void xmqttJWCheckpoint(xmqttjournalworker* W,xmqttjwitem* J,xcancel* Native,
+    const xmqttstorecheckpointrequest* Request,xmqttstorecheckpointresult* Result,xmqttjournalinfo After)
 {
     xerror* Saved=NULL;
     bool LocalFailure=!xrtTrySwapErrorTake(NULL,&Saved);
     xmqttjournalstatus Status=XMQTT_JOURNAL_ERROR;
     if(!LocalFailure){
         xmqttjwstop Stop={W,J,Native};
-        Status=xmqttInternalStoreCompactWork(W->Store,&W->Journal,W,Config,xmqttJWStopCompact,&Stop,Result,Request);
+        Status=xmqttInternalStoreCheckpointWork(W->Store,&W->Journal,W,Request,xmqttJWStopCheckpoint,&Stop,Result);
         if(!xmqttInternalJournalWorkerInfo(W->Journal,W,&After))abort();
         if(Status>=XMQTT_JOURNAL_EMPTY){
             xerror* Discard=NULL;
@@ -176,75 +158,10 @@ static void xmqttJWCompact(xmqttjournalworker* W,xmqttjwitem* J,xcancel* Native,
     xrtMutexUnlock(&W->Gate);
 }
 
-/* Gate held. A cooldown permits a later foreground request to retry a
- * definite transient failure even when there is no room to grow the file. */
-static bool xmqttJWAutoDue(const xmqttautocompactstate* A,uint64 End)
-{return End>=A->Info.NextEligibleBytes||(A->Info.RetryAfter>0&&xrtTimer()>=A->Info.RetryAfter);}
-
-/* The sole pump owns the actual Journal. Configuration is immutable until
- * this pump is idle, and the application can copy its counters under Gate. */
-static bool xmqttJWAutoCompact(xmqttjournalworker* W,xmqttjwitem* Pressure,xcancel* Native,
-    xmqttcompactionrequest* Request)
-{
-    xrtMutexLock(&W->Gate);
-    xmqttautocompactstate* A=W->Auto;
-    xmqttjournalinfo Before=W->Info.Journal;
-    bool Repeated=Request&&A&&A->DeniedEnd==Before.CommittedEnd&&
-        Request->Operations>=A->DeniedOperations&&Request->Bytes>=A->DeniedBytes;
-    bool Eligible=A&&!Repeated&&xmqttJWAutoDue(A,Before.CommittedEnd)&&
-        (Pressure||(!W->Head&&!W->Info.Requests&&Before.CommittedEnd>=A->Config.TriggerBytes))&&
-        xmqttJWStop(W,Pressure,Native)==XMQTT_COMMIT_OK;
-    if(Eligible){
-        A->Info.Running=true;
-        W->Info.Busy=true;
-        xmqttJWCount(&A->Info.Attempts);
-    }
-    xrtMutexUnlock(&W->Gate);
-    if(!Eligible)return false;
-
-    xmqttstorecompactresult Result={0};
-    xmqttJWCompact(W,Pressure,Native,&A->Config.Compact,&Result,Before,Request);
-    bool Rotated=Result.Effect==XMQTT_JOURNAL_COMMITTED;
-    xrtMutexLock(&W->Gate);
-    uint64 End=W->Info.Journal.CommittedEnd,Retry=A->Config.RetryGrowthBytes;
-    if(Rotated){
-        xmqttJWCount(&A->Info.Rotations);
-        A->DeniedEnd=A->Info.NextEligibleBytes=0;
-        A->Info.RetryAfter=0;
-    }else if(Request&&Request->NoRoom){
-        /* Larger requests share this bound at the same cut. Keep smaller
-         * requests eligible for their own checkpoint headroom check. */
-        A->DeniedEnd=Before.CommittedEnd;
-        A->DeniedOperations=Request->Operations;
-        A->DeniedBytes=Request->Bytes;
-    }else{
-        A->Info.NextEligibleBytes=Retry>UINT64_MAX-End?UINT64_MAX:End+Retry;
-        bool Transient=!W->Info.Closed&&
-            (Result.StorageStatus==XMQTT_JOURNAL_IO||Result.StorageStatus==XMQTT_JOURNAL_BUSY||
-             Result.StorageStatus==XMQTT_JOURNAL_ERROR);
-        A->Info.RetryAfter=Transient&&A->Config.RetryDelayMs?xrtTimer()+(double)A->Config.RetryDelayMs/1000.0:0;
-    }
-    A->Info.Status=Result.Status;A->Info.StorageStatus=Result.StorageStatus;A->Info.Effect=Result.Effect;
-    A->Info.Generation=Result.Generation;
-    A->Info.PreviousBytes=Result.PreviousBytes;A->Info.Bytes=Result.Bytes;
-    A->Info.Running=false;
-#if defined(XMQTT_FEATURE_XMQTT_STORE_INBOX)
-    bool Closed=W->Info.Closed;
-#endif
-    xrtMutexUnlock(&W->Gate);
-#if defined(XMQTT_FEATURE_XMQTT_STORE_INBOX)
-    if(Closed&&W->Settle){
-        xmqttcommitresult Failed={.Status=Result.Status,.Effect=Result.Effect};
-        W->Settle(W->Store,0,&Failed,Closed);
-    }
-#endif
-    xrtErrorFree((xerror*)Result.Cause);
-    return Rotated;
-}
 #endif
 
 static void xmqttJWCommitOne(xmqttjournalworker* W,xmqttjwitem* J,xcancel* Cancel,
-    xmqttjournalinfo Before XMQTT_SW_PRESSURE_PARAM)
+    xmqttjournalinfo Before)
 {
     if(J->Result.Status==XMQTT_COMMIT_OK){
         xerror* Saved=NULL;bool LocalFailure=!xrtTrySwapErrorTake(NULL,&Saved);
@@ -252,8 +169,7 @@ static void xmqttJWCommitOne(xmqttjournalworker* W,xmqttjwitem* J,xcancel* Cance
         if(!LocalFailure){uint64 Sequence=0;
 #if defined(XMQTT_FEATURE_XMQTT_STORE_WRITE)
             if(W->Prepare){
-                J->Result.Status=W->Prepare(W->Store,J->Result.Data XMQTT_SW_INBOX_ARG(J->InboxKey)
-                    XMQTT_SW_PRESSURE_ARG(Request));PolicyRefused=J->Result.Status!=XMQTT_COMMIT_OK;
+                J->Result.Status=W->Prepare(W->Store,J->Result.Data);PolicyRefused=J->Result.Status!=XMQTT_COMMIT_OK;
                 if(PolicyRefused&&(J->Result.Status==XMQTT_COMMIT_INVALID||J->Result.Status==XMQTT_COMMIT_INITIALIZATION))J->Result.Cause=xrtErrorRef(xrtGetError());
                 if(!PolicyRefused){xrtMutexLock(&W->Gate);J->Result.Status=xmqttJWStop(W,J,Cancel);xrtMutexUnlock(&W->Gate);PolicyRefused=J->Result.Status!=XMQTT_COMMIT_OK;}
             }
@@ -283,66 +199,27 @@ static xtaskoutcome xmqttJWPump(xcancel* Cancel,ptr Data,xtaskvalue* Value)
 {
     (void)Value;xmqttjwpump* T=Data;xmqttjournalworker* W=T->Owner;xmqttjwscope Scope={xmqttJWCurrent,W};xmqttJWCurrent=&Scope;
     xrtMutexLock(&W->Gate);while(W->Info.Scheduling)xrtCondWait(&W->Ready,&W->Gate);T->Ran=true;xrtMutexUnlock(&W->Gate);
-#if defined(XMQTT_FEATURE_XMQTT_STORE_COMPACT_ONLINE)
-    bool IdleChecked=false;
-#endif
     for(;;){
         xrtMutexLock(&W->Gate);xmqttjwitem* J=W->Head;
         if(!J){
-#if defined(XMQTT_FEATURE_XMQTT_STORE_COMPACT_ONLINE)
-            if(!IdleChecked&&W->Auto&&!W->Info.Requests&&!W->Info.Closed&&
-               W->Info.Journal.CommittedEnd>=W->Auto->Config.TriggerBytes&&
-               xmqttJWAutoDue(W->Auto,W->Info.Journal.CommittedEnd)){
-                IdleChecked=true;
-                xrtMutexUnlock(&W->Gate);
-                (void)xmqttJWAutoCompact(W,NULL,Cancel,NULL);
-                continue;
-            }
-#endif
             W->Running=false;W->Info.Busy=false;xrtMutexUnlock(&W->Gate);break;
         }
         W->Head=J->Next;if(!W->Head)W->Tail=NULL;--W->Info.Queued;W->Info.Busy=true;
         J->Result.Status=xmqttJWStop(W,J,Cancel);xmqttjournalinfo Before=W->Info.Journal;xrtMutexUnlock(&W->Gate);
-#if defined(XMQTT_FEATURE_XMQTT_STORE_COMPACT_ONLINE)
+#if defined(XMQTT_FEATURE_XMQTT_STORE_CHECKPOINT_ONLINE)
         if(!J->Result.Data.Data){
             if(J->Result.Status==XMQTT_COMMIT_OK){
-                xmqttjwcompact* C=(xmqttjwcompact*)(J+1);
-                xmqttJWCompact(W,J,Cancel,&C->Config,&C->Result,Before,NULL);
+                xmqttjwcheckpoint* C=(xmqttjwcheckpoint*)(J+1);
+                xmqttJWCheckpoint(W,J,Cancel,&C->Request,&C->Result,Before);
                 J->Result.Status=C->Result.Status;
                 J->Result.Effect=C->Result.Effect;
                 J->Result.Cause=C->Result.Cause;
-                if(C->Result.Effect==XMQTT_JOURNAL_COMMITTED){
-                    xrtMutexLock(&W->Gate);
-                    if(W->Auto){
-                        W->Auto->DeniedEnd=W->Auto->Info.NextEligibleBytes=0;
-                        W->Auto->Info.RetryAfter=0;
-                    }
-                    xrtMutexUnlock(&W->Gate);
-                    IdleChecked=true;
-                }
             }
             xmqttJWFinish(W,J);
             continue;
         }
-        xmqttcompactionrequest Request={0};
 #endif
-        xmqttJWCommitOne(W,J,Cancel,Before XMQTT_SW_PRESSURE_ARG(W->Auto?&Request:NULL));
-#if defined(XMQTT_FEATURE_XMQTT_STORE_COMPACT_ONLINE)
-        /* Both limits precede the write. The typed plan is already disposed,
-         * and the original request, deadline and ACK reservation stay live. */
-        if(W->Auto&&J->Result.Status==XMQTT_COMMIT_LIMIT&&
-           (Request.ReplayBlocked||(J->Result.AppendStatus==XMQTT_JOURNAL_LIMIT&&
-            xmqttInternalJournalCompactFilePressure(W->Journal,J->Result.Data.Size)))){
-            IdleChecked=true;
-            bool Rotated=xmqttJWAutoCompact(W,J,Cancel,&Request);
-            xrtMutexLock(&W->Gate);
-            if(W->Info.Failed)J->Result.Status=XMQTT_COMMIT_STORAGE;
-            else if(Rotated)J->Result.Status=xmqttJWStop(W,J,Cancel);
-            Before=W->Info.Journal;
-            xrtMutexUnlock(&W->Gate);
-            if(Rotated)xmqttJWCommitOne(W,J,Cancel,Before XMQTT_SW_PRESSURE_ARG(NULL));
-        }
-#endif
+        xmqttJWCommitOne(W,J,Cancel,Before);
         xmqttJWFinish(W,J);
     }
     xmqttJWCurrent=Scope.Previous;return XTASK_SUCCESS;
@@ -375,10 +252,7 @@ XMQTT_API bool xmqttJournalWorkerCreate(xtaskpool* Pool,xmqttjournal* Journal,co
     *Out=W;return true;
 }
 static xmqttjournaladmission xmqttJWAppendAt(xmqttjournalworker* W,xbytesview Data,double Deadline,xfuture** Out
-#if defined(XMQTT_FEATURE_XMQTT_STORE_INBOX)
-    ,uint64 InboxKey
-#endif
-    XMQTT_JW_COMPACT_PARAM
+    XMQTT_JW_CHECKPOINT_PARAM
 )
 {
     if(!W||isnan(Deadline)||!xmqttJWSpan(Data.Data,Data.Size)||!xmqttJWSpan(Out,sizeof(*Out))||!xmqttJWSeparate(Out,sizeof(*Out),Data.Data,Data.Size)){
@@ -390,14 +264,14 @@ static xmqttjournaladmission xmqttJWAppendAt(xmqttjournalworker* W,xbytesview Da
     if(W->Info.Closed){A=XMQTT_JWORK_CLOSED;goto Refuse;}
     if(Data.Size>W->Config.MaxTransactionBytes||Data.Size>SIZE_MAX-sizeof(*J)||W->Info.Requests>=W->Config.MaxRequests||W->Info.Objects>=W->Config.MaxObjects||W->Info.Scheduling||!W->Config.WorkTransactions||(W->Running&&W->TurnAccepted>=W->Config.WorkTransactions))goto Overload;
     N=sizeof(*J)+Data.Size;
-#if defined(XMQTT_FEATURE_XMQTT_STORE_COMPACT_ONLINE)
-    if(Compact)N=sizeof(*J)+sizeof(xmqttjwcompact);
+#if defined(XMQTT_FEATURE_XMQTT_STORE_CHECKPOINT_ONLINE)
+    if(Checkpoint)N=sizeof(*J)+sizeof(xmqttjwcheckpoint);
 #endif
     if(N>W->Config.MaxBytes-W->Info.Bytes)goto Overload;
     ++W->Info.Requests;++W->Info.Objects;W->Info.Bytes+=N;xmqttJWRef(W);Reserved=true;xrtMutexUnlock(&W->Gate);
     J=xrtCalloc(1,N);if(!J)goto End;J->Owner=W;J->Allocation=N;J->Deadline=Deadline;
-#if defined(XMQTT_FEATURE_XMQTT_STORE_COMPACT_ONLINE)
-    if(Compact)((xmqttjwcompact*)(J+1))->Config=*Compact;
+#if defined(XMQTT_FEATURE_XMQTT_STORE_CHECKPOINT_ONLINE)
+    if(Checkpoint)((xmqttjwcheckpoint*)(J+1))->Request=*Checkpoint;
     else
 #endif
     {
@@ -405,9 +279,6 @@ static xmqttjournaladmission xmqttJWAppendAt(xmqttjournalworker* W,xbytesview Da
         J->Result.Data=(xbytesview){(const unsigned char*)(J+1),Data.Size};
         if(Data.Size)memcpy(J+1,Data.Data,Data.Size);
     }
-#if defined(XMQTT_FEATURE_XMQTT_STORE_INBOX)
-    J->InboxKey=InboxKey;
-#endif
     J->Promise=xrtPromiseCreate(&F,NULL);if(!J->Promise)goto End;J->Cancel=xrtPromiseCancelToken(J->Promise);if(!J->Cancel)goto End;
     xrtMutexLock(&W->Gate);
     if(W->Info.Closed){A=XMQTT_JWORK_CLOSED;goto Refuse;}
@@ -444,43 +315,17 @@ XMQTT_API xmqttjournaladmission xmqttJournalWorkerAppendAsync(xmqttjournalworker
     double Deadline=Timeout<0?INFINITY:xrtTimer()+(double)Timeout/1000.0;
     if(Timeout<XRT_WAIT_FOREVER){xmqttJWError(XERR_ARGUMENT,"invalid append timeout");return XMQTT_JWORK_ERROR;}
     return xmqttJWAppendAt(W,Data,Deadline,Out
-#if defined(XMQTT_FEATURE_XMQTT_STORE_INBOX)
-        ,0
-#endif
-        XMQTT_JW_COMPACT_ARG(NULL)
+        XMQTT_JW_CHECKPOINT_ARG(NULL)
     );
 }
 #if defined(XMQTT_FEATURE_XMQTT_STORE_WRITE)
-XMQTT_INTERNAL xmqttjournaladmission xmqttInternalJournalWorkerAppendAt(xmqttjournalworker* W,xbytesview Data,double Deadline,xfuture** Out XMQTT_SW_INBOX_PARAM)
-{return xmqttJWAppendAt(W,Data,Deadline,Out XMQTT_SW_INBOX_ARG(InboxKey) XMQTT_JW_COMPACT_ARG(NULL));}
+XMQTT_INTERNAL xmqttjournaladmission xmqttInternalJournalWorkerAppendAt(xmqttjournalworker* W,xbytesview Data,double Deadline,xfuture** Out)
+{return xmqttJWAppendAt(W,Data,Deadline,Out XMQTT_JW_CHECKPOINT_ARG(NULL));}
 #endif
-#if defined(XMQTT_FEATURE_XMQTT_STORE_COMPACT_ONLINE)
-XMQTT_INTERNAL xmqttjournaladmission xmqttInternalJournalCompactSubmit(xmqttjournalworker* W,
-    const xmqttstorecompactconfig* Config,double Deadline,xfuture** Out)
-{return xmqttJWAppendAt(W,(xbytesview){0},Deadline,Out XMQTT_SW_INBOX_ARG(0) XMQTT_JW_COMPACT_ARG(Config));}
-XMQTT_INTERNAL bool xmqttInternalJournalAutoCompactSet(xmqttjournalworker* W,
-    xmqttautocompactstate* State,const xmqttstoreautocompactconfig* Config)
-{
-    xrtMutexLock(&W->Gate);
-    bool OK=!W->Running&&!W->Info.Requests&&!W->Info.Scheduling&&!W->Info.Closed&&
-        (!Config||xmqttInternalJournalCompactAvailable(W->Journal,W));
-    if(OK){
-        if(Config){
-            *State=(xmqttautocompactstate){.Config=*Config,.Info={.Size=sizeof(State->Info),.Enabled=true}};
-            W->Auto=State;
-        }else W->Auto=NULL;
-    }
-    xrtMutexUnlock(&W->Gate);
-    return OK?true:xmqttJWError(XERR_STATE,"auto compaction requires an idle open slot Writer");
-}
-XMQTT_INTERNAL bool xmqttInternalJournalAutoCompactInfo(xmqttjournalworker* W,xmqttstoreautocompactinfo* Info)
-{
-    xrtMutexLock(&W->Gate);
-    bool OK=xmqttJWOutput(W,Info,sizeof(*Info));
-    if(OK)*Info=W->Auto?W->Auto->Info:(xmqttstoreautocompactinfo){.Size=sizeof(*Info)};
-    xrtMutexUnlock(&W->Gate);
-    return OK?true:xmqttJWError(XERR_ARGUMENT,"invalid auto compaction output");
-}
+#if defined(XMQTT_FEATURE_XMQTT_STORE_CHECKPOINT_ONLINE)
+XMQTT_INTERNAL xmqttjournaladmission xmqttInternalJournalCheckpointSubmit(xmqttjournalworker* W,
+    const xmqttstorecheckpointrequest* Request,double Deadline,xfuture** Out)
+{return xmqttJWAppendAt(W,(xbytesview){0},Deadline,Out XMQTT_JW_CHECKPOINT_ARG(Request));}
 #endif
 XMQTT_API bool xmqttJournalWorkerInfo(xmqttjournalworker* W,xmqttjournalworkerinfo* I)
 {
@@ -515,22 +360,16 @@ XMQTT_API bool xmqttJournalWorkerDestroy(xmqttjournalworker* W)
     if(!xmqttJournalWorkerClose(W)||xmqttJournalWorkerWaitFor(W,XRT_WAIT_FOREVER)!=XWAIT_OK)return false;
     if(!xmqttInternalJournalWorkerDestroy(W->Journal,W))return false;
     W->Journal=NULL;W->Pool=NULL;
-#if defined(XMQTT_FEATURE_XMQTT_STORE_COMPACT_ONLINE)
-    W->Auto=NULL;
-#endif
     xmqttJWDrop(W);return true;
 }
 
 #if defined(XMQTT_FEATURE_XMQTT_STORE_WRITE)
-XMQTT_INTERNAL bool xmqttInternalJournalWorkerBind(xmqttjournalworker* W,xmqttstoreprepare Prepare,xmqttstorefinish Finish,ptr Context XMQTT_SW_SETTLE_PARAM)
+XMQTT_INTERNAL bool xmqttInternalJournalWorkerBind(xmqttjournalworker* W,xmqttstoreprepare Prepare,xmqttstorefinish Finish,ptr Context)
 {
     if(!W||!Prepare||!Finish||!Context)return xmqttJWError(XERR_ARGUMENT,"invalid private semantic owner hooks");
     xrtMutexLock(&W->Gate);bool OK=!W->Prepare&&!W->Info.Accepted&&!W->Info.Closed&&!W->Info.Requests&&!W->Info.Tasks;
     if(OK){
         W->Prepare=Prepare;W->Finish=Finish;W->Store=Context;
-#if defined(XMQTT_FEATURE_XMQTT_STORE_INBOX)
-        W->Settle=Settle;
-#endif
     }xrtMutexUnlock(&W->Gate);return OK;
 }
 #endif

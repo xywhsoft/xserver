@@ -1,6 +1,6 @@
 #include <xmqtt/store_state.h>
-#include "../internal/xmqtt_store_compact_online.h"
-#include <xmqtt/store_compact.h>
+#include "../internal/xmqtt_store_checkpoint_online.h"
+#include <xmqtt/store_checkpoint.h>
 #include "../internal/xmqtt_store_packet.h"
 #include <xrt/memory.h>
 #include "../internal/xmqtt_journal_replay.h"
@@ -14,25 +14,17 @@
 typedef struct xmqttstoreentry {
     struct xmqttstoreentry *Next,*Previous,*KeyNext,*IdNext;
     xmqttstoreview View;size_t Allocation;unsigned Receive;bool Out;
-#if defined(XMQTT_FEATURE_XMQTT_STORE_INBOX)
-    struct xmqttstoreentry* ReadyNext;
-    uint64 Lease;
-#endif
 } xmqttstoreentry;
 struct xmqttstorestate {
     xmqttstorestateconfig Config;xmqttstorestateinfo Info;
     xmqttstoreentry *Head,*Tail,**Keys,**Ids,**Views[3];size_t Buckets;
     uint32 Expiry;uint64 ClosedWall;bool Opened,Live;
     uintptr_t Lowest,Highest;
-#if defined(XMQTT_FEATURE_XMQTT_STORE_COMPACT_ONLINE)
+#if defined(XMQTT_FEATURE_XMQTT_STORE_CHECKPOINT_ONLINE)
     bool ProjectionDirty;
 #endif
 #if defined(XMQTT_FEATURE_XMQTT_STORE_WRITE)
     const void* WriteOwner;bool WriteEstablished;xmqttstoreplan *Plan,*Retiring;uint32 JournalChain;uint64 JournalEnd;xstrview ExpectedId;
-#endif
-#if defined(XMQTT_FEATURE_XMQTT_STORE_INBOX)
-    xmqttstoreentry *InboxReadyHead,*InboxReadyTail;
-    bool InboxEnabled;
 #endif
 };
 static bool xmqttSSpan(const void* P,size_t N){return (P||!N)&&xrtMemRangeValid(P,N);}
@@ -92,13 +84,7 @@ static xmqttstorechange* xmqttSPlanTouch(xmqttstoreplan* P,xmqttstoreentry* E,bo
 {
     if(P->Count==P->Capacity)abort(); /* batch-derived bound is established before allocation */
     xmqttstorechange* N=P->Nodes+P->Count++;
-#if defined(XMQTT_FEATURE_XMQTT_STORE_INBOX)
-    /* Only the publisher under the Writer gate touches live lease metadata.
-     * Staging outside that gate copies only the immutable model prefix. */
-    memcpy(&N->Value,E,offsetof(xmqttstoreentry,ReadyNext));
-#else
     N->Value=*E;
-#endif
     N->Base=Fresh?NULL:E;N->Fresh=Fresh?E:NULL;N->Alive=true;
     size_t B=xmqttSPlanKey(P,E->View.Key);N->KeyNext=P->Keys[B];P->Keys[B]=N;xmqttSPlanLinkId(P,N);return N;
 }
@@ -152,9 +138,6 @@ static void xmqttSDelete(xmqttstorestate* S,xmqttstoreentry* E)
 #if defined(XMQTT_FEATURE_XMQTT_STORE_WRITE)
     if(S->Plan){((xmqttstorechange*)E)->Alive=false;S->Info.MemoryBytes-=E->Allocation;return;}
 #endif
-#if defined(XMQTT_FEATURE_XMQTT_STORE_INBOX)
-    if(S->InboxEnabled&&E->View.InboxPending&&!(E->Lease&XMQTT_INBOX_ACKING))abort();
-#endif
     xmqttstoreentry** P=&S->Keys[xmqttSKeyBucket(S,E->View.Key)];while(*P!=E)P=&(*P)->KeyNext;*P=E->KeyNext;
     if(E->Previous)E->Previous->Next=E->Next;else S->Head=E->Next;
     if(E->Next)E->Next->Previous=E->Previous;else S->Tail=E->Previous;
@@ -166,7 +149,7 @@ static void xmqttSDelete(xmqttstorestate* S,xmqttstoreentry* E)
 }
 static void xmqttSClear(xmqttstorestate* S)
 {
-#if defined(XMQTT_FEATURE_XMQTT_STORE_COMPACT_ONLINE)
+#if defined(XMQTT_FEATURE_XMQTT_STORE_CHECKPOINT_ONLINE)
     S->ProjectionDirty=false;
 #endif
 #if defined(XMQTT_FEATURE_XMQTT_STORE_WRITE)
@@ -204,8 +187,10 @@ static xmqttstorestatus xmqttSAdd(xmqttstorestate* S,xmqttstoreview View,bool Ou
     if(!E)return XMQTT_STORE_ERROR;
     memset(E,0,sizeof(*E));
     E->Allocation=N;E->Out=Out;E->Receive=Receive;E->View=View;
-    E->View.Wire.Data=(const unsigned char*)(E+1);
-    memcpy(E+1,View.Wire.Data,View.Wire.Size);
+    if(View.Wire.Size){
+        E->View.Wire.Data=(const unsigned char*)(E+1);
+        memcpy(E+1,View.Wire.Data,View.Wire.Size);
+    }else E->View.Wire.Data=NULL;
 #if defined(XMQTT_FEATURE_XMQTT_STORE_WRITE)
     if(S->Plan){S->Plan->PhysicalBytes+=N;xmqttSPlanTouch(S->Plan,E,true);
     }else
@@ -230,9 +215,10 @@ static xmqttstorestatus xmqttSAdd(xmqttstorestate* S,xmqttstoreview View,bool Ou
 static xmqttstorestatus xmqttSInsert(xmqttstorestate* S,const xmqttstoredelta* D)
 {
     bool Out=D->Type==XMQTT_STORE_OUT_PUT;
-    uint8 Qos=(D->Data.Data[0]>>1)&3u;
+    bool Track=D->Type==XMQTT_STORE_IN_TRACK;
+    uint8 Qos=Track?2u:(D->Data.Data[0]>>1)&3u;
     xmqttstoreview View={.Epoch=D->Epoch,.Key=D->Key,.Identifier=D->Identifier,.Qos=Qos,
-        .Attempted=(D->Flags&1u)!=0,.Sent=(D->Flags&2u)!=0,.InboxPending=!Out,.Wire=D->Data};
+        .Attempted=(D->Flags&1u)!=0,.Sent=(D->Flags&2u)!=0,.InboxPending=!Out&&!Track,.Wire=D->Data};
     return xmqttSAdd(S,View,Out,!Out&&Qos==2?2u:0u);
 }
 static xmqttstorestatus xmqttSApply(xmqttstorestate* S,const xmqttstoredelta* D)
@@ -293,7 +279,8 @@ static xmqttstorestatus xmqttSApply(xmqttstorestate* S,const xmqttstoredelta* D)
 #if defined(XMQTT_FEATURE_XMQTT_STORE_WRITE)
             if(S->Plan&&!S->WriteEstablished)return xmqttSError(XMQTT_STORE_STATE_ERROR,"fresh broker OPEN is required before live flow transitions");
 #endif
-            if(D->Type==XMQTT_STORE_OUT_PUT||D->Type==XMQTT_STORE_IN_ACCEPT)return xmqttSInsert(S,D);
+            if(D->Type==XMQTT_STORE_OUT_PUT||D->Type==XMQTT_STORE_IN_ACCEPT||D->Type==XMQTT_STORE_IN_TRACK)
+                return xmqttSInsert(S,D);
             xmqttstoreentry* E=xmqttSFind(S,D->Key);
             if(!E||E->View.Epoch!=D->Epoch||E->View.Identifier!=D->Identifier)return xmqttSError(XMQTT_STORE_CORRUPT,"stale flow key/identifier");
             if(D->Type==XMQTT_STORE_OUT_ATTEMPT){
@@ -388,9 +375,9 @@ enum {
     XMQTT_CK_OUT=1, XMQTT_CK_ATTEMPT=2, XMQTT_CK_SENT=4,
     XMQTT_CK_PUBREL=8, XMQTT_CK_INBOX=16, XMQTT_CK_RECEIVE=32
 };
-typedef struct xmqttstorecheckpoint {
+typedef struct xmqttcheckpointcursor {
     uint64 Remaining,LastKey;
-} xmqttstorecheckpoint;
+} xmqttcheckpointcursor;
 
 static uint64 xmqttSCGet(const unsigned char* P,unsigned Bytes)
 {
@@ -398,7 +385,7 @@ static uint64 xmqttSCGet(const unsigned char* P,unsigned Bytes)
     for(unsigned I=0;I<Bytes;++I)Value=(Value<<8)|P[I];
     return Value;
 }
-static xmqttstorestatus xmqttSCBegin(xmqttstorestate* S,xbytesview Data,xmqttstorecheckpoint* Cut)
+static xmqttstorestatus xmqttSCBegin(xmqttstorestate* S,xbytesview Data,xmqttcheckpointcursor* Cut)
 {
     const unsigned char* B=Data.Data;
     if(Data.Size<XMQTT_CK_HEADER||B[8]!=1||B[9]!=S->Info.Version||B[11]||xmqttSCGet(B+60,4))
@@ -424,7 +411,7 @@ static xmqttstorestatus xmqttSCBegin(xmqttstorestate* S,xbytesview Data,xmqttsto
     if(Status!=XMQTT_STORE_DONE)return Status;
     S->Info.HasSession=HasSession;S->Opened=Opened;S->Live=Live;
     S->Expiry=Expiry;S->ClosedWall=Closed;
-    *Cut=(xmqttstorecheckpoint){Count,LastKey};
+    *Cut=(xmqttcheckpointcursor){Count,LastKey};
     if(!Count)S->Info.LastKey=LastKey;
     return XMQTT_STORE_DONE;
 }
@@ -433,8 +420,10 @@ static xmqttstorestatus xmqttSCEntry(xmqttstorestate* S,const unsigned char* H,x
 {
     uint8 Flags=H[22],Reason=H[23];
     bool Out=(Flags&XMQTT_CK_OUT)!=0,Receive=(Flags&XMQTT_CK_RECEIVE)!=0;
+    if(!Wire.Size&&(!Receive||(Flags&~(XMQTT_CK_RECEIVE|XMQTT_CK_PUBREL))||!xmqttSCGet(H+20,2)))
+        return xmqttSError(XMQTT_STORE_CORRUPT,"invalid metadata-only receive checkpoint");
     xmqttstoreview View={.Key=xmqttSCGet(H,8),.Epoch=xmqttSCGet(H+8,8),.Identifier=(uint16)xmqttSCGet(H+20,2),
-        .Qos=(Wire.Data[0]>>1)&3u,.Wire=Wire,.PubrecReason=Reason,
+        .Qos=Wire.Size?(Wire.Data[0]>>1)&3u:2u,.Wire=Wire,.PubrecReason=Reason,
         .Attempted=(Flags&XMQTT_CK_ATTEMPT)!=0,.Sent=(Flags&XMQTT_CK_SENT)!=0,
         .Pubrel=(Flags&XMQTT_CK_PUBREL)!=0,.InboxPending=(Flags&XMQTT_CK_INBOX)!=0};
     if((Flags&~63u)||!View.Key||View.Key>LastKey||!View.Epoch||View.Epoch>S->Info.Epoch||
@@ -444,14 +433,16 @@ static xmqttstorestatus xmqttSCEntry(xmqttstorestate* S,const unsigned char* H,x
              (Reason&&(!View.Pubrel||Reason!=0x10||S->Info.Version!=XMQTT_VERSION_5))):
             ((!Receive&&!View.InboxPending)||View.Attempted||View.Sent||Reason)))
         return xmqttSError(XMQTT_STORE_CORRUPT,"invalid store checkpoint flow stage or flags");
-    xmqttstoredelta Packet={.Type=Out?XMQTT_STORE_OUT_PUT:XMQTT_STORE_IN_ACCEPT,
-        .Identifier=View.Identifier,.Data=Wire};
-    xmqttstoredeltastatus Decode=xmqttInternalStorePacket(&S->Config.Delta,&Packet,Properties,Capacity);
-    if(Decode!=XMQTT_STORE_DELTA_DONE)return Decode==XMQTT_STORE_DELTA_LIMIT?XMQTT_STORE_LIMIT:
-        Decode==XMQTT_STORE_DELTA_ERROR?XMQTT_STORE_ERROR:XMQTT_STORE_CORRUPT;
+    if(Wire.Size){
+        xmqttstoredelta Packet={.Type=Out?XMQTT_STORE_OUT_PUT:XMQTT_STORE_IN_ACCEPT,
+            .Identifier=View.Identifier,.Data=Wire};
+        xmqttstoredeltastatus Decode=xmqttInternalStorePacket(&S->Config.Delta,&Packet,Properties,Capacity);
+        if(Decode!=XMQTT_STORE_DELTA_DONE)return Decode==XMQTT_STORE_DELTA_LIMIT?XMQTT_STORE_LIMIT:
+            Decode==XMQTT_STORE_DELTA_ERROR?XMQTT_STORE_ERROR:XMQTT_STORE_CORRUPT;
+    }
     return xmqttSAdd(S,View,Out,Receive?(View.Pubrel?3u:2u):0u);
 }
-static xmqttstorestatus xmqttSCRows(xmqttstorestate* S,xbytesview Data,xmqttstorecheckpoint* Cut,
+static xmqttstorestatus xmqttSCRows(xmqttstorestate* S,xbytesview Data,xmqttcheckpointcursor* Cut,
     xmqttproperty* Properties,size_t Capacity,uint64* Operations)
 {
     if(Data.Size<XMQTT_CK_CHUNK||memcmp(Data.Data,"XMQCROW",8)||xmqttSCGet(Data.Data+12,4))
@@ -467,7 +458,7 @@ static xmqttstorestatus xmqttSCRows(xmqttstorestate* S,xbytesview Data,xmqttstor
         const unsigned char* H=Data.Data+At;
         size_t Bytes=(size_t)xmqttSCGet(H+16,4);
         At+=XMQTT_CK_ENTRY;
-        if(!Bytes||Bytes>Data.Size-At)
+        if(Bytes>Data.Size-At)
             return xmqttSError(XMQTT_STORE_CORRUPT,"invalid checkpoint packet length");
         xmqttstorestatus Status=xmqttSCEntry(S,H,(xbytesview){Data.Data+At,Bytes},Cut->LastKey,Properties,Capacity);
         if(Status!=XMQTT_STORE_DONE)return Status;
@@ -481,12 +472,13 @@ static xmqttstorestatus xmqttSCRows(xmqttstorestate* S,xbytesview Data,xmqttstor
 }
 
 static xmqttstorestatus xmqttSRecover(xmqttjournal* J,const xmqttstorestateconfig* Config,
-    xmqttstorestate** Out,bool ProjectExpiry)
+    xmqttstorestate** ResultState,void* Out,bool ProjectExpiry)
 {
+    const size_t OutBytes=sizeof(*ResultState);
     xmqttstorestateconfig K;
-    if(!xmqttSConfig(Config,&K)||!xmqttSSpan(Out,sizeof(*Out))||!xmqttSSeparate(Out,sizeof(*Out),Config,sizeof(*Config))||
-       !xmqttSSeparate(Out,sizeof(*Out),K.Binding.Data,K.Binding.Size)||!xmqttSSeparate(Out,sizeof(*Out),K.ClientId.Data,K.ClientId.Size))return xmqttSError(XMQTT_STORE_ERROR,"invalid recovery inputs/config or overlap");
-    uint64 Transactions=0;if(!xmqttJournalReplayStart(J,K.Delta.Version,K.Binding,K.Generation,Out,sizeof(*Out),&Transactions))return XMQTT_STORE_STATE_ERROR;
+    if(!xmqttSConfig(Config,&K)||!xmqttSSpan(Out,OutBytes)||!xmqttSSeparate(Out,OutBytes,Config,sizeof(*Config))||
+       !xmqttSSeparate(Out,OutBytes,K.Binding.Data,K.Binding.Size)||!xmqttSSeparate(Out,OutBytes,K.ClientId.Data,K.ClientId.Size))return xmqttSError(XMQTT_STORE_ERROR,"invalid recovery inputs/config or overlap");
+    uint64 Transactions=0;if(!xmqttJournalReplayStart(J,K.Delta.Version,K.Binding,K.Generation,Out,OutBytes,&Transactions))return XMQTT_STORE_STATE_ERROR;
     if(Transactions>K.MaxTransactions)return XMQTT_STORE_LIMIT;
     if(K.MaxInbox>SIZE_MAX-K.MaxOutgoing-K.MaxIncoming)return XMQTT_STORE_LIMIT;
     size_t Slots=K.MaxOutgoing+K.MaxIncoming+K.MaxInbox,Buckets=Slots?8u:0;
@@ -503,7 +495,7 @@ static xmqttstorestatus xmqttSRecover(xmqttjournal* J,const xmqttstorestateconfi
     S->Keys=(xmqttstoreentry**)(S+1);S->Ids=S->Keys+Buckets;S->Views[0]=S->Ids+Buckets;S->Views[1]=S->Views[0]+K.MaxOutgoing;S->Views[2]=S->Views[1]+K.MaxIncoming;
     unsigned char* Binding=(unsigned char*)(S->Views[2]+K.MaxInbox);memcpy(Binding,K.Binding.Data,K.Binding.Size);S->Config.Binding=(xbytesview){Binding,K.Binding.Size};
     if(Ops){D=xrtMalloc(Ops);if(!D)goto Finish;S->Info.MemoryBytes+=Ops;}if(Props){P=xrtMalloc(Props);if(!P)goto Finish;S->Info.MemoryBytes+=Props;}xmqttSPeak(S);
-    xmqttstorecheckpoint Cut={0};
+    xmqttcheckpointcursor Cut={0};
     for(;;){
         xmqttjournalrecord R;xmqttjournalstatus JS=xmqttJournalNext(J,&R);
         if(JS==XMQTT_JOURNAL_EMPTY)break;
@@ -536,7 +528,7 @@ static xmqttstorestatus xmqttSRecover(xmqttjournal* J,const xmqttstorestateconfi
     S->Info.LiveAtCut=S->Live;
     if((S->Live&&!S->Expiry)||xmqttSExpired(S,K.WallMilliseconds)){
         xmqttSClear(S);
-#if defined(XMQTT_FEATURE_XMQTT_STORE_COMPACT_ONLINE)
+#if defined(XMQTT_FEATURE_XMQTT_STORE_CHECKPOINT_ONLINE)
         S->ProjectionDirty=true;
 #endif
     }
@@ -567,13 +559,13 @@ Finish:
     if(Result==XMQTT_STORE_DONE||Result==XMQTT_STORE_LIMIT){xerror* Previous=NULL;
         if(!xrtTrySwapErrorTake(Saved,&Previous)){xrtErrorFree(Saved);Result=XMQTT_STORE_ERROR;}xrtErrorFree(Previous);
     }else xrtErrorFree(Saved);
-    if(Result==XMQTT_STORE_DONE)*Out=S;else xmqttStoreStateDestroy(S);return Result;
+    if(Result==XMQTT_STORE_DONE)*ResultState=S;else xmqttStoreStateDestroy(S);return Result;
 }
 
 XMQTT_API xmqttstorestatus xmqttStoreStateRecover(xmqttjournal* J,const xmqttstorestateconfig* Config,xmqttstorestate** Out)
-{return xmqttSRecover(J,Config,Out,true);}
+{return xmqttSRecover(J,Config,Out,Out,true);}
 
-#if defined(XMQTT_FEATURE_XMQTT_STORE_COMPACT)
+#if defined(XMQTT_FEATURE_XMQTT_STORE_CHECKPOINT)
 static void xmqttSCPut(unsigned char* P,uint64 Value,unsigned Bytes)
 {
     for(unsigned I=Bytes;I;--I){P[I-1]=(unsigned char)Value;Value>>=8;}
@@ -584,8 +576,7 @@ static xmqttjournalstatus xmqttSCAppend(xmqttjournal* J,const xmqttstorestatecon
     if(*Sequence>=C->MaxTransactions||Size>C->MaxReplayBytes-*ReplayBytes)return XMQTT_JOURNAL_LIMIT;
     xmqttjournalstatus Status=xmqttJournalAppend(J,(xbytesview){Buffer,Size},Sequence);
     if(Status==XMQTT_JOURNAL_DONE)*ReplayBytes+=Size;
-    /* Uncertain writes to the inactive data file cannot select it. */
-    return Status==XMQTT_JOURNAL_UNCERTAIN?XMQTT_JOURNAL_IO:Status;
+    return Status;
 }
 static bool xmqttSCFits(const xmqttstoreentry* E,size_t Capacity,size_t At,size_t Rows,size_t Limit)
 {
@@ -630,7 +621,7 @@ static xmqttjournalstatus xmqttSCWrite(xmqttjournal* J,const xmqttstorestate* S,
             H[22]=(E->Out?XMQTT_CK_OUT:0u)|(V->Attempted?XMQTT_CK_ATTEMPT:0u)|(V->Sent?XMQTT_CK_SENT:0u)|
                 (V->Pubrel?XMQTT_CK_PUBREL:0u)|(V->InboxPending?XMQTT_CK_INBOX:0u)|(E->Receive?XMQTT_CK_RECEIVE:0u);
             H[23]=V->PubrecReason;
-            memcpy(H+XMQTT_CK_ENTRY,V->Wire.Data,V->Wire.Size);
+            if(V->Wire.Size)memcpy(H+XMQTT_CK_ENTRY,V->Wire.Data,V->Wire.Size);
             At+=XMQTT_CK_ENTRY+V->Wire.Size;
             ++Rows;
             E=E->Next;
@@ -642,57 +633,47 @@ static xmqttjournalstatus xmqttSCWrite(xmqttjournal* J,const xmqttstorestate* S,
     }
     return XMQTT_JOURNAL_DONE;
 }
-static xmqttjournalstatus xmqttSCRetire(xmqttjournal* Journal,xmqttjournalstatus Status)
+/* A checkpoint uses the same private model allocation as offline recovery.
+ * The opaque handle keeps the unprojected model out of live session APIs. */
+XMQTT_API xmqttstorestatus xmqttStoreCheckpointRecover(xmqttjournal* J,
+    const xmqttstorestateconfig* C,xmqttstorecheckpoint** Out)
 {
-    if(xmqttJournalDestroy(Journal))return Status;
-    (void)xmqttJournalDestroy(Journal);
-    return Status==XMQTT_JOURNAL_UNCERTAIN?Status:XMQTT_JOURNAL_IO;
-}
-static xmqttjournalstatus xmqttSCRecoverStatus(xmqttstorestatus Status)
-{
-    switch(Status){
-    case XMQTT_STORE_DONE:return XMQTT_JOURNAL_DONE;
-    case XMQTT_STORE_LIMIT:return XMQTT_JOURNAL_LIMIT;
-    case XMQTT_STORE_CORRUPT:return XMQTT_JOURNAL_CORRUPT;
-    case XMQTT_STORE_STATE_ERROR:return XMQTT_JOURNAL_STATE;
-    case XMQTT_STORE_IO:return XMQTT_JOURNAL_IO;
-    default:return XMQTT_JOURNAL_ERROR;
+    xmqttstorestate* S=NULL;
+    xmqttstorestatus Status=xmqttSRecover(J,C,&S,Out,false);
+    if(Status!=XMQTT_STORE_DONE)return Status;
+    if(!S->Info.Transactions){
+        xmqttStoreStateDestroy(S);
+        return XMQTT_STORE_EMPTY;
     }
+    *Out=(xmqttstorecheckpoint*)S;
+    return XMQTT_STORE_DONE;
 }
-XMQTT_API xmqttjournalstatus xmqttStoreCompact(xmqttjournalslot* Slot,
-    const xmqttstorestateconfig* Config,size_t MaxScratchBytes)
+
+XMQTT_API xmqttjournalstatus xmqttStoreCheckpointWrite(const xmqttstorecheckpoint* Checkpoint,
+    xmqttjournal* J,size_t MaxScratchBytes)
 {
+    if(!Checkpoint){
+        xrtSetErrorKind(XERR_ARGUMENT);
+        return XMQTT_JOURNAL_ERROR;
+    }
+    const xmqttstorestate* S=(const xmqttstorestate*)Checkpoint;
+    size_t Capacity=xmqttJournalCheckpointLimit(J,S->Info.Version,S->Config.Binding);
+    if(!Capacity)return XMQTT_JOURNAL_STATE;
+    if(!S->Info.ClientId.Size)return XMQTT_JOURNAL_DONE;
+    if(Capacity>S->Config.Delta.MaxBytes)Capacity=S->Config.Delta.MaxBytes;
+    if(Capacity>MaxScratchBytes)Capacity=MaxScratchBytes;
+    if(Capacity<XMQTT_CK_HEADER+S->Info.ClientId.Size)return XMQTT_JOURNAL_LIMIT;
+
     xerror* Saved=NULL;
     if(!xrtTrySwapErrorTake(NULL,&Saved))return XMQTT_JOURNAL_ERROR;
-    xmqttjournal* J=NULL;
-    xmqttstorestate* S=NULL;
-    unsigned char* Buffer=NULL;
-    xmqttjournalstatus Status=xmqttJournalSlotOpenCurrent(Slot,&J);
-    if(Status!=XMQTT_JOURNAL_DONE)goto Finish;
-    Status=xmqttSCRecoverStatus(xmqttSRecover(J,Config,&S,false));
-    size_t Capacity=xmqttJournalReplayTransactionLimit(J);
-    Status=xmqttSCRetire(J,Status);
-    J=NULL;
-    if(Status!=XMQTT_JOURNAL_DONE)goto Finish;
-    if(!S->Info.Transactions){Status=XMQTT_JOURNAL_EMPTY;goto Finish;}
-
-    if(S->Info.ClientId.Size){
-        if(Capacity>S->Config.Delta.MaxBytes)Capacity=S->Config.Delta.MaxBytes;
-        if(Capacity>MaxScratchBytes)Capacity=MaxScratchBytes;
-        if(Capacity<XMQTT_CK_HEADER+S->Info.ClientId.Size){Status=XMQTT_JOURNAL_LIMIT;goto Finish;}
-        Buffer=xrtMalloc(Capacity);
-        if(!Buffer){Status=XMQTT_JOURNAL_ERROR;goto Finish;}
+    unsigned char* Buffer=xrtMalloc(Capacity);
+    xmqttjournalstatus Status=XMQTT_JOURNAL_ERROR;
+    if(Buffer){
+        uint64 Rows=0;
+        for(const xmqttstoreentry* E=S->Head;E;E=E->Next)++Rows;
+        Status=xmqttSCWrite(J,S,Buffer,Capacity,Rows,NULL,NULL);
+        xrtFree(Buffer);
     }
-    Status=xmqttJournalSlotPrepare(Slot,&J);
-    if(Status!=XMQTT_JOURNAL_DONE)goto Finish;
-    uint64 Count=0;
-    for(const xmqttstoreentry* E=S->Head;E;E=E->Next)++Count;
-    Status=xmqttSCWrite(J,S,Buffer,Capacity,Count,NULL,NULL);
-    if(Status==XMQTT_JOURNAL_DONE)Status=xmqttJournalSlotPublish(Slot,J);
-Finish:
-    Status=xmqttSCRetire(J,Status);
-    xrtFree(Buffer);
-    xmqttStoreStateDestroy(S);
     if(Status>=XMQTT_JOURNAL_EMPTY){
         xerror* Discard=NULL;
         if(!xrtTrySwapErrorTake(Saved,&Discard)){xrtErrorFree(Saved);return XMQTT_JOURNAL_ERROR;}
@@ -700,31 +681,38 @@ Finish:
     }else xrtErrorFree(Saved);
     return Status;
 }
+
+XMQTT_API void xmqttStoreCheckpointDestroy(xmqttstorecheckpoint* Checkpoint)
+{xmqttStoreStateDestroy((xmqttstorestate*)Checkpoint);}
 #endif
 
-#if defined(XMQTT_FEATURE_XMQTT_STORE_COMPACT_ONLINE)
-typedef struct xmqttcheckpointwork {
+#if defined(XMQTT_FEATURE_XMQTT_STORE_CHECKPOINT_ONLINE)
+struct xmqttstorecheckpointcut {
     const xmqttstorestate* State;
-    unsigned char* Buffer;
+    xmqttjournal *Current,*Candidate;
+    const xmqttstorecheckpointrequest* Request;
+    xmqttstorecheckpointresult* Result;
+    xmqttcheckpointstop Stop;
+    ptr StopContext;
+    xmqttcheckpointstats Stats;
     size_t Capacity;
     uint64 Rows;
-    xmqttcompactstop Stop;
-    ptr StopContext;
-} xmqttcheckpointwork;
+    bool Measured,StageAttempted,Staged;
+};
 
-static xmqttjournalstatus xmqttSCMeasure(const xmqttcheckpointwork* Work,size_t MaxEntries,
+static xmqttjournalstatus xmqttSCMeasure(const xmqttstorecheckpointcut* Cut,size_t MaxEntries,
     xmqttcheckpointstats* Stats,uint64* Rows)
 {
-    const xmqttstorestate* S=Work->State;
+    const xmqttstorestate* S=Cut->State;
     if(!S->Info.ClientId.Size)return XMQTT_JOURNAL_DONE;
-    size_t Capacity=Work->Capacity,Head=XMQTT_CK_HEADER+S->Info.ClientId.Size;
+    size_t Capacity=Cut->Capacity,Head=XMQTT_CK_HEADER+S->Info.ClientId.Size;
     if(Head>Capacity||Head>S->Config.MaxReplayBytes||!S->Config.MaxTransactions||
        !S->Config.MaxOperations||!S->Config.Delta.MaxOperations)return XMQTT_JOURNAL_LIMIT;
 
     *Stats=(xmqttcheckpointstats){1,1,Head};
     const xmqttstoreentry* E=S->Head;
     while(E){
-        if(Work->Stop(Work->StopContext))return XMQTT_JOURNAL_EMPTY;
+        if(Cut->Stop(Cut->StopContext))return XMQTT_JOURNAL_EMPTY;
         size_t At=XMQTT_CK_CHUNK,InBlock=0;
         while(E&&xmqttSCFits(E,Capacity,At,InBlock,S->Config.Delta.MaxOperations)){
             if(*Rows>=MaxEntries||Stats->Operations==S->Config.MaxOperations)
@@ -742,47 +730,84 @@ static xmqttjournalstatus xmqttSCMeasure(const xmqttcheckpointwork* Work,size_t 
     }
     return XMQTT_JOURNAL_DONE;
 }
-static xmqttjournalstatus xmqttSCEncode(xmqttjournal* Candidate,ptr Context)
+XMQTT_API xmqttjournalstatus xmqttStoreCheckpointMeasure(xmqttstorecheckpointcut* Cut,uint64* Bytes)
 {
-    const xmqttcheckpointwork* Work=Context;
-    return xmqttSCWrite(Candidate,Work->State,Work->Buffer,Work->Capacity,Work->Rows,
-                        Work->Stop,Work->StopContext);
+    if(!Cut||!xmqttSOutput(Cut->State,Bytes,sizeof(*Bytes))||
+       !xmqttSSeparate(Cut,sizeof(*Cut),Bytes,sizeof(*Bytes))){
+        xrtSetErrorKind(XERR_ARGUMENT);
+        return XMQTT_JOURNAL_ERROR;
+    }
+    if(Cut->State->ProjectionDirty){
+        xmqttSError(XMQTT_STORE_STATE_ERROR,"durable reset required after recovery-time expiry");
+        return XMQTT_JOURNAL_STATE;
+    }
+    if(!Cut->Measured){
+        xmqttcheckpointstats Stats={0};
+        uint64 Rows=0;
+        xmqttjournalstatus Status=xmqttSCMeasure(Cut,Cut->Request->MaxEntries,&Stats,&Rows);
+        if(Status!=XMQTT_JOURNAL_DONE)return Status;
+        Cut->Stats=Stats;
+        Cut->Rows=Rows;
+        Cut->Measured=true;
+    }
+    *Bytes=xmqttInternalJournalCheckpointBytes(Cut->Stats.Transactions,Cut->Stats.ReplayBytes);
+    return XMQTT_JOURNAL_DONE;
 }
-XMQTT_INTERNAL xmqttjournalstatus xmqttInternalStoreCompactModel(const xmqttstorestate* S,
-    const void* StateOwner,xmqttjournal** Journal,const void* Owner,const xmqttstorecompactconfig* Config,
-    xmqttcompactstop Stop,ptr StopContext,xmqttstorecompactresult* Result,xmqttcheckpointstats* Stats,
-    xmqttcompactionrequest* Request)
+
+XMQTT_API xmqttjournalstatus xmqttStoreCheckpointStage(xmqttstorecheckpointcut* Cut,
+    xmqttstorecheckpointprepare Prepare,ptr Context)
 {
-    if(!S||S->WriteOwner!=StateOwner||S->Plan||S->Retiring)abort();
-    xmqttjournalstatus Status=xmqttInternalJournalCompactCheck(*Journal,Owner,0,0,Config->MinReclaimBytes,Result);
-    if(Status!=XMQTT_JOURNAL_DONE)return Status;
-    if(S->ProjectionDirty){xmqttSError(XMQTT_STORE_STATE_ERROR,"durable reset required after recovery-time expiry");
-        return XMQTT_JOURNAL_STATE;}
-    size_t Capacity=xmqttJournalReplayTransactionLimit(*Journal);
-    if(Capacity>S->Config.Delta.MaxBytes)Capacity=S->Config.Delta.MaxBytes;
-    if(Capacity>Config->MaxScratchBytes)Capacity=Config->MaxScratchBytes;
-    xmqttcheckpointwork Work={.State=S,.Capacity=Capacity,.Stop=Stop,.StopContext=StopContext};
-    Status=xmqttSCMeasure(&Work,Config->MaxEntries,Stats,&Work.Rows);
-    if(Status!=XMQTT_JOURNAL_DONE)return Status;
-    Status=xmqttInternalJournalCompactCheck(*Journal,Owner,Stats->Transactions,Stats->ReplayBytes,Config->MinReclaimBytes,Result);
-    if(Status!=XMQTT_JOURNAL_DONE)return Status;
-    if(Request&&(Stats->Transactions==S->Config.MaxTransactions||
-       Request->Operations>S->Config.MaxOperations-Stats->Operations||
-       Request->Bytes>S->Config.MaxReplayBytes-Stats->ReplayBytes||
-       !xmqttInternalJournalCompactFits(*Journal,Stats->Transactions,Stats->ReplayBytes,Request->Bytes))){
-        Request->NoRoom=true;
-        return XMQTT_JOURNAL_LIMIT;
+    if(!Cut||!Prepare||!Cut->Measured||Cut->StageAttempted){
+        xmqttSError(XMQTT_STORE_STATE_ERROR,"checkpoint Stage requires one measured cut");
+        return XMQTT_JOURNAL_STATE;
     }
-    if(S->Info.ClientId.Size){
-        Work.Buffer=xrtMalloc(Capacity);
-        if(!Work.Buffer)return XMQTT_JOURNAL_ERROR;
+    Cut->StageAttempted=true;
+    if(Cut->Stop(Cut->StopContext))return XMQTT_JOURNAL_EMPTY;
+    unsigned char* Buffer=NULL;
+    if(Cut->State->Info.ClientId.Size){
+        Buffer=xrtMalloc(Cut->Capacity);
+        if(!Buffer)return XMQTT_JOURNAL_ERROR;
     }
-    Status=xmqttInternalJournalCompactReplace(Journal,Owner,xmqttSCEncode,&Work,Stop,StopContext,Result);
-    xrtFree(Work.Buffer);
+    xmqttjournalstatus Status=xmqttInternalJournalCheckpointStage(Cut->Current,Prepare,Context,&Cut->Candidate);
+    if(Status==XMQTT_JOURNAL_DONE)
+        Status=xmqttSCWrite(Cut->Candidate,Cut->State,Buffer,Cut->Capacity,Cut->Rows,Cut->Stop,Cut->StopContext);
+    xrtFree(Buffer);
+    Cut->Staged=Status==XMQTT_JOURNAL_DONE;
     return Status;
 }
-XMQTT_INTERNAL void xmqttInternalStoreCompactRebase(xmqttstorestate* S,const void* Owner,
-    const xmqttjournalinfo* J,const xmqttstorecompactresult* Result,const xmqttcheckpointstats* Stats)
+
+XMQTT_API xmqttjournalstatus xmqttStoreCheckpointPublish(xmqttstorecheckpointcut* Cut,
+    xmqttstorecheckpointselect Select,ptr Context)
+{
+    if(!Cut||!Select||!Cut->Staged||Cut->Result->Effect!=XMQTT_JOURNAL_NOT_COMMITTED){
+        xmqttSError(XMQTT_STORE_STATE_ERROR,"checkpoint Publish requires an unpublished Stage");
+        return XMQTT_JOURNAL_STATE;
+    }
+    Cut->Staged=false;
+    if(Cut->Stop(Cut->StopContext))return XMQTT_JOURNAL_EMPTY;
+    return xmqttInternalJournalCheckpointPublish(Cut->Candidate,Select,Context,Cut->Result);
+}
+
+XMQTT_INTERNAL xmqttjournalstatus xmqttInternalStoreCheckpointModel(const xmqttstorestate* S,
+    const void* StateOwner,xmqttjournal** Journal,const void* Owner,const xmqttstorecheckpointrequest* Request,
+    xmqttcheckpointstop Stop,ptr StopContext,xmqttstorecheckpointresult* Result,xmqttcheckpointstats* Stats)
+{
+    if(!S||S->WriteOwner!=StateOwner||S->Plan||S->Retiring)abort();
+    uint64 DataBytes=0;
+    if(!xmqttInternalJournalCheckpointCurrent(*Journal,Owner,Result,&DataBytes))return XMQTT_JOURNAL_STATE;
+    size_t Capacity=xmqttJournalReplayTransactionLimit(*Journal);
+    if(Capacity>S->Config.Delta.MaxBytes)Capacity=S->Config.Delta.MaxBytes;
+    if(Capacity>Request->MaxScratchBytes)Capacity=Request->MaxScratchBytes;
+    xmqttstorecheckpointcut Cut={.State=S,.Current=*Journal,.Request=Request,.Result=Result,
+        .Stop=Stop,.StopContext=StopContext,.Capacity=Capacity};
+    xmqttjournalstatus Status=Request->Apply(&Cut,Result->PreviousBytes,DataBytes,Request->Context,Request->User);
+    if(Cut.Candidate)xmqttInternalJournalCheckpointFinish(Journal,Owner,Cut.Candidate,Result);
+    *Stats=Cut.Stats;
+    if(Result->Effect==XMQTT_JOURNAL_MAY_BE_COMMITTED)return XMQTT_JOURNAL_UNCERTAIN;
+    return Status;
+}
+XMQTT_INTERNAL void xmqttInternalStoreCheckpointRebase(xmqttstorestate* S,const void* Owner,
+    const xmqttjournalinfo* J,const xmqttstorecheckpointresult* Result,const xmqttcheckpointstats* Stats)
 {
     if(S->WriteOwner!=Owner||S->Plan||S->Retiring||S->ProjectionDirty||
        J->Sequence!=Stats->Transactions||J->Sequence!=Result->Sequence||
@@ -841,18 +866,14 @@ static void xmqttSPlanFree(xmqttstorestate* S,xmqttstoreplan* P)
     if(P->Shadow.Info.ClientId.Data!=S->Info.ClientId.Data&&P->Shadow.Info.ClientId.Data!=S->ExpectedId.Data)xrtFree((ptr)P->Shadow.Info.ClientId.Data);
     xrtFree(P);
 }
-XMQTT_INTERNAL xmqttstorestatus xmqttInternalStoreWritePrepare(xmqttstorestate* S,const void* Owner,const xmqttstoredeltadocument* D,size_t MaxWork,size_t MaxPlanBytes,xmqttstoreplan** Out XMQTT_SW_PRESSURE_PARAM)
+XMQTT_INTERNAL xmqttstorestatus xmqttInternalStoreWritePrepare(xmqttstorestate* S,const void* Owner,const xmqttstoredeltadocument* D,size_t MaxWork,size_t MaxPlanBytes,xmqttstoreplan** Out)
 {
     if(!S||S->WriteOwner!=Owner||S->Plan)abort();
     if(D->Count>MaxWork)return XMQTT_STORE_LIMIT;
-    bool ReplayFull=S->Info.Transactions>=S->Config.MaxTransactions||
-        D->Count>S->Config.MaxOperations-S->Info.Operations||D->Raw.Size>S->Config.MaxReplayBytes-S->Info.ReplayBytes;
-#if defined(XMQTT_FEATURE_XMQTT_STORE_COMPACT_ONLINE)
-    if(ReplayFull&&(!Request||!S->Config.MaxTransactions||D->Count>S->Config.MaxOperations||
-                    D->Raw.Size>S->Config.MaxReplayBytes))return XMQTT_STORE_LIMIT;
-#else
-    if(ReplayFull)return XMQTT_STORE_LIMIT;
-#endif
+    if(S->Info.Transactions>=S->Config.MaxTransactions||
+       D->Count>S->Config.MaxOperations-S->Info.Operations||
+       D->Raw.Size>S->Config.MaxReplayBytes-S->Info.ReplayBytes)
+        return XMQTT_STORE_LIMIT;
     bool Bulk=false;
     for(size_t I=0;I<D->Count;++I){const xmqttstoredelta* O=D->Operations+I;
         if((O->Type==XMQTT_STORE_OPEN&&!(O->Flags&2u))||O->Type==XMQTT_STORE_CLEAR||(O->Type==XMQTT_STORE_END&&!O->Expiry))Bulk=true;
@@ -865,92 +886,14 @@ XMQTT_INTERNAL xmqttstorestatus xmqttInternalStoreWritePrepare(xmqttstorestate* 
     size_t Buckets=0,N=0;if(!xmqttSPlanSize(Cap,&Buckets,&N)||N>MaxPlanBytes)return XMQTT_STORE_LIMIT;
     xmqttstoreplan* P=xrtCalloc(1,N);if(!P)return XMQTT_STORE_ERROR;
     P->Allocation=N;P->PhysicalBytes=S->Info.MemoryBytes;P->Work=D->Count;P->MaxWork=MaxWork;P->Capacity=Cap;P->Buckets=Buckets;P->Nodes=(xmqttstorechange*)(P+1);P->Keys=(xmqttstorechange**)(P->Nodes+Cap);P->Ids=P->Keys+Buckets;
-#if defined(XMQTT_FEATURE_XMQTT_STORE_INBOX)
-    memcpy(&P->Shadow,S,offsetof(xmqttstorestate,InboxReadyHead));
-#else
     P->Shadow=*S;
-#endif
     P->Shadow.Plan=P;xmqttstorestatus Status=XMQTT_STORE_DONE;
     for(size_t I=0;I<D->Count;++I){Status=xmqttSApply(&P->Shadow,D->Operations+I);if(P->Exhausted)Status=XMQTT_STORE_LIMIT;if(Status!=XMQTT_STORE_DONE)break;}
     if(Status!=XMQTT_STORE_DONE){xmqttSPlanFree(S,P);return Status;}
-#if defined(XMQTT_FEATURE_XMQTT_STORE_COMPACT_ONLINE)
-    if(Request)*Request=(xmqttcompactionrequest){.Operations=D->Count,.Bytes=D->Raw.Size,.ReplayBlocked=ReplayFull};
-    if(ReplayFull){
-        xmqttSPlanFree(S,P);
-        return XMQTT_STORE_LIMIT;
-    }
-#endif
     ++P->Shadow.Info.Transactions;P->Shadow.Info.Operations+=D->Count;P->Shadow.Info.ReplayBytes+=D->Raw.Size;
     if(P->PhysicalBytes>P->Shadow.Info.PeakMemoryBytes)P->Shadow.Info.PeakMemoryBytes=P->PhysicalBytes;
     *Out=P;return XMQTT_STORE_DONE;
 }
-#if defined(XMQTT_FEATURE_XMQTT_STORE_INBOX)
-static void xmqttSInboxReady(xmqttstorestate* S,xmqttstoreentry* E)
-{
-    if(E->ReadyNext||E->Lease||!E->View.InboxPending)abort();
-    if(S->InboxReadyTail)S->InboxReadyTail->ReadyNext=E;
-    else S->InboxReadyHead=E;
-    S->InboxReadyTail=E;
-}
-XMQTT_INTERNAL void xmqttInternalStoreInboxEnable(xmqttstorestate* S,const void* Owner)
-{
-    if(S->WriteOwner!=Owner||S->InboxEnabled)abort();
-    for(xmqttstoreentry* E=S->Head;E;E=E->Next)
-        if(E->View.InboxPending)xmqttSInboxReady(S,E);
-    S->InboxEnabled=true;
-}
-XMQTT_INTERNAL xmqttstorestatus xmqttInternalStoreInboxTake(xmqttstorestate* S,const void* Owner,
-    ptr Buffer,size_t Capacity,uint64 Serial,xmqttstoreview* View,size_t* Required)
-{
-    if(S->WriteOwner!=Owner||!S->InboxEnabled)abort();
-    xmqttstoreentry* E=S->InboxReadyHead;
-    if(!E)return XMQTT_STORE_EMPTY;
-    size_t Bytes=E->View.Wire.Size;
-    if(Capacity<Bytes){*Required=Bytes;return XMQTT_STORE_LIMIT;}
-    if(!Serial||Serial>=XMQTT_INBOX_ACKING)return XMQTT_STORE_STATE_ERROR;
-    if(E->Lease)abort();
-    memcpy(Buffer,E->View.Wire.Data,Bytes);
-    S->InboxReadyHead=E->ReadyNext;
-    if(!S->InboxReadyHead)S->InboxReadyTail=NULL;
-    E->ReadyNext=NULL;
-    E->Lease=Serial;
-    *View=E->View;
-    View->Wire.Data=Buffer;
-    *Required=Bytes;
-    return XMQTT_STORE_DONE;
-}
-static xmqttstoreentry* xmqttSInboxFind(xmqttstorestate* S,const void* Owner,uint64 Key,uint64 Serial)
-{
-    if(S->WriteOwner!=Owner||!S->InboxEnabled)abort();
-    if(!Key||!Serial||Serial>=XMQTT_INBOX_ACKING)return NULL;
-    xmqttstoreentry* E=xmqttSFindBase(S,Key);
-    return E&&E->View.InboxPending&&E->Lease==Serial?E:NULL;
-}
-XMQTT_INTERNAL bool xmqttInternalStoreInboxRelease(xmqttstorestate* S,const void* Owner,uint64 Key,uint64 Serial)
-{
-    xmqttstoreentry* E=xmqttSInboxFind(S,Owner,Key,Serial);
-    if(!E)return false;
-    E->Lease=0;
-    xmqttSInboxReady(S,E);
-    return true;
-}
-XMQTT_INTERNAL bool xmqttInternalStoreInboxBegin(xmqttstorestate* S,const void* Owner,uint64 Key,uint64 Serial,uint64* Epoch)
-{
-    xmqttstoreentry* E=xmqttSInboxFind(S,Owner,Key,Serial);
-    if(!E)return false;
-    E->Lease|=XMQTT_INBOX_ACKING;
-    *Epoch=E->View.Epoch;
-    return true;
-}
-XMQTT_INTERNAL void xmqttInternalStoreInboxUndo(xmqttstorestate* S,const void* Owner,uint64 Key,bool Requeue)
-{
-    if(S->WriteOwner!=Owner||!S->InboxEnabled)abort();
-    xmqttstoreentry* E=xmqttSFindBase(S,Key);
-    if(!E||!(E->Lease&XMQTT_INBOX_ACKING)||!E->View.InboxPending)abort();
-    E->Lease=Requeue?0:E->Lease&~XMQTT_INBOX_ACKING;
-    if(Requeue)xmqttSInboxReady(S,E);
-}
-#endif
 XMQTT_INTERNAL void xmqttInternalStoreWriteFinish(xmqttstorestate* S,const void* Owner,xmqttstoreplan* P,bool Committed,uint64 Sequence)
 {
     if(!S||S->WriteOwner!=Owner||S->Plan)abort();
@@ -962,31 +905,20 @@ XMQTT_INTERNAL void xmqttInternalStoreWriteFinish(xmqttstorestate* S,const void*
         if(E){
             if(!N->Alive){xmqttSDelete(S,E);continue;}
             if(E->Receive&&!N->Value.Receive)xmqttSUnlinkId(S,E);
-            if(E->View.InboxPending&&!N->Value.View.InboxPending){
-#if defined(XMQTT_FEATURE_XMQTT_STORE_INBOX)
-                if(S->InboxEnabled&&!(E->Lease&XMQTT_INBOX_ACKING))abort();
-                E->Lease=0;
-#endif
-                --S->Info.Inbox;
-            }
+            if(E->View.InboxPending&&!N->Value.View.InboxPending)--S->Info.Inbox;
             E->View=N->Value.View;E->Receive=N->Value.Receive;
         }else if(N->Alive){
             E=N->Fresh;if(!E)abort();E->View=N->Value.View;E->Receive=N->Value.Receive;E->Out=N->Value.Out;
             size_t B=xmqttSKeyBucket(S,E->View.Key);E->KeyNext=S->Keys[B];S->Keys[B]=E;
             if(E->Out||E->Receive){B=xmqttSIdBucket(S,E->View.Identifier,E->Out);E->IdNext=S->Ids[B];S->Ids[B]=E;if(E->Out)++S->Info.Outgoing;else ++S->Info.Incoming;}
-            if(E->View.InboxPending){
-#if defined(XMQTT_FEATURE_XMQTT_STORE_INBOX)
-                if(S->InboxEnabled)xmqttSInboxReady(S,E);
-#endif
-                ++S->Info.Inbox;
-            }
+            if(E->View.InboxPending)++S->Info.Inbox;
             E->Previous=S->Tail;E->Next=NULL;if(S->Tail)S->Tail->Next=E;else S->Head=E;S->Tail=E;N->Fresh=NULL;
         }
         if(E&&N->Alive){uintptr_t A=(uintptr_t)E;if(A<S->Lowest)S->Lowest=A;if(A+E->Allocation>S->Highest)S->Highest=A+E->Allocation;}
     }
     S->Retiring=NULL;P->Published=true;P->Refund=P->PhysicalBytes-P->Shadow.Info.MemoryBytes;
     S->Info=P->Shadow.Info;S->Info.MemoryBytes=P->PhysicalBytes;S->Expiry=P->Shadow.Expiry;S->ClosedWall=P->Shadow.ClosedWall;S->Opened=P->Shadow.Opened;S->Live=P->Shadow.Live;S->WriteEstablished=P->Shadow.WriteEstablished;
-#if defined(XMQTT_FEATURE_XMQTT_STORE_COMPACT_ONLINE)
+#if defined(XMQTT_FEATURE_XMQTT_STORE_CHECKPOINT_ONLINE)
     S->ProjectionDirty=P->Shadow.ProjectionDirty;
 #endif
     if(S->Info.LastWallMilliseconds>S->Config.WallMilliseconds)S->Config.WallMilliseconds=S->Info.LastWallMilliseconds;
@@ -1007,7 +939,7 @@ XMQTT_INTERNAL void xmqttInternalStoreWriteInfo(xmqttstorestate* S,const void* O
 XMQTT_INTERNAL xmqttstorestatus xmqttInternalStoreWriteRead(xmqttstorestate* S,const void* Owner,uint64 Key,ptr Buffer,size_t Capacity,xmqttstoreview* View,size_t* Required)
 {
     if(!S||S->WriteOwner!=Owner)abort();
-    if(!Key||!xmqttSOutput(S,Buffer,Capacity)||!xmqttSOutput(S,View,sizeof(*View))||!xmqttSOutput(S,Required,sizeof(*Required))||
+    if(!xmqttSOutput(S,Buffer,Capacity)||!xmqttSOutput(S,View,sizeof(*View))||!xmqttSOutput(S,Required,sizeof(*Required))||
        !xmqttSSeparate(Buffer,Capacity,View,sizeof(*View))||!xmqttSSeparate(Buffer,Capacity,Required,sizeof(*Required))||!xmqttSSeparate(View,sizeof(*View),Required,sizeof(*Required)))return XMQTT_STORE_ERROR;
     xmqttstoreentry* E=xmqttSFindBase(S,Key);if(!E)return XMQTT_STORE_EMPTY;
     *Required=E->View.Wire.Size;if(Capacity<E->View.Wire.Size)return XMQTT_STORE_LIMIT;

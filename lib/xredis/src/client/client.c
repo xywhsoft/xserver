@@ -694,11 +694,9 @@ static void xredisClientCancelTimer(xredisrequest* Request)
 static bool xredisClientArm(xredisrequest* Request, double Deadline)
 {
 	if (Deadline == INFINITY) return true;
-	double Milliseconds = ceil((Deadline - xrtTimer()) * 1000.0);
-	int64 Timeout = Milliseconds <= 0 ? 0 : Milliseconds >= 0x1p63 ? INT64_MAX : (int64)Milliseconds;
 	xredisRequestRef(Request);
-	Request->Timer = xrtNetEngineAfter(Request->Client->Engine, xrtNetWorkerIndex(Request->Client->Worker),
-		Timeout, xredisClientTimer, Request);
+	Request->Timer = __xrtNetEngineSchedule(Request->Client->Engine, xrtNetWorkerIndex(Request->Client->Worker),
+		Deadline, xredisClientTimer, Request);
 	if (Request->Timer != 0) return true;
 	xredisRequestRelease(Request); return false;
 }
@@ -798,10 +796,9 @@ static void xredisClientInitTimer(xnetworker* Worker, uint64 Id, xnetresult Resu
 static bool xredisClientInitArm(xredisclient* Client)
 {
 	if (!Client->Managed || Client->InitDeadline == INFINITY) return true;
-	double Remaining = ceil((Client->InitDeadline - xrtTimer()) * 1000.0);
-	int64 Timeout = Remaining <= 0 ? 0 : Remaining >= 0x1p63 ? INT64_MAX : (int64)Remaining;
 	xredisClientRef(Client);
-	Client->InitTimer = xrtNetEngineAfter(Client->Engine, xrtNetWorkerIndex(Client->Worker), Timeout, xredisClientInitTimer, Client);
+	Client->InitTimer = __xrtNetEngineSchedule(Client->Engine, xrtNetWorkerIndex(Client->Worker),
+		Client->InitDeadline, xredisClientInitTimer, Client);
 	if (Client->InitTimer != 0) return true;
 	xredisClientRelease(Client); return false;
 }
@@ -1235,6 +1232,12 @@ static void xredisClientTimer(xnetworker* Worker, uint64 Id, xnetresult Result, 
 {
 	(void)Worker; xredisrequest* Request = (xredisrequest*)Data; xredisclient* Client = Request->Client;
 	if (Request->Timer == Id) Request->Timer = 0;
+	if (Result == XNET_RESULT_CANCELLED && Request->Phase == XREDIS_R_DONE) {
+		/* The caller already retired the FIFO entry. Final release schedules
+		 * any remaining close work through the reservation drop. */
+		xredisRequestRelease(Request);
+		return;
+	}
 	if (Result == XNET_RESULT_OK) {
 		if (Request->Promise != NULL) xredisClientAbandon(Request, xrtAtomic32Load(&Request->Cancelled, XMEMORY_ACQUIRE) ?
 			XREDIS_REQUEST_CANCELLED : XREDIS_REQUEST_TIMEOUT);
@@ -1261,7 +1264,21 @@ static void xredisClientOnEnd(xnetstream* Stream, ptr Data)
 }
 
 static void xredisClientOnWritable(xnetstream* Stream, ptr Data)
-{ (void)Stream; xredisClientWake((xredisclient*)Data); }
+{
+	(void)Stream;
+	xredisclient* Client = Data;
+	/* Drain can fire after every ordinary write. A new submission posts
+	 * its own turn and an ordinary reply returns in-flight credit. */
+	bool Waiting = Client->ReadyPromise != NULL ||
+		(Client->PendingHead != NULL && Client->SentCount < Client->Config.MaxInFlight);
+#if defined(XREDIS_FEATURE_XREDIS_TRANSACTION)
+	Waiting = Waiting || (Client->SentHead != NULL && Client->SentHead->Transaction);
+#endif
+	xrtMutexLock(&Client->Gate);
+	if (Waiting || Client->Info.State >= XREDIS_CLIENT_CLOSING)
+		(void)xredisClientWakeLocked(Client);
+	xrtMutexUnlock(&Client->Gate);
+}
 
 static void xredisClientOnLowWater(xnetstream* Stream, size_t Queued, ptr Data)
 { (void)Queued; xredisClientOnWritable(Stream, Data); }
@@ -1440,15 +1457,20 @@ static void xredisClientFrame(xredisclient* Client, xredisreply* Reply)
 		xredisReplyRelease(Reply); xrtMutexLock(&Client->Gate); ++Client->Info.DiscardedReplies; xrtMutexUnlock(&Client->Gate);
 	}
 	xredisClientUnlink(Request); Request->Phase = XREDIS_R_DONE; XREDIS_SUBSCRIBER_RETIRE(Request);
-	xredisClientCancelTimer(Request); xredisRequestRelease(Request); xredisClientWake(Client);
+	xredisClientCancelTimer(Request); xredisRequestRelease(Request);
+	/* Use returned wire credit for requests already waiting on this worker.
+	 * New submissions carry their own wake. */
+	if (Client->PendingHead != NULL) xredisClientWake(Client);
 }
 
 static void xredisClientReadBuffer(xredisclient* Client, const xnetbuf* Buffer)
 {
-	if (Client->Reading || xredisClientClosing(Client)) return;
+	if (Client->Reading) return;
 	Client->Reading = true; size_t Bytes = 0, Frames = 0;
-	while (Bytes < Client->Config.ReadBytes && Frames < Client->Config.ReadFrames && !xredisClientClosing(Client)) {
-		xnetspan Span; if (!xrtNetBufFront(Buffer, &Span)) break;
+	while (Bytes < Client->Config.ReadBytes && Frames < Client->Config.ReadFrames) {
+		xnetspan Span;
+		/* The worker owns the buffer. Check close before consuming a readable span. */
+		if (!xrtNetBufFront(Buffer, &Span) || xredisClientClosing(Client)) break;
 		size_t Available = Client->Config.ReadBytes - Bytes;
 		if (Span.Size > Available) Span.Size = Available;
 		xredisreply* Reply = NULL; size_t Consumed = 0;
@@ -1468,7 +1490,7 @@ static void xredisClientReadBuffer(xredisclient* Client, const xnetbuf* Buffer)
 		else if (Consumed == 0) break;
 	}
 	Client->Reading = false;
-	if (!xredisClientClosing(Client) && (Bytes == Client->Config.ReadBytes || Frames == Client->Config.ReadFrames)) {
+	if ((Bytes == Client->Config.ReadBytes || Frames == Client->Config.ReadFrames) && !xredisClientClosing(Client)) {
 		Client->ReadYielded = true; Client->ReadPaused = true;
 #if defined(XREDIS_FEATURE_XREDIS_TLS)
 		if (Client->TLS == NULL)
@@ -1581,7 +1603,8 @@ static void xredisClientPump(xredisclient* Client)
 #if defined(XREDIS_FEATURE_XREDIS_TLS)
 	if (Client->TLS != NULL) { xredisClientTlsPump(Client); return; }
 #endif
-	for (size_t Work = 0; Work < Client->Config.WorkRequests && Client->PendingHead != NULL &&
+	size_t Work = 0;
+	for (; Work < Client->Config.WorkRequests && Client->PendingHead != NULL &&
 		Client->SentCount < Client->Config.MaxInFlight && !xredisClientClosing(Client) &&
 		xredisClientTransportOpen(Client); ++Work) {
 		xredisrequest* Request = Client->PendingHead;
@@ -1625,6 +1648,10 @@ static void xredisClientPump(xredisclient* Client)
 			XREDIS_NOT_SENT, NULL, Result == XNET_RESULT_ERROR ? xrtGetError() : NULL);
 		Request->Phase = XREDIS_R_DONE; XREDIS_SUBSCRIBER_RETIRE(Request); xredisClientCancelTimer(Request); xredisRequestRelease(Request);
 	}
+	/* Local rejections can consume a turn without arming native I/O. */
+	if (Work == Client->Config.WorkRequests && Client->PendingHead != NULL &&
+		Client->SentCount < Client->Config.MaxInFlight)
+		xredisClientWake(Client);
 }
 
 static void xredisClientRetire(xredisclient* Client)
@@ -1688,7 +1715,7 @@ static void xredisClientWork(xnetworker* Worker, ptr Data)
 	if (!xredisClientClosing(Client)) {
 		const xnetbuf* Buffer = xredisClientTransportBuffer(Client);
 		if (Buffer != NULL && xrtNetBufSize(Buffer) != 0) xredisClientReadBuffer(Client, Buffer);
-		if (!xredisClientClosing(Client) && !Client->ReadEnded && !Client->ReadYielded && Client->ReadPaused) {
+		if (Client->ReadPaused && !Client->ReadEnded && !Client->ReadYielded && !xredisClientClosing(Client)) {
 			Client->ReadPaused = false;
 #if defined(XREDIS_FEATURE_XREDIS_TLS)
 			if (Client->TLS == NULL && Client->Stream != NULL)
@@ -2099,6 +2126,7 @@ static xredisadmission xredisClientTransactionAdmit(xredisclient* Client,
 		(Config != NULL && (!xrtMemRangeValid(Config, sizeof(*Config)) || xrtMemRangesOverlap(Config, sizeof(*Config), Future, sizeof(*Future))))) {
 		xredisClientReport(XERR_ARGUMENT, XREDIS_CLIENT_ARGUMENT, "invalid transaction arguments/output"); return XREDIS_ADMISSION_ERROR;
 	}
+	if (Timeout != XRT_WAIT_FOREVER && !isfinite(Entered)) return XREDIS_ADMISSION_ERROR;
 	if (Config == NULL) xredisClientTransactionConfigInit(&Options); else Options = *Config;
 	if (Options.Size != sizeof(Options) || Options.MaxCommands == 0 || Options.MaxCommands > XREDIS_TRANSACTION_COMMANDS_MAX ||
 		Count > Options.MaxCommands || (Count != 0 && Commands == NULL) || !xrtMemRangeValid(Commands, Count * sizeof(*Commands)) ||
@@ -2245,6 +2273,7 @@ static xredisadmission xredisClientCallAdmit(xredisclient* Client,
 		xrtMemRangesOverlap(Client, Client == NULL ? 0 : Client->StorageBytes, Future, sizeof(*Future))) {
 		xredisClientReport(XERR_ARGUMENT, XREDIS_CLIENT_ARGUMENT, "invalid client call arguments"); return XREDIS_ADMISSION_ERROR;
 	}
+	if (Timeout != XRT_WAIT_FOREVER && !isfinite(Entered)) return XREDIS_ADMISSION_ERROR;
 #if defined(XREDIS_FEATURE_XREDIS_TRACKING)
     if(Observe && Observe<5 && !xredisTrackingOutput(Client,Future,sizeof(*Future))){
         xredisClientReport(XERR_ARGUMENT,XREDIS_CLIENT_ARGUMENT,"tracking output overlaps owned storage");return XREDIS_ADMISSION_ERROR;

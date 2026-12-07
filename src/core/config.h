@@ -283,7 +283,7 @@ static bool XS_ConfigClassValid(const char* sClass)
 		strcmp(sClass, "http") == 0 || strcmp(sClass, "app") == 0 ||
 		strcmp(sClass, "ws") == 0 ||
 		strcmp(sClass, "tcp") == 0 || strcmp(sClass, "udp") == 0 || strcmp(sClass, "xrudp") == 0 ||
-		strcmp(sClass, "custom") == 0 );
+		strcmp(sClass, "mqtt") == 0 || strcmp(sClass, "custom") == 0 );
 }
 
 static void XS_ConfigServerFree(XS_ServerInfo* pServer)
@@ -335,7 +335,7 @@ static bool XS_ConfigParseServer(XS_App* pApp, xvalue* pObj, XS_ServerInfo* pSer
 	if ( !XS_ConfigTakeBool(pObj, "enabled", &pServer->Enabled, sErr, iErrCap) ) return false;
 	if ( !XS_ConfigTakeString(pObj, "class", &pServer->Class, sErr, iErrCap) ) return false;
 	if ( !XS_ConfigClassValid(pServer->Class) ) {
-		snprintf(sErr, iErrCap, "field 'class' must be http/app/ws/tcp/udp/xrudp/custom");
+		snprintf(sErr, iErrCap, "field 'class' must be http/app/ws/tcp/udp/xrudp/mqtt/custom");
 		return false;
 	}
 	if ( !XS_ConfigTakeString(pObj, "name", &pServer->Name, sErr, iErrCap) ) return false;
@@ -344,8 +344,9 @@ static bool XS_ConfigParseServer(XS_App* pApp, xvalue* pObj, XS_ServerInfo* pSer
 		return false;
 	}
 	if ( !XS_ConfigTakeString(pObj, "ip", &pServer->IP, sErr, iErrCap) ) return false;
-	/* app 为本地前端语义：未指定 ip 时缺省回环，而非 http 的 0.0.0.0 */
-	if ( pServer->IP == NULL && strcmp(pServer->Class, "app") == 0 ) {
+	/* app 和 MQTT 默认只监听回环。 */
+	if ( pServer->IP == NULL &&
+	     (strcmp(pServer->Class, "app") == 0 || strcmp(pServer->Class, "mqtt") == 0) ) {
 		pServer->IP = xrtStrDup("127.0.0.1");
 		if ( pServer->IP == NULL ) {
 			snprintf(sErr, iErrCap, "out of memory reading field 'ip'");
@@ -353,6 +354,18 @@ static bool XS_ConfigParseServer(XS_App* pApp, xvalue* pObj, XS_ServerInfo* pSer
 		}
 	}
 	if ( !XS_ConfigTakeBool(pObj, "tls", &pServer->TLS, sErr, iErrCap) ) return false;
+	if ( strcmp(pServer->Class, "mqtt") == 0 ) {
+		if ( pServer->TLS ) {
+			snprintf(sErr, iErrCap, "class 'mqtt' supports plain TCP only");
+			return false;
+		}
+		if ( pServer->DefaultHost->DevFile != NULL ||
+		     xrtValueObjectGet(pObj, XRT_STR_LITERAL("host_default")) != NULL ||
+		     xrtValueObjectGet(pObj, XRT_STR_LITERAL("hosts")) != NULL ) {
+			snprintf(sErr, iErrCap, "class 'mqtt' does not use devfile or virtual hosts");
+			return false;
+		}
+	}
 	if ( !XS_ConfigTakeInt(pObj, "backlog", &iVal, sErr, iErrCap) ) return false;
 	if ( iVal < 0 || iVal > 0x7FFFFFFF ) {
 		snprintf(sErr, iErrCap, "field 'backlog' out of range");

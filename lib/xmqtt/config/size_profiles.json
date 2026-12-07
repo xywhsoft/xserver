@@ -107,12 +107,6 @@
       ]
     },
     {
-      "name": "xmqtt_client_inbox",
-      "system": "client",
-      "suite": "xmqtt_client_inbox",
-      "description": "Passive cross-Client message queue and shared physical object quota; numeric TCP factory, no MQTT protocol session recovery"
-    },
-    {
       "name": "xmqtt_client_session",
       "system": "client",
       "suite": "xmqtt_client_session",
@@ -128,7 +122,7 @@
       "name": "xmqtt_reconnect_subscriptions",
       "system": "client",
       "suite": "xmqtt_reconnect_subscriptions",
-      "description": "Optional bounded subscription registry/reconciliation, immutable intent snapshots and control-result watches with the existing numeric reconnect/Session/Inbox runtime"
+      "description": "Optional bounded subscription registry/reconciliation, immutable intent snapshots and control-result watches with numeric reconnect and its protocol Session"
     },
     {
       "name": "xmqtt_client_ws",

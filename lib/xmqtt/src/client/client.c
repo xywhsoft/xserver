@@ -3,7 +3,6 @@
 #include <xmqtt/client_dial.h>
 #include <xmqtt/client_tls.h>
 #include <xmqtt/client_tls_resume.h>
-#include <xmqtt/client_inbox.h>
 #include <xmqtt/client_session.h>
 #include <xmqtt/client_session_dial.h>
 #include <xmqtt/client_session_tls.h>
@@ -97,12 +96,6 @@ typedef struct xmqtttlsstate {
 } xmqtttlsstate;
 #endif
 struct xmqttmessage {xatomic32 Refs;xmqttbox Box;xmqttpacket Packet;xmqttmessage* Next;xmqttproperty Props[];};
-#if defined(XMQTT_FEATURE_XMQTT_CLIENT_INBOX)
-struct xmqttclientinbox {
-    xmutex Gate;xmqttclientinboxconfig Config;xmqttquota* Quota;
-    xmqttclient* Client;xmqttmessage *Head,*Tail;size_t Count,Bytes;
-};
-#endif
 struct xmqttrequest {
     xatomic32 Refs,NativeRefs;
     xmqttclient* Client;xmqttrequest *Next,*Previous,*HashNext;
@@ -137,7 +130,7 @@ typedef struct xmqttclientstorestate {
     xmqttstoredeltatype Action;
     xmqttclientstatus AckMetadata;
     uint16 Identifier;
-    uint8 AcceptQos,AckType,AckReason,EndReason;
+    uint8 AckType,AckReason,EndReason;
     bool ExplicitEnd,EndSettled;
     bool Claimed,EverOpened,Applying,OpenCommitted,Ending,EndCommitted,Broken,Fallback,EndWallValid;
 #if defined(XMQTT_FEATURE_XMQTT_RECONNECT_STORE)
@@ -180,9 +173,13 @@ typedef struct xmqttwsstate {
 } xmqttwsstate;
 #endif
 struct xmqttclient {
-    xatomic32 Refs;xmutex Gate;xnetengine* Engine;xnetworker* Worker;xnetstream* Stream;
+    xatomic32 Refs;
+    /* Keep Gate-protected writes out of the worker state word. The compiler
+     * may combine adjacent worker flag reads into a wider load. */
+    bool Posted,Started,AbortRequested;
+    xmutex Gate;xnetengine* Engine;xnetworker* Worker;xnetstream* Stream;
     xmqttclientconfig Config;xmqttclientinfo Info;xmqttquota* Quota;
-    xnetpost Post;bool Posted,Started,Stopped,ReadEnded,NativeClosed,ProblemInfo,ReceivePaused,AbortRequested,Draining,DrainClosing;
+    xnetpost Post;bool Stopped,ReadEnded,NativeClosed,ProblemInfo,ReceivePaused,Draining,DrainClosing;
     xpromise* ReadyPromise;xfuture* ReadyFuture;xcancel* ReadyCancel;xmqttreadybox* ReadyBox;
     xmqttstartup* Startup;size_t SetupOffset;xmqttpacket SetupPacket;
     xmqttproperty *SetupProps,*Props;
@@ -203,9 +200,6 @@ struct xmqttclient {
 #endif
 #if defined(XMQTT_FEATURE_XMQTT_RECONNECT)
     const xmqttclientlifecycle* Lifecycle;
-#endif
-#if defined(XMQTT_FEATURE_XMQTT_CLIENT_INBOX)
-    xmqttclientinbox* Inbox;
 #endif
 #if defined(XMQTT_FEATURE_XMQTT_CLIENT_SESSION)
     xmqttsessiondriver* Session;
@@ -455,7 +449,8 @@ static bool xmqttStoreClientAttach(xmqttclient* C,const xmqttclientstoreplan* P)
     if(Bytes>C->Config.MaxPrivateBytes-C->Info.PrivateBytes)return xmqttClientError(XERR_RANGE,"store continuation exceeds private budget");
     xmqttclientstorestate* D=xrtCalloc(1,Bytes);if(!D)return false;
     C->Store=D;D->Plan=*P;xrtAtomic32Init(&D->Watching,0);C->Info.PrivateBytes+=Bytes;
-    if(!xmqttInternalStoreWriteDriverClaim(P->Writer,C,C->Session->State,!C->Inbox,&D->Delta,&D->Initial,&D->EverOpened,&D->Pool))return false;
+    if(!xmqttInternalStoreWriteDriverClaim(P->Writer,C,C->Session->State,&D->Delta,&D->Initial,
+        &D->EverOpened,&D->Pool))return false;
     D->Claimed=true;xmqttsessioninfo I;xstrview Id;
     if(!xmqttSessionInfo(C->Session->State,&I)||!xmqttSessionClientId(C->Session->State,&Id))return false;
     if(D->Delta.Version!=C->Config.Version||D->Initial.Outgoing!=I.ActiveOutgoing||D->Initial.Incoming!=I.Incoming||I.HasState!=D->Initial.HasSession||
@@ -701,58 +696,6 @@ XMQTT_API void xmqttMessageRelease(const xmqttmessage* Message)
     if(M->Packet.Type==XMQTT_PACKET_AUTH || M->Packet.Type==XMQTT_PACKET_CONNACK)xrtSecureZero((ptr)M->Packet.Wire.Data,M->Packet.Wire.Size);
 #endif
     xmqttBoxFree(M,M->Box);}}
-#if defined(XMQTT_FEATURE_XMQTT_CLIENT_INBOX)
-XMQTT_API bool xmqttClientInboxConfigInit(xmqttclientinboxconfig* K)
-{
-    if(!K || !xrtMemRangeValid(K,sizeof(*K)))return xmqttClientError(XERR_ARGUMENT,"invalid Inbox config output");
-    *K=(xmqttclientinboxconfig){sizeof(*K),XMQTT_VERSION_5,512,16u*1024u*1024u,64,8u*1024u*1024u};return true;
-}
-XMQTT_API bool xmqttClientInboxCreate(const xmqttclientinboxconfig* Config,xmqttclientinbox** Out)
-{
-    xmqttclientinboxconfig K;
-    if(Config){if(!xrtMemRangeValid(Config,sizeof(*Config)))return xmqttClientError(XERR_ARGUMENT,"invalid Inbox config");K=*Config;}else xmqttClientInboxConfigInit(&K);
-    if(!Out || !xrtMemRangeValid(Out,sizeof(*Out)) || K.Size!=sizeof(K) ||
-       (K.Version!=XMQTT_VERSION_5 && K.Version!=XMQTT_VERSION_311) || K.MaxObjects<2 || K.MaxObjects>UINT32_MAX/8u ||
-       !K.MaxObjectBytes || !K.MaxMessages || !K.MaxMessageBytes)return xmqttClientError(XERR_ARGUMENT,"invalid Inbox limits");
-    xmqttclientinbox* I=xrtCalloc(1,sizeof(*I));if(!I)return false;
-    if(!xrtMutexInit(&I->Gate)){xrtFree(I);return false;}
-    I->Config=K;I->Quota=xmqttQuotaCreate(K.MaxObjects,K.MaxObjectBytes);
-    if(!I->Quota){xrtMutexUnit(&I->Gate);xrtFree(I);return false;}*Out=I;return true;
-}
-static bool xmqttInboxPut(xmqttclient* C,xmqttclientinbox* I,xmqttmessage* M)
-{
-    xrtMutexLock(&I->Gate);bool Full=I->Count==I->Config.MaxMessages || M->Box.Bytes>I->Config.MaxMessageBytes-I->Bytes;
-#if defined(XMQTT_FEATURE_XMQTT_CLIENT_SESSION)
-    if(!Full && C->Session && ((M->Packet.Flags>>1)&3u)==2 && xmqttInternalSessionReceive(C->Session->State,C,M->Packet.Identifier,1,NULL)!=XMQTT_SESSION_DONE)abort();
-#else
-    (void)C;
-#endif
-    if(!Full){if(I->Tail)I->Tail->Next=M;else I->Head=M;I->Tail=M;++I->Count;I->Bytes+=M->Box.Bytes;}
-    xrtMutexUnlock(&I->Gate);return !Full;
-}
-XMQTT_API bool xmqttClientInboxTake(xmqttclientinbox* I,xmqttmessage** Out)
-{
-    if(!I || !Out || !xrtMemRangeValid(Out,sizeof(*Out)))return xmqttClientError(XERR_ARGUMENT,"invalid Inbox message output");
-    xrtMutexLock(&I->Gate);xmqttmessage* M=I->Head;
-    if(M){I->Head=M->Next;if(!I->Head)I->Tail=NULL;--I->Count;I->Bytes-=M->Box.Bytes;M->Next=NULL;}
-    xrtMutexUnlock(&I->Gate);if(!M)return false;*Out=M;return true;
-}
-XMQTT_API bool xmqttClientInboxInfo(xmqttclientinbox* I,xmqttclientinboxinfo* Out)
-{
-    if(!I || !Out || !xrtMemRangeValid(Out,sizeof(*Out)))return xmqttClientError(XERR_ARGUMENT,"invalid Inbox info output");
-    xrtMutexLock(&I->Gate);xmqttclientinboxinfo V={sizeof(V),I->Client!=NULL,I->Count,I->Bytes,0,0};xrtMutexUnlock(&I->Gate);
-    xrtMutexLock(&I->Quota->Gate);V.Objects=I->Quota->Count;V.ObjectBytes=I->Quota->Bytes;xrtMutexUnlock(&I->Quota->Gate);*Out=V;return true;
-}
-XMQTT_API bool xmqttClientInboxDestroy(xmqttclientinbox* I)
-{
-    if(!I)return true;
-    xrtMutexLock(&I->Gate);
-    if(I->Client){xrtMutexUnlock(&I->Gate);return xmqttClientError(XERR_STATE,"Inbox still attached to Client");}
-    xmqttmessage* M=I->Head;xrtMutexUnlock(&I->Gate);
-    while(M){xmqttmessage* Next=M->Next;xmqttMessageRelease(M);M=Next;}
-    xmqttQuotaDrop(I->Quota);xrtMutexUnit(&I->Gate);xrtFree(I);return true;
-}
-#endif
 static void xmqttReadyFree(ptr Value,ptr Context)
 {(void)Context;xmqttreadybox* B=Value;xmqttMessageRelease(B->Value.Connack);xrtErrorFree((xerror*)B->Value.Cause);xmqttBoxFree(B,B->Box);}
 static xmqttwritebox* xmqttWriteBoxCreate(xmqttclient* C,bool Durable,xmqttclientstatus* Failure)
@@ -1545,7 +1488,7 @@ static void xmqttClientSchedule(xmqttclient* C,double At)
     if(C->Timer && C->TimerAt<=At)return;
     if(C->Timer){uint64 Id=C->Timer;C->Timer=0;(void)xrtNetEngineTimerCancelCurrent(C->Engine,Id);}
     C->TimerAt=At;if(!isfinite(At))return;
-    xmqttClientRef(C);C->Timer=xrtNetEngineAfter(C->Engine,xrtNetWorkerIndex(C->Worker),xmqttClientRemaining(At),xmqttClientTimer,C);
+    xmqttClientRef(C);C->Timer=__xrtNetEngineSchedule(C->Engine,xrtNetWorkerIndex(C->Worker),At,xmqttClientTimer,C);
     if(!C->Timer){xmqttClientDrop(C);xmqttClientFail(C,XMQTT_STATUS_LIMIT,xrtGetError());xmqttClientWake(C);}
 }
 static bool xmqttClientGrow(xmqttclient* C,size_t Capacity)
@@ -1629,6 +1572,29 @@ static void xmqttReceiveTwoQueue(xmqttclient* C,uint16 Id,uint8 Type,bool Unknow
     F->Acks[(F->Head+F->Count)%F->Capacity]=(xmqttreceiveack){Id,Type,Unknown};++F->Count;
     F->State[Id]|=(unsigned char)Flag;
 }
+#if defined(XMQTT_FEATURE_XMQTT_CLIENT_STORE)
+static void xmqttStoreReceivePubrec(xmqttclient* C,uint16 Id)
+{
+    xmqttreceivetwo* F=C->ReceiveTwo;
+    if(!(F->State[Id]&XMQTT_RX_ACTIVE)){
+        F->State[Id]|=XMQTT_RX_ACTIVE;
+        ++F->Inflight;
+    }
+    xmqttReceiveTwoQueue(C,Id,0x50,false);
+}
+/* Only the connection worker adds deliveries. Call both with Gate held. */
+static bool xmqttReceiveMessageFits(const xmqttclient* C,const xmqttmessage* M)
+{
+    return C->Info.Messages<C->Config.MaxMessages &&
+        M->Box.Bytes<=C->Config.MaxMessageBytes-C->Info.MessageBytes;
+}
+static void xmqttReceiveMessageQueue(xmqttclient* C,xmqttmessage* M)
+{
+    if(C->MessageTail)C->MessageTail->Next=M;else C->MessageHead=M;
+    C->MessageTail=M;
+    ++C->Info.Messages;C->Info.MessageBytes+=M->Box.Bytes;
+}
+#endif
 /* Preflight before consuming the buffered frame. Queue exhaustion can always
  * be relieved by writing ACKs, whereas active ids retain receive credit. */
 static bool xmqttReceiveRoom(xmqttclient* C,const xmqttpacket* P)
@@ -1683,6 +1649,13 @@ static void xmqttClientSessionEnd(xmqttclient* C)
     if(xmqttInternalSessionEnd(D->State,C,D->EndExpiry?&Q:NULL,D->EndAt)!=XMQTT_SESSION_DONE)abort();
     D->Opened=false;
 }
+static void xmqttClientSessionReleaseSelection(xmqttsessiondriver* D)
+{
+    const xmqttsessionpacket* P=D->Frame.Packet;
+    D->Selected=NULL;
+    memset(&D->Frame,0,sizeof(D->Frame));
+    xmqttSessionPacketRelease(P);
+}
 static void xmqttClientSessionFinish(xmqttclient* C,xmqttrequest* R)
 {
     xmqttsessiondriver* D=C->Session;xmqttsessionrequest* B=xmqttSessionRequest(R);if(!B->Packet)return;
@@ -1694,14 +1667,14 @@ static void xmqttClientSessionFinish(xmqttclient* C,xmqttrequest* R)
         if(!xmqttSessionPacketInfo(B->Packet,&I))abort();
         if(I.Active && !I.Sent && xmqttInternalSessionWithdraw(D->State,C,B->Packet)!=XMQTT_SESSION_DONE)abort();
     }
-    if(D->Selected==R){const xmqttsessionpacket* P=D->Frame.Packet;D->Selected=NULL;memset(&D->Frame,0,sizeof(D->Frame));xmqttSessionPacketRelease(P);}
+    if(D->Selected==R)xmqttClientSessionReleaseSelection(D);
 }
 static bool xmqttClientSessionSent(xmqttclient* C,xmqttrequest* R)
 {
     xmqttsessiondriver* D=C->Session;if(!D || D->Selected!=R)return true;
     xmqttsessionstatus S=xmqttInternalSessionSent(D->State,C,&D->Frame);
     if(S!=XMQTT_SESSION_DONE){xmqttClientFail(C,XMQTT_STATUS_SESSION,xrtGetError());return false;}
-    const xmqttsessionpacket* P=D->Frame.Packet;D->Selected=NULL;memset(&D->Frame,0,sizeof(D->Frame));xmqttSessionPacketRelease(P);return true;
+    xmqttClientSessionReleaseSelection(D);return true;
 }
 static xmqttclientstatus xmqttClientSessionSelect(xmqttclient* C,xmqttrequest* R,bool* Empty)
 {
@@ -1731,14 +1704,21 @@ static bool xmqttClientSessionEarlierSent(xmqttrequest* R)
 }
 static bool xmqttClientSessionAck(xmqttclient* C,const xmqttpacket* P,xmqttrequest* R)
 {
+    xmqttsessiondriver* D=C->Session;
+    bool Unwritten=D->Selected==R && !R->Offset && D->Frame.Type==XMQTT_PACKET_PUBLISH;
     bool PriorAttempt=false;
 #if defined(XMQTT_FEATURE_XMQTT_CLIENT_STORE)
     PriorAttempt=C->Store&&xmqttSessionRequest(R)->PriorAttempt;
-#else
-    (void)R;
 #endif
-    xmqttsessionstatus S=xmqttInternalSessionAcknowledge(C->Session->State,C,P,PriorAttempt);
-    if(S==XMQTT_SESSION_DONE || S==XMQTT_SESSION_DUPLICATE || S==XMQTT_SESSION_REJECTED)return true;
+    xmqttsessionstatus S=xmqttInternalSessionAcknowledge(D->State,C,P,PriorAttempt,Unwritten);
+    if(S==XMQTT_SESSION_DONE || S==XMQTT_SESSION_REJECTED){
+        if(Unwritten){
+            C->Partial=NULL;
+            xmqttClientSessionReleaseSelection(D);
+        }
+        return true;
+    }
+    if(S==XMQTT_SESSION_DUPLICATE)return true;
     xmqttClientFail(C,S==XMQTT_SESSION_ERROR && xrtErrorKind(xrtGetError())==XERR_MEMORY?XMQTT_STATUS_MEMORY:XMQTT_STATUS_PROTOCOL,xrtGetError());return false;
 }
 static bool xmqttClientSessionRestore(xmqttclient* C)
@@ -1815,31 +1795,25 @@ static void xmqttClientSessionDisconnect(xmqttclient* C,xmqttrequest* R)
 }
 #endif
 #if defined(XMQTT_FEATURE_XMQTT_CLIENT_STORE)
-/* The Engine owns pending receive state. The journal owns the delivery bytes
- * after commit, so no second message is published into the volatile Inbox. */
+/* The connection owns the pending receive transition until the writer settles. */
 static void xmqttStoreClientReceiveResult(xmqttclient* C,bool Committed,bool Send)
 {
     xmqttclientstorestate* D=C->Store;
     xmqttsession* Session=C->Session->State;
     uint16 Id=D->Identifier;
-    if(D->Action==XMQTT_STORE_IN_ACCEPT){
-        if(D->AcceptQos==2 &&
-           xmqttInternalSessionReceive(Session,C,Id,Committed?1u:2u,NULL)!=XMQTT_SESSION_DONE)abort();
-        if(!Committed)return;
+    if(D->Action==XMQTT_STORE_IN_TRACK){
+        if(xmqttInternalSessionReceive(Session,C,Id,Committed?1u:2u,NULL)!=XMQTT_SESSION_DONE)abort();
+        xmqttmessage* Message=D->Message;
+        D->Message=NULL;
+        if(!Message)abort();
+        if(!Committed){xmqttMessageRelease(Message);return;}
         ++D->Initial.LastKey;
         xrtMutexLock(&C->Gate);
+        if(!xmqttReceiveMessageFits(C,Message))abort(); /* Only the APP could have drained the queue. */
+        xmqttReceiveMessageQueue(C,Message);
         ++C->Info.Received;
         xrtMutexUnlock(&C->Gate);
-        if(!Send)return;
-        if(D->AcceptQos==1){
-            xmqttreceiveflow* F=C->ReceiveFlow;
-            F->Identifiers[(F->Head+F->Count)%F->Capacity]=Id;
-            ++F->Count;
-        }else if(D->AcceptQos==2){
-            C->ReceiveTwo->State[Id]|=XMQTT_RX_ACTIVE;
-            ++C->ReceiveTwo->Inflight;
-            xmqttReceiveTwoQueue(C,Id,0x50,false);
-        }
+        if(Send)xmqttStoreReceivePubrec(C,Id);
     }else if(D->Action==XMQTT_STORE_IN_COMPLETE){
         if(!Committed)return;
         uint8 Reason=0;
@@ -1851,7 +1825,7 @@ static void xmqttStoreClientReceiveResult(xmqttclient* C,bool Committed,bool Sen
         *State|=XMQTT_RX_RELEASED;
         xmqttReceiveTwoQueue(C,Id,0x70,false);
     }else abort();
-    if(Send)xmqttClientNotify(C);
+    xmqttClientNotify(C);
 }
 
 static bool xmqttStoreClientReceive(xmqttclient* C,const xmqttpacket* P)
@@ -1889,72 +1863,49 @@ static bool xmqttStoreClientReceive(xmqttclient* C,const xmqttpacket* P)
         return xmqttStoreClientSubmit(C,Ops,2,Deadline);
     }
 
-    unsigned Qos=(P->Flags>>1)&3u;
     xstrview Resolved={0};
     if(!xmqttReceiveAlias(C,P,&Resolved))return false;
-    if(Qos && C->Peer.SendPacketBytes<4){
+    if(C->Peer.SendPacketBytes<4){
         xmqttClientFail(C,XMQTT_STATUS_RESTRICTED,NULL);
         return false;
     }
-    if(Qos==2 && xmqttInternalSessionReceiveState(C->Session->State,C,Id)>=2){
+    if(xmqttInternalSessionReceiveState(C->Session->State,C,Id)>=2){
         if(!xmqttInternalStoreWriteDriverIncoming(D->Plan.Writer,C,Id)){
             xmqttClientFail(C,XMQTT_STATUS_SESSION,NULL);
             return false;
         }
-        if(!(C->ReceiveTwo->State[Id]&XMQTT_RX_ACTIVE)){
-            C->ReceiveTwo->State[Id]|=XMQTT_RX_ACTIVE;
-            ++C->ReceiveTwo->Inflight;
-        }
-        xmqttReceiveTwoQueue(C,Id,0x50,false);
+        xmqttStoreReceivePubrec(C,Id);
         return true;
     }
     if(D->Initial.LastKey==UINT64_MAX){
         xmqttClientFail(C,XMQTT_STATUS_LIMIT,NULL);
         return false;
     }
-    if(Qos==1 && !xmqttReceivePrepare(C))return false;
-    if(Qos==2){
-        xmqttsessionstatus S=xmqttInternalSessionReceive(C->Session->State,C,Id,0,NULL);
-        if(S!=XMQTT_SESSION_DONE){
-            xmqttClientFail(C,S==XMQTT_SESSION_LIMIT?XMQTT_STATUS_LIMIT:XMQTT_STATUS_SESSION,NULL);
-            return false;
-        }
+    xmqttsessionstatus S=xmqttInternalSessionReceive(C->Session->State,C,Id,0,NULL);
+    if(S!=XMQTT_SESSION_DONE){
+        xmqttClientFail(C,S==XMQTT_SESSION_LIMIT?XMQTT_STATUS_LIMIT:XMQTT_STATUS_SESSION,NULL);
+        return false;
     }
 
-    /* Non-aliased frames use the already decoded input span. Only an alias
-     * needs re-encoding. Props belongs to the consumed frame and is reusable. */
-    xbytesview Wire=P->Wire;
-    unsigned char* Canonical=NULL;
-    size_t CanonicalBytes=0;
-    size_t Alias=0;
-    while(Alias<P->Properties.Count && P->Properties.Data[Alias].Id!=XMQTT_PROPERTY_TOPIC_ALIAS)++Alias;
     bool Accepted=false;
-    if(Alias<P->Properties.Count){
-        xmqttpacket Packet=*P;
-        if(Resolved.Size)Packet.Body.Publish.Topic=Resolved;
-        --Packet.Properties.Count;
-        memmove(C->Props+Alias,C->Props+Alias+1,(Packet.Properties.Count-Alias)*sizeof(*C->Props));
-        if(!xmqttPacketSize5(&Packet,XMQTT_SERVER_TO_CLIENT,&D->Delta.Codec,&CanonicalBytes) ||
-           CanonicalBytes>D->Delta.MaxBytes){
-            xmqttClientFail(C,XMQTT_STATUS_LIMIT,NULL);
-            goto Done;
-        }
-        Canonical=xmqttStoreClientBuffer(C,CanonicalBytes);
-        if(!Canonical)goto Done;
-        size_t Written=0;
-        if(!xmqttPacketWrite5(Canonical,CanonicalBytes,&Packet,XMQTT_SERVER_TO_CLIENT,&D->Delta.Codec,&Written)){
-            xmqttClientFail(C,XMQTT_STATUS_INITIALIZATION,xrtGetError());
-            goto Done;
-        }
-        Wire=(xbytesview){Canonical,Written};
+    if(D->Message)abort();
+    xmqttclientstatus Failure=XMQTT_STATUS_LIMIT;
+    xmqttmessage* Message=xmqttMessageCopy(C,P,&Failure,Resolved.Size?&Resolved:NULL);
+    if(!Message){
+        xmqttClientFail(C,Failure,Failure==XMQTT_STATUS_MEMORY?xrtGetError():NULL);
+    }else {
+        xrtMutexLock(&C->Gate);
+        bool Room=xmqttReceiveMessageFits(C,Message);
+        xrtMutexUnlock(&C->Gate);
+        if(Room){
+            xmqttstoredelta Op={.Type=XMQTT_STORE_IN_TRACK,.Epoch=D->Epoch,
+                                .Key=D->Initial.LastKey+1u,.Identifier=Id};
+            Accepted=xmqttStoreClientSubmit(C,&Op,1,Deadline);
+            if(Accepted)D->Message=Message;
+        }else xmqttClientFail(C,XMQTT_STATUS_LIMIT,NULL);
+        if(!Accepted)xmqttMessageRelease(Message);
     }
-    D->AcceptQos=(uint8)Qos;
-    xmqttstoredelta Op={.Type=XMQTT_STORE_IN_ACCEPT,.Epoch=D->Epoch,.Key=D->Initial.LastKey+1u,
-                       .Identifier=Id,.Data=Wire};
-    Accepted=xmqttStoreClientSubmit(C,&Op,1,Deadline);
-Done:
-    if(Canonical)xmqttStoreClientBufferFree(C,Canonical,CanonicalBytes);
-    if(!Accepted && Qos==2 && xmqttInternalSessionReceive(C->Session->State,C,Id,2,NULL)!=XMQTT_SESSION_DONE)abort();
+    if(!Accepted && xmqttInternalSessionReceive(C->Session->State,C,Id,2,NULL)!=XMQTT_SESSION_DONE)abort();
     return Accepted;
 }
 #endif
@@ -2104,9 +2055,13 @@ static bool xmqttClientFrame(xmqttclient* C,const xmqttpacket* P)
 #endif
             {int Gate=xmqttStoreClientOpen(C,P);if(Gate)return Gate>0;}
         }else if(xmqttClientProtocolReady(C)&&P->Type!=XMQTT_PACKET_PINGRESP&&P->Type!=XMQTT_PACKET_DISCONNECT){
-            if(P->Type==XMQTT_PACKET_PUBLISH||P->Type==XMQTT_PACKET_PUBREL)
+            if(P->Type==XMQTT_PACKET_PUBREL)
                 return xmqttStoreClientReceive(C,P);
-            if(P->Type!=XMQTT_PACKET_PUBACK&&P->Type!=XMQTT_PACKET_PUBREC&&P->Type!=XMQTT_PACKET_PUBCOMP&&
+            if(P->Type==XMQTT_PACKET_PUBLISH){
+                unsigned Qos=(P->Flags>>1)&3u;
+                if(Qos==2)return xmqttStoreClientReceive(C,P);
+                if(Qos==1 && C->Peer.SendPacketBytes<4){xmqttClientFail(C,XMQTT_STATUS_RESTRICTED,NULL);return false;}
+            }else if(P->Type!=XMQTT_PACKET_PUBACK&&P->Type!=XMQTT_PACKET_PUBREC&&P->Type!=XMQTT_PACKET_PUBCOMP&&
                P->Type!=XMQTT_PACKET_SUBACK&&P->Type!=XMQTT_PACKET_UNSUBACK){
                 xmqttClientFail(C,XMQTT_STATUS_UNSUPPORTED,NULL);
                 return false;
@@ -2346,12 +2301,15 @@ static bool xmqttClientFrame(xmqttclient* C,const xmqttpacket* P)
         if(S!=XMQTT_SESSION_DONE){xmqttMessageRelease(M);xmqttClientFail(C,S==XMQTT_SESSION_LIMIT?XMQTT_STATUS_LIMIT:XMQTT_STATUS_SESSION,S==XMQTT_SESSION_LIMIT?NULL:xrtGetError());return false;}Prepared=true;}
 #endif
     xrtMutexLock(&C->Gate);
-    bool Full;
-#if defined(XMQTT_FEATURE_XMQTT_CLIENT_INBOX)
-    if(C->Inbox){Full=!xmqttInboxPut(C,C->Inbox,M);if(!Full)++C->Info.Received;}else
+    bool Full=C->Info.Messages==C->Config.MaxMessages || M->Box.Bytes>C->Config.MaxMessageBytes-C->Info.MessageBytes;
+    if(!Full){
+#if defined(XMQTT_FEATURE_XMQTT_CLIENT_SESSION)
+        if(Prepared && xmqttInternalSessionReceive(C->Session->State,C,P->Identifier,1,NULL)!=XMQTT_SESSION_DONE)abort();
 #endif
-    {Full=C->Info.Messages==C->Config.MaxMessages || M->Box.Bytes>C->Config.MaxMessageBytes-C->Info.MessageBytes;
-    if(!Full){if(C->MessageTail)C->MessageTail->Next=M;else C->MessageHead=M;C->MessageTail=M;++C->Info.Messages;C->Info.MessageBytes+=M->Box.Bytes;++C->Info.Received;}}
+        if(C->MessageTail)C->MessageTail->Next=M;else C->MessageHead=M;
+        C->MessageTail=M;
+        ++C->Info.Messages;C->Info.MessageBytes+=M->Box.Bytes;++C->Info.Received;
+    }
     xrtMutexUnlock(&C->Gate);
     if(Full){
 #if defined(XMQTT_FEATURE_XMQTT_CLIENT_SESSION)
@@ -2532,7 +2490,7 @@ static bool xmqttWsAttach(xmqttclient* C,const xmqttwsplan* P)
 #endif
     C->WS->Stream=xrtWsStreamAttachOwnedV1(P->Native,P->Initial,&P->Config.Stream,C,&XmqttWsEvents);
     if(!C->WS->Stream)return false;
-    C->WS->Config.Stream.Protocol=xrtWsStreamProtocol(C->WS->Stream);C->WS->Config.Auth=NULL;C->WS->Config.Session=NULL;C->WS->Config.Inbox=NULL;return true;
+    C->WS->Config.Stream.Protocol=xrtWsStreamProtocol(C->WS->Stream);C->WS->Config.Auth=NULL;C->WS->Config.Session=NULL;return true;
 }
 static bool xmqttWsClose(xmqttclient* C,bool Abort)
 {
@@ -3202,7 +3160,8 @@ static void xmqttClientWork(xnetworker* Worker,ptr Data)
 #if defined(XMQTT_FEATURE_XMQTT_CLIENT_STORE)
     /* Apply a committed protocol transition before ending Session. */
     if(!(C->Store&&C->Store->Future&&
-         (C->Store->Transmit||C->Store->Action==XMQTT_STORE_IN_ACCEPT||C->Store->Action==XMQTT_STORE_IN_COMPLETE)))
+         (C->Store->Transmit||C->Store->Action==XMQTT_STORE_IN_TRACK||
+          C->Store->Action==XMQTT_STORE_IN_COMPLETE)))
 #endif
         xmqttClientSessionEnd(C);
 #endif
@@ -3361,12 +3320,9 @@ static void xmqttClientFree(xmqttclient* C)
     if(C->Auth){xrtSecureZero(C->Input,C->InputCapacity);xrtSecureZero(C->Auth->MethodBytes,C->Auth->Method.Size);xrtFree(C->Auth);}
 #endif
     xrtFree(C->Input);xrtFree(C->ReceiveFlow);xrtFree(C->ReceiveTwo);xrtFree(xrtAtomicPtrLoad(&C->SendFlow,XMEMORY_RELAXED));xmqttQuotaDrop(C->Quota);
-#if defined(XMQTT_FEATURE_XMQTT_CLIENT_INBOX)
-    if(C->Inbox){xmqttclientinbox* I=C->Inbox;xrtMutexLock(&I->Gate);if(I->Client!=C)abort();I->Client=NULL;xrtMutexUnlock(&I->Gate);}
-#endif
     (void)xrtNetEngineUnpin(C->Engine);xrtCondUnit(&C->RetirementReady);xrtMutexUnit(&C->RetirementLock);xrtMutexUnit(&C->Gate);xrtFree(C);
 }
-static bool xmqttClientConnectImpl(xnetengine* Engine,const xnetaddr* Remote,uint64 Affinity,const xmqttclientconfig* Config,const xmqttpacket* Connect,xmqttclient** Out,const void* AuthConfig,double Now,const void* DialPlan,const void* TlsPlan,void* InboxPlan,void* SessionPlan,const void* WsPlan XMQTT_CLIENT_STORE_PARAM)
+static bool xmqttClientConnectImpl(xnetengine* Engine,const xnetaddr* Remote,uint64 Affinity,const xmqttclientconfig* Config,const xmqttpacket* Connect,xmqttclient** Out,const void* AuthConfig,double Now,const void* DialPlan,const void* TlsPlan,void* SessionPlan,const void* WsPlan XMQTT_CLIENT_STORE_PARAM)
 {
     bool Planned=false;size_t HostBytes=0,TlsBytes=0,SessionBytes=0,WsBytes=0;
 #if defined(XMQTT_FEATURE_XMQTT_CLIENT_WS)
@@ -3406,13 +3362,6 @@ static bool xmqttClientConnectImpl(xnetengine* Engine,const xnetaddr* Remote,uin
        !K.MaxMessages || !K.MaxMessageBytes || !K.MaxSetupBytes || K.InitialInputBytes<5 || K.InitialInputBytes>K.Codec.MaxPacketBytes ||
        !K.ReadBytes || !K.WriteBytes || !K.WriteChunkBytes || !K.WorkPackets || K.SetupTimeout<0 || K.PingTimeout<=0 || K.CloseTimeout<=0)
         return xmqttClientError(XERR_ARGUMENT,"invalid MQTT client configuration");
-#if defined(XMQTT_FEATURE_XMQTT_CLIENT_INBOX)
-    xmqttclientinbox* Inbox=InboxPlan;
-    if(Inbox && (K.Version!=Inbox->Config.Version || K.MaxObjects!=Inbox->Config.MaxObjects || K.MaxObjectBytes!=Inbox->Config.MaxObjectBytes ||
-       K.MaxMessages!=Inbox->Config.MaxMessages || K.MaxMessageBytes!=Inbox->Config.MaxMessageBytes))return xmqttClientError(XERR_ARGUMENT,"Client and Inbox limits differ");
-#else
-    (void)InboxPlan;
-#endif
     if(!xrtNetStreamConfigValid(&K.Stream))return false;
     size_t WireBytes=0;bool Valid=K.Version==XMQTT_VERSION_5?xmqttPacketSize5(Connect,XMQTT_CLIENT_TO_SERVER,&K.Codec,&WireBytes):xmqttPacketSize311(Connect,XMQTT_CLIENT_TO_SERVER,&K.Codec,&WireBytes);
     if(!Valid)return false;
@@ -3476,13 +3425,7 @@ static bool xmqttClientConnectImpl(xnetengine* Engine,const xnetaddr* Remote,uin
         C->Auth->Method=(xstrview){C->Auth->MethodBytes,Method.Size};if(Method.Size)memcpy(C->Auth->MethodBytes,Method.Data,Method.Size);
         C->Auth->Active=C->Auth->AwaitServer=true;C->Auth->Deadline=C->SetupDeadline;C->Auth->StepDeadline=INFINITY;}
 #endif
-#if defined(XMQTT_FEATURE_XMQTT_CLIENT_INBOX)
-    if(Inbox){xrtMutexLock(&Inbox->Gate);
-        if(Inbox->Client){xrtMutexUnlock(&Inbox->Gate);xmqttClientError(XERR_STATE,"Inbox already attached");goto Fail;}
-        Inbox->Client=C;C->Inbox=Inbox;C->Quota=Inbox->Quota;(void)xrtAtomic32FetchAdd(&C->Quota->Refs,1,XMEMORY_RELAXED);xrtMutexUnlock(&Inbox->Gate);
-    }else
-#endif
-    {C->Quota=xmqttQuotaCreate(K.MaxObjects,K.MaxObjectBytes);if(!C->Quota)goto Fail;}
+    C->Quota=xmqttQuotaCreate(K.MaxObjects,K.MaxObjectBytes);if(!C->Quota)goto Fail;
     C->Input=xrtMalloc(K.InitialInputBytes);if(!C->Input)goto Fail;C->InputCapacity=K.InitialInputBytes;
     xmqttclientstatus Failure=XMQTT_STATUS_LIMIT;
     C->ReadyBox=xmqttBoxAllocate(C->Quota,sizeof(xmqttreadybox)+Connect->Body.Connect.ClientId.Size,&Failure);if(!C->ReadyBox){if(Failure==XMQTT_STATUS_LIMIT)xmqttClientError(XERR_RANGE,"ready result budget");goto Fail;}
@@ -3537,14 +3480,10 @@ Fail:
     xrtPromiseDestroy(C->ReadyPromise);C->ReadyPromise=NULL;if(C->ReadyBox)xmqttReadyFree(C->ReadyBox,NULL);xmqttStartupRetire(C);xmqttClientFree(C);return false;
 }
 XMQTT_API bool xmqttClientConnect(xnetengine* Engine,const xnetaddr* Remote,uint64 Affinity,const xmqttclientconfig* Config,const xmqttpacket* Connect,xmqttclient** Out)
-{double Now=xrtTimer();return xmqttClientConnectImpl(Engine,Remote,Affinity,Config,Connect,Out,NULL,Now,NULL,NULL,NULL,NULL,NULL XMQTT_CLIENT_STORE_ARG(NULL));}
-#if defined(XMQTT_FEATURE_XMQTT_CLIENT_INBOX)
-XMQTT_API bool xmqttClientConnectInbox(xnetengine* Engine,const xnetaddr* Remote,uint64 Affinity,const xmqttclientconfig* Config,xmqttclientinbox* Inbox,const xmqttpacket* Connect,xmqttclient** Out)
-{double Now=xrtTimer();if(!Inbox)return xmqttClientError(XERR_ARGUMENT,"Inbox is NULL");return xmqttClientConnectImpl(Engine,Remote,Affinity,Config,Connect,Out,NULL,Now,NULL,NULL,Inbox,NULL,NULL XMQTT_CLIENT_STORE_ARG(NULL));}
-#endif
+{double Now=xrtTimer();return xmqttClientConnectImpl(Engine,Remote,Affinity,Config,Connect,Out,NULL,Now,NULL,NULL,NULL,NULL XMQTT_CLIENT_STORE_ARG(NULL));}
 #if defined(XMQTT_FEATURE_XMQTT_CLIENT_SESSION)
-XMQTT_API bool xmqttClientConnectSession(xnetengine* E,const xnetaddr* A,uint64 Affinity,const xmqttclientconfig* K,xmqttsession* S,xmqttclientinbox* I,const xmqttpacket* Q,xmqttclient** Out)
-{double Now=xrtTimer();if(!S || !I)return xmqttClientError(XERR_ARGUMENT,"Session and Inbox are required");return xmqttClientConnectImpl(E,A,Affinity,K,Q,Out,NULL,Now,NULL,NULL,I,S,NULL XMQTT_CLIENT_STORE_ARG(NULL));}
+XMQTT_API bool xmqttClientConnectSession(xnetengine* E,const xnetaddr* A,uint64 Affinity,const xmqttclientconfig* K,xmqttsession* S,const xmqttpacket* Q,xmqttclient** Out)
+{double Now=xrtTimer();if(!S)return xmqttClientError(XERR_ARGUMENT,"Session is required");return xmqttClientConnectImpl(E,A,Affinity,K,Q,Out,NULL,Now,NULL,NULL,S,NULL XMQTT_CLIENT_STORE_ARG(NULL));}
 #endif
 #if defined(XMQTT_FEATURE_XMQTT_CLIENT_AUTH)
 static bool xmqttAuthConfigCopy(const xmqttauthconfig* Auth,xmqttauthconfig* K)
@@ -3556,15 +3495,15 @@ static bool xmqttAuthConfigCopy(const xmqttauthconfig* Auth,xmqttauthconfig* K)
 XMQTT_API bool xmqttClientConnectAuth(xnetengine* Engine,const xnetaddr* Remote,uint64 Affinity,const xmqttclientconfig* Config,const xmqttauthconfig* Auth,const xmqttpacket* Connect,xmqttclient** Out)
 {
     double Now=xrtTimer();xmqttauthconfig K;if(!xmqttAuthConfigCopy(Auth,&K))return false;
-    return xmqttClientConnectImpl(Engine,Remote,Affinity,Config,Connect,Out,&K,Now,NULL,NULL,NULL,NULL,NULL XMQTT_CLIENT_STORE_ARG(NULL));
+    return xmqttClientConnectImpl(Engine,Remote,Affinity,Config,Connect,Out,&K,Now,NULL,NULL,NULL,NULL XMQTT_CLIENT_STORE_ARG(NULL));
 }
 #if defined(XMQTT_FEATURE_XMQTT_CLIENT_SESSION)
 XMQTT_API bool xmqttClientConnectSessionAuth(xnetengine* E,const xnetaddr* R,uint64 A,const xmqttclientconfig* C,const xmqttauthconfig* Auth,
-    xmqttsession* S,xmqttclientinbox* I,const xmqttpacket* Q,xmqttclient** O)
+    xmqttsession* S,const xmqttpacket* Q,xmqttclient** O)
 {
-    double At=xrtTimer();xmqttauthconfig K;if(!S || !I)return xmqttClientError(XERR_ARGUMENT,"Session and Inbox are required");
+    double At=xrtTimer();xmqttauthconfig K;if(!S)return xmqttClientError(XERR_ARGUMENT,"Session is required");
     if(!xmqttAuthConfigCopy(Auth,&K))return false;
-    return xmqttClientConnectImpl(E,R,A,C,Q,O,&K,At,NULL,NULL,I,S,NULL XMQTT_CLIENT_STORE_ARG(NULL));
+    return xmqttClientConnectImpl(E,R,A,C,Q,O,&K,At,NULL,NULL,S,NULL XMQTT_CLIENT_STORE_ARG(NULL));
 }
 #endif
 #endif
@@ -3613,7 +3552,7 @@ static bool xmqttTlsPlanCreate(const xmqttclienttlsconfig* K,xstrview Host,xmqtt
 }
 #endif
 static bool xmqttClientDialCreate(xnetengine* Engine,xnetresolver* Resolver,xnetaddrlist* Addresses,xstrview Host,uint16 Port,uint64 Affinity,
-    const xmqttclientconfig* Config,const xmqttclientdialconfig* Dial,const void* Auth,const xmqttpacket* Connect,xmqttclient** Out,double Entered,const void* TLS,void* Inbox,void* Session,const void* WsPlan XMQTT_CLIENT_STORE_PARAM)
+    const xmqttclientconfig* Config,const xmqttclientdialconfig* Dial,const void* Auth,const xmqttpacket* Connect,xmqttclient** Out,double Entered,const void* TLS,void* Session,const void* WsPlan XMQTT_CLIENT_STORE_PARAM)
 {
     if(!Out || !xrtMemRangeValid(Out,sizeof(*Out)) || (Dial && (!xrtMemRangeValid(Dial,sizeof(*Dial)) || xrtMemRangesOverlap(Dial,sizeof(*Dial),Out,sizeof(*Out)))))
         return xmqttClientError(XERR_ARGUMENT,"invalid Dial config/output");
@@ -3635,143 +3574,143 @@ static bool xmqttClientDialCreate(xnetengine* Engine,xnetresolver* Resolver,xnet
     P.Config.Family=K.Family;P.Config.Timeout=K.Timeout;P.Config.FallbackDelay=K.FallbackDelay;P.Config.MaxAttempts=K.MaxAttempts;
 #if defined(XMQTT_FEATURE_XMQTT_CLIENT_TLS)
     xmqtttlsplan T={0};if(TLS && !xmqttTlsPlanCreate(TLS,Host,Out,&T))return false;
-    bool OK=xmqttClientConnectImpl(Engine,NULL,Affinity,Config,Connect,Out,Auth,Entered,&P,TLS?&T:NULL,Inbox,Session,WsPlan XMQTT_CLIENT_STORE_ARG(StorePlan));
+    bool OK=xmqttClientConnectImpl(Engine,NULL,Affinity,Config,Connect,Out,Auth,Entered,&P,TLS?&T:NULL,Session,WsPlan XMQTT_CLIENT_STORE_ARG(StorePlan));
     if(!OK)xrtTlsSessionDestroy(T.Session);
     return OK;
 #else
-    return xmqttClientConnectImpl(Engine,NULL,Affinity,Config,Connect,Out,Auth,Entered,&P,TLS,Inbox,Session,WsPlan XMQTT_CLIENT_STORE_ARG(StorePlan));
+    return xmqttClientConnectImpl(Engine,NULL,Affinity,Config,Connect,Out,Auth,Entered,&P,TLS,Session,WsPlan XMQTT_CLIENT_STORE_ARG(StorePlan));
 #endif
 }
 XMQTT_API bool xmqttClientDial(xnetengine* E,xnetresolver* R,xstrview H,uint16 P,uint64 A,const xmqttclientconfig* C,
     const xmqttclientdialconfig* D,const xmqttpacket* Q,xmqttclient** O)
-{return xmqttClientDialCreate(E,R,NULL,H,P,A,C,D,NULL,Q,O,xrtTimer(),NULL,NULL,NULL,NULL XMQTT_CLIENT_STORE_ARG(NULL));}
+{return xmqttClientDialCreate(E,R,NULL,H,P,A,C,D,NULL,Q,O,xrtTimer(),NULL,NULL,NULL XMQTT_CLIENT_STORE_ARG(NULL));}
 XMQTT_API bool xmqttClientDialAddresses(xnetengine* E,xnetaddrlist* L,uint64 A,const xmqttclientconfig* C,
     const xmqttclientdialconfig* D,const xmqttpacket* Q,xmqttclient** O)
 {
     double Entered=xrtTimer();if(!L)return xmqttClientError(XERR_ARGUMENT,"Dial addresses are NULL");
-    return xmqttClientDialCreate(E,NULL,L,(xstrview){0},0,A,C,D,NULL,Q,O,Entered,NULL,NULL,NULL,NULL XMQTT_CLIENT_STORE_ARG(NULL));
+    return xmqttClientDialCreate(E,NULL,L,(xstrview){0},0,A,C,D,NULL,Q,O,Entered,NULL,NULL,NULL XMQTT_CLIENT_STORE_ARG(NULL));
 }
 #if defined(XMQTT_FEATURE_XMQTT_CLIENT_AUTH)
 XMQTT_API bool xmqttClientDialAuth(xnetengine* E,xnetresolver* R,xstrview H,uint16 P,uint64 A,const xmqttclientconfig* C,
     const xmqttclientdialconfig* D,const xmqttauthconfig* Auth,const xmqttpacket* Q,xmqttclient** O)
 {
     double Entered=xrtTimer();xmqttauthconfig K;if(!xmqttAuthConfigCopy(Auth,&K))return false;
-    return xmqttClientDialCreate(E,R,NULL,H,P,A,C,D,&K,Q,O,Entered,NULL,NULL,NULL,NULL XMQTT_CLIENT_STORE_ARG(NULL));
+    return xmqttClientDialCreate(E,R,NULL,H,P,A,C,D,&K,Q,O,Entered,NULL,NULL,NULL XMQTT_CLIENT_STORE_ARG(NULL));
 }
 XMQTT_API bool xmqttClientDialAddressesAuth(xnetengine* E,xnetaddrlist* L,uint64 A,const xmqttclientconfig* C,
     const xmqttclientdialconfig* D,const xmqttauthconfig* Auth,const xmqttpacket* Q,xmqttclient** O)
 {
     double Entered=xrtTimer();xmqttauthconfig K;if(!L)return xmqttClientError(XERR_ARGUMENT,"Dial addresses are NULL");if(!xmqttAuthConfigCopy(Auth,&K))return false;
-    return xmqttClientDialCreate(E,NULL,L,(xstrview){0},0,A,C,D,&K,Q,O,Entered,NULL,NULL,NULL,NULL XMQTT_CLIENT_STORE_ARG(NULL));
+    return xmqttClientDialCreate(E,NULL,L,(xstrview){0},0,A,C,D,&K,Q,O,Entered,NULL,NULL,NULL XMQTT_CLIENT_STORE_ARG(NULL));
 }
 #endif
 #if defined(XMQTT_FEATURE_XMQTT_CLIENT_SESSION_DIAL)
 XMQTT_API bool xmqttClientDialSession(xnetengine* E,xnetresolver* R,xstrview H,uint16 P,uint64 A,const xmqttclientconfig* C,
-    const xmqttclientdialconfig* D,xmqttsession* S,xmqttclientinbox* I,const xmqttpacket* Q,xmqttclient** O)
+    const xmqttclientdialconfig* D,xmqttsession* S,const xmqttpacket* Q,xmqttclient** O)
 {
-    double At=xrtTimer();if(!S || !I)return xmqttClientError(XERR_ARGUMENT,"Session and Inbox are required");
-    return xmqttClientDialCreate(E,R,NULL,H,P,A,C,D,NULL,Q,O,At,NULL,I,S,NULL XMQTT_CLIENT_STORE_ARG(NULL));
+    double At=xrtTimer();if(!S)return xmqttClientError(XERR_ARGUMENT,"Session is required");
+    return xmqttClientDialCreate(E,R,NULL,H,P,A,C,D,NULL,Q,O,At,NULL,S,NULL XMQTT_CLIENT_STORE_ARG(NULL));
 }
 XMQTT_API bool xmqttClientDialAddressesSession(xnetengine* E,xnetaddrlist* L,uint64 A,const xmqttclientconfig* C,
-    const xmqttclientdialconfig* D,xmqttsession* S,xmqttclientinbox* I,const xmqttpacket* Q,xmqttclient** O)
+    const xmqttclientdialconfig* D,xmqttsession* S,const xmqttpacket* Q,xmqttclient** O)
 {
-    double At=xrtTimer();if(!S || !I || !L)return xmqttClientError(XERR_ARGUMENT,"Session, Inbox and endpoints are required");
-    return xmqttClientDialCreate(E,NULL,L,(xstrview){0},0,A,C,D,NULL,Q,O,At,NULL,I,S,NULL XMQTT_CLIENT_STORE_ARG(NULL));
+    double At=xrtTimer();if(!S || !L)return xmqttClientError(XERR_ARGUMENT,"Session and endpoints are required");
+    return xmqttClientDialCreate(E,NULL,L,(xstrview){0},0,A,C,D,NULL,Q,O,At,NULL,S,NULL XMQTT_CLIENT_STORE_ARG(NULL));
 }
 #if defined(XMQTT_FEATURE_XMQTT_CLIENT_AUTH)
 XMQTT_API bool xmqttClientDialSessionAuth(xnetengine* E,xnetresolver* R,xstrview H,uint16 P,uint64 A,const xmqttclientconfig* C,
-    const xmqttclientdialconfig* D,const xmqttauthconfig* Auth,xmqttsession* S,xmqttclientinbox* I,const xmqttpacket* Q,xmqttclient** O)
+    const xmqttclientdialconfig* D,const xmqttauthconfig* Auth,xmqttsession* S,const xmqttpacket* Q,xmqttclient** O)
 {
-    double At=xrtTimer();xmqttauthconfig K;if(!S || !I)return xmqttClientError(XERR_ARGUMENT,"Session and Inbox are required");
+    double At=xrtTimer();xmqttauthconfig K;if(!S)return xmqttClientError(XERR_ARGUMENT,"Session is required");
     if(!xmqttAuthConfigCopy(Auth,&K))return false;
-    return xmqttClientDialCreate(E,R,NULL,H,P,A,C,D,&K,Q,O,At,NULL,I,S,NULL XMQTT_CLIENT_STORE_ARG(NULL));
+    return xmqttClientDialCreate(E,R,NULL,H,P,A,C,D,&K,Q,O,At,NULL,S,NULL XMQTT_CLIENT_STORE_ARG(NULL));
 }
 XMQTT_API bool xmqttClientDialAddressesSessionAuth(xnetengine* E,xnetaddrlist* L,uint64 A,const xmqttclientconfig* C,
-    const xmqttclientdialconfig* D,const xmqttauthconfig* Auth,xmqttsession* S,xmqttclientinbox* I,const xmqttpacket* Q,xmqttclient** O)
+    const xmqttclientdialconfig* D,const xmqttauthconfig* Auth,xmqttsession* S,const xmqttpacket* Q,xmqttclient** O)
 {
-    double At=xrtTimer();xmqttauthconfig K;if(!S || !I || !L)return xmqttClientError(XERR_ARGUMENT,"Session, Inbox and endpoints are required");
+    double At=xrtTimer();xmqttauthconfig K;if(!S || !L)return xmqttClientError(XERR_ARGUMENT,"Session and endpoints are required");
     if(!xmqttAuthConfigCopy(Auth,&K))return false;
-    return xmqttClientDialCreate(E,NULL,L,(xstrview){0},0,A,C,D,&K,Q,O,At,NULL,I,S,NULL XMQTT_CLIENT_STORE_ARG(NULL));
+    return xmqttClientDialCreate(E,NULL,L,(xstrview){0},0,A,C,D,&K,Q,O,At,NULL,S,NULL XMQTT_CLIENT_STORE_ARG(NULL));
 }
 #endif
 #endif
 #endif
 #if defined(XMQTT_FEATURE_XMQTT_CLIENT_TLS)
 static bool xmqttClientTlsFactory(xnetengine* E,xnetresolver* Resolver,xnetaddrlist* L,const xnetaddr* Address,xstrview H,uint16 Port,uint64 Affinity,
-    const xmqttclientconfig* K,const xmqttclienttlsconfig* TLS,const void* Auth,const xmqttpacket* Q,xmqttclient** Out,double Entered,void* Inbox,void* Session XMQTT_CLIENT_STORE_PARAM)
+    const xmqttclientconfig* K,const xmqttclienttlsconfig* TLS,const void* Auth,const xmqttpacket* Q,xmqttclient** Out,double Entered,void* Session XMQTT_CLIENT_STORE_PARAM)
 {
     if(!TLS || !xrtMemRangeValid(TLS,sizeof(*TLS)) || !Out || !xrtMemRangeValid(Out,sizeof(*Out)) ||
        xrtMemRangesOverlap(TLS,sizeof(*TLS),Out,sizeof(*Out)))return xmqttClientError(XERR_ARGUMENT,"invalid TLS config/output");
     xnetaddrlist* Temporary=NULL;
     if(Address){if(!xrtMemRangeValid(Address,sizeof(*Address)) || xrtMemRangesOverlap(Address,sizeof(*Address),Out,sizeof(*Out)))return xmqttClientError(XERR_ARGUMENT,"invalid TLS numeric endpoint/output");
         Temporary=xrtNetAddrListCreate(Address,1);if(!Temporary)return false;L=Temporary;}
-    bool OK=xmqttClientDialCreate(E,Resolver,L,H,Port,Affinity,K,&TLS->Dial,Auth,Q,Out,Entered,TLS,Inbox,Session,NULL XMQTT_CLIENT_STORE_ARG(StorePlan));
+    bool OK=xmqttClientDialCreate(E,Resolver,L,H,Port,Affinity,K,&TLS->Dial,Auth,Q,Out,Entered,TLS,Session,NULL XMQTT_CLIENT_STORE_ARG(StorePlan));
     xrtNetAddrListDestroy(Temporary);return OK;
 }
 XMQTT_API bool xmqttClientTlsConnect(xnetengine* E,const xnetaddr* R,uint64 A,const xmqttclientconfig* C,const xmqttclienttlsconfig* T,const xmqttpacket* Q,xmqttclient** O)
 {
     double At=xrtTimer();if(!R)return xmqttClientError(XERR_ARGUMENT,"TLS numeric endpoint is NULL");
-    return xmqttClientTlsFactory(E,NULL,NULL,R,(xstrview){0},0,A,C,T,NULL,Q,O,At,NULL,NULL XMQTT_CLIENT_STORE_ARG(NULL));
+    return xmqttClientTlsFactory(E,NULL,NULL,R,(xstrview){0},0,A,C,T,NULL,Q,O,At,NULL XMQTT_CLIENT_STORE_ARG(NULL));
 }
 XMQTT_API bool xmqttClientTlsDial(xnetengine* E,xnetresolver* R,xstrview H,uint16 P,uint64 A,const xmqttclientconfig* C,const xmqttclienttlsconfig* T,const xmqttpacket* Q,xmqttclient** O)
-{return xmqttClientTlsFactory(E,R,NULL,NULL,H,P,A,C,T,NULL,Q,O,xrtTimer(),NULL,NULL XMQTT_CLIENT_STORE_ARG(NULL));}
+{return xmqttClientTlsFactory(E,R,NULL,NULL,H,P,A,C,T,NULL,Q,O,xrtTimer(),NULL XMQTT_CLIENT_STORE_ARG(NULL));}
 XMQTT_API bool xmqttClientTlsDialAddresses(xnetengine* E,xnetaddrlist* L,uint64 A,const xmqttclientconfig* C,const xmqttclienttlsconfig* T,const xmqttpacket* Q,xmqttclient** O)
 {
     double At=xrtTimer();if(!L)return xmqttClientError(XERR_ARGUMENT,"TLS endpoints are NULL");
-    return xmqttClientTlsFactory(E,NULL,L,NULL,(xstrview){0},0,A,C,T,NULL,Q,O,At,NULL,NULL XMQTT_CLIENT_STORE_ARG(NULL));
+    return xmqttClientTlsFactory(E,NULL,L,NULL,(xstrview){0},0,A,C,T,NULL,Q,O,At,NULL XMQTT_CLIENT_STORE_ARG(NULL));
 }
 #if defined(XMQTT_FEATURE_XMQTT_CLIENT_AUTH)
 XMQTT_API bool xmqttClientTlsConnectAuth(xnetengine* E,const xnetaddr* R,uint64 A,const xmqttclientconfig* C,const xmqttclienttlsconfig* T,const xmqttauthconfig* Auth,const xmqttpacket* Q,xmqttclient** O)
 {
     double At=xrtTimer();xmqttauthconfig K;if(!R)return xmqttClientError(XERR_ARGUMENT,"TLS numeric endpoint is NULL");if(!xmqttAuthConfigCopy(Auth,&K))return false;
-    return xmqttClientTlsFactory(E,NULL,NULL,R,(xstrview){0},0,A,C,T,&K,Q,O,At,NULL,NULL XMQTT_CLIENT_STORE_ARG(NULL));
+    return xmqttClientTlsFactory(E,NULL,NULL,R,(xstrview){0},0,A,C,T,&K,Q,O,At,NULL XMQTT_CLIENT_STORE_ARG(NULL));
 }
 XMQTT_API bool xmqttClientTlsDialAuth(xnetengine* E,xnetresolver* R,xstrview H,uint16 P,uint64 A,const xmqttclientconfig* C,const xmqttclienttlsconfig* T,const xmqttauthconfig* Auth,const xmqttpacket* Q,xmqttclient** O)
 {
     double At=xrtTimer();xmqttauthconfig K;if(!xmqttAuthConfigCopy(Auth,&K))return false;
-    return xmqttClientTlsFactory(E,R,NULL,NULL,H,P,A,C,T,&K,Q,O,At,NULL,NULL XMQTT_CLIENT_STORE_ARG(NULL));
+    return xmqttClientTlsFactory(E,R,NULL,NULL,H,P,A,C,T,&K,Q,O,At,NULL XMQTT_CLIENT_STORE_ARG(NULL));
 }
 XMQTT_API bool xmqttClientTlsDialAddressesAuth(xnetengine* E,xnetaddrlist* L,uint64 A,const xmqttclientconfig* C,const xmqttclienttlsconfig* T,const xmqttauthconfig* Auth,const xmqttpacket* Q,xmqttclient** O)
 {
     double At=xrtTimer();xmqttauthconfig K;if(!L)return xmqttClientError(XERR_ARGUMENT,"TLS endpoints are NULL");if(!xmqttAuthConfigCopy(Auth,&K))return false;
-    return xmqttClientTlsFactory(E,NULL,L,NULL,(xstrview){0},0,A,C,T,&K,Q,O,At,NULL,NULL XMQTT_CLIENT_STORE_ARG(NULL));
+    return xmqttClientTlsFactory(E,NULL,L,NULL,(xstrview){0},0,A,C,T,&K,Q,O,At,NULL XMQTT_CLIENT_STORE_ARG(NULL));
 }
 #endif
 #endif
 #if defined(XMQTT_FEATURE_XMQTT_CLIENT_SESSION_TLS)
 static bool xmqttClientSessionTlsFactory(xnetengine* E,xnetresolver* R,xnetaddrlist* L,const xnetaddr* Address,xstrview H,uint16 Port,uint64 A,
-    const xmqttclientconfig* C,const xmqttclienttlsconfig* T,const void* Auth,xmqttsession* S,xmqttclientinbox* I,const xmqttpacket* Q,xmqttclient** O,double At)
+    const xmqttclientconfig* C,const xmqttclienttlsconfig* T,const void* Auth,xmqttsession* S,const xmqttpacket* Q,xmqttclient** O,double At)
 {
-    if(!S || !I)return xmqttClientError(XERR_ARGUMENT,"Session and Inbox are required");
-    return xmqttClientTlsFactory(E,R,L,Address,H,Port,A,C,T,Auth,Q,O,At,I,S XMQTT_CLIENT_STORE_ARG(NULL));
+    if(!S)return xmqttClientError(XERR_ARGUMENT,"Session is required");
+    return xmqttClientTlsFactory(E,R,L,Address,H,Port,A,C,T,Auth,Q,O,At,S XMQTT_CLIENT_STORE_ARG(NULL));
 }
-XMQTT_API bool xmqttClientTlsConnectSession(xnetengine* E,const xnetaddr* R,uint64 A,const xmqttclientconfig* C,const xmqttclienttlsconfig* T,xmqttsession* S,xmqttclientinbox* I,const xmqttpacket* Q,xmqttclient** O)
+XMQTT_API bool xmqttClientTlsConnectSession(xnetengine* E,const xnetaddr* R,uint64 A,const xmqttclientconfig* C,const xmqttclienttlsconfig* T,xmqttsession* S,const xmqttpacket* Q,xmqttclient** O)
 {
     double At=xrtTimer();if(!R)return xmqttClientError(XERR_ARGUMENT,"TLS numeric endpoint is NULL");
-    return xmqttClientSessionTlsFactory(E,NULL,NULL,R,(xstrview){0},0,A,C,T,NULL,S,I,Q,O,At);
+    return xmqttClientSessionTlsFactory(E,NULL,NULL,R,(xstrview){0},0,A,C,T,NULL,S,Q,O,At);
 }
-XMQTT_API bool xmqttClientTlsDialSession(xnetengine* E,xnetresolver* R,xstrview H,uint16 P,uint64 A,const xmqttclientconfig* C,const xmqttclienttlsconfig* T,xmqttsession* S,xmqttclientinbox* I,const xmqttpacket* Q,xmqttclient** O)
-{return xmqttClientSessionTlsFactory(E,R,NULL,NULL,H,P,A,C,T,NULL,S,I,Q,O,xrtTimer());}
-XMQTT_API bool xmqttClientTlsDialAddressesSession(xnetengine* E,xnetaddrlist* L,uint64 A,const xmqttclientconfig* C,const xmqttclienttlsconfig* T,xmqttsession* S,xmqttclientinbox* I,const xmqttpacket* Q,xmqttclient** O)
+XMQTT_API bool xmqttClientTlsDialSession(xnetengine* E,xnetresolver* R,xstrview H,uint16 P,uint64 A,const xmqttclientconfig* C,const xmqttclienttlsconfig* T,xmqttsession* S,const xmqttpacket* Q,xmqttclient** O)
+{return xmqttClientSessionTlsFactory(E,R,NULL,NULL,H,P,A,C,T,NULL,S,Q,O,xrtTimer());}
+XMQTT_API bool xmqttClientTlsDialAddressesSession(xnetengine* E,xnetaddrlist* L,uint64 A,const xmqttclientconfig* C,const xmqttclienttlsconfig* T,xmqttsession* S,const xmqttpacket* Q,xmqttclient** O)
 {
     double At=xrtTimer();if(!L)return xmqttClientError(XERR_ARGUMENT,"TLS endpoints are NULL");
-    return xmqttClientSessionTlsFactory(E,NULL,L,NULL,(xstrview){0},0,A,C,T,NULL,S,I,Q,O,At);
+    return xmqttClientSessionTlsFactory(E,NULL,L,NULL,(xstrview){0},0,A,C,T,NULL,S,Q,O,At);
 }
 #if defined(XMQTT_FEATURE_XMQTT_CLIENT_AUTH)
-XMQTT_API bool xmqttClientTlsConnectSessionAuth(xnetengine* E,const xnetaddr* R,uint64 A,const xmqttclientconfig* C,const xmqttclienttlsconfig* T,const xmqttauthconfig* Auth,xmqttsession* S,xmqttclientinbox* I,const xmqttpacket* Q,xmqttclient** O)
+XMQTT_API bool xmqttClientTlsConnectSessionAuth(xnetengine* E,const xnetaddr* R,uint64 A,const xmqttclientconfig* C,const xmqttclienttlsconfig* T,const xmqttauthconfig* Auth,xmqttsession* S,const xmqttpacket* Q,xmqttclient** O)
 {
     double At=xrtTimer();xmqttauthconfig K;if(!R)return xmqttClientError(XERR_ARGUMENT,"TLS numeric endpoint is NULL");if(!xmqttAuthConfigCopy(Auth,&K))return false;
-    return xmqttClientSessionTlsFactory(E,NULL,NULL,R,(xstrview){0},0,A,C,T,&K,S,I,Q,O,At);
+    return xmqttClientSessionTlsFactory(E,NULL,NULL,R,(xstrview){0},0,A,C,T,&K,S,Q,O,At);
 }
-XMQTT_API bool xmqttClientTlsDialSessionAuth(xnetengine* E,xnetresolver* R,xstrview H,uint16 P,uint64 A,const xmqttclientconfig* C,const xmqttclienttlsconfig* T,const xmqttauthconfig* Auth,xmqttsession* S,xmqttclientinbox* I,const xmqttpacket* Q,xmqttclient** O)
+XMQTT_API bool xmqttClientTlsDialSessionAuth(xnetengine* E,xnetresolver* R,xstrview H,uint16 P,uint64 A,const xmqttclientconfig* C,const xmqttclienttlsconfig* T,const xmqttauthconfig* Auth,xmqttsession* S,const xmqttpacket* Q,xmqttclient** O)
 {
     double At=xrtTimer();xmqttauthconfig K;if(!xmqttAuthConfigCopy(Auth,&K))return false;
-    return xmqttClientSessionTlsFactory(E,R,NULL,NULL,H,P,A,C,T,&K,S,I,Q,O,At);
+    return xmqttClientSessionTlsFactory(E,R,NULL,NULL,H,P,A,C,T,&K,S,Q,O,At);
 }
-XMQTT_API bool xmqttClientTlsDialAddressesSessionAuth(xnetengine* E,xnetaddrlist* L,uint64 A,const xmqttclientconfig* C,const xmqttclienttlsconfig* T,const xmqttauthconfig* Auth,xmqttsession* S,xmqttclientinbox* I,const xmqttpacket* Q,xmqttclient** O)
+XMQTT_API bool xmqttClientTlsDialAddressesSessionAuth(xnetengine* E,xnetaddrlist* L,uint64 A,const xmqttclientconfig* C,const xmqttclienttlsconfig* T,const xmqttauthconfig* Auth,xmqttsession* S,const xmqttpacket* Q,xmqttclient** O)
 {
     double At=xrtTimer();xmqttauthconfig K;if(!L)return xmqttClientError(XERR_ARGUMENT,"TLS endpoints are NULL");if(!xmqttAuthConfigCopy(Auth,&K))return false;
-    return xmqttClientSessionTlsFactory(E,NULL,L,NULL,(xstrview){0},0,A,C,T,&K,S,I,Q,O,At);
+    return xmqttClientSessionTlsFactory(E,NULL,L,NULL,(xstrview){0},0,A,C,T,&K,S,Q,O,At);
 }
 #endif
 #endif
@@ -3971,9 +3910,6 @@ XMQTT_API xmqttclientadmission xmqttClientDisconnect(xmqttclient* C,const xmqttp
 XMQTT_API bool xmqttClientTakeMessage(xmqttclient* C,xmqttmessage** Out)
 {
     if(!C || !Out || !xrtMemRangeValid(Out,sizeof(*Out)))return xmqttClientError(XERR_ARGUMENT,"invalid message output");
-#if defined(XMQTT_FEATURE_XMQTT_CLIENT_INBOX)
-    if(C->Inbox)return xmqttClientInboxTake(C->Inbox,Out);
-#endif
     xrtMutexLock(&C->Gate);xmqttmessage* M=C->MessageHead;
 #if defined(XMQTT_FEATURE_XMQTT_CLIENT_AUTH)
     if(C->Auth && !C->Auth->Verified)M=NULL;
@@ -3985,9 +3921,6 @@ XMQTT_API bool xmqttClientInfo(xmqttclient* C,xmqttclientinfo* Out)
 {
     if(!C || !Out || !xrtMemRangeValid(Out,sizeof(*Out)))return xmqttClientError(XERR_ARGUMENT,"invalid client info output");
     xrtMutexLock(&C->Gate);xmqttclientinfo I=C->Info;xrtMutexUnlock(&C->Gate);
-#if defined(XMQTT_FEATURE_XMQTT_CLIENT_INBOX)
-    if(C->Inbox){xrtMutexLock(&C->Inbox->Gate);I.Messages=C->Inbox->Count;I.MessageBytes=C->Inbox->Bytes;xrtMutexUnlock(&C->Inbox->Gate);}
-#endif
     xrtMutexLock(&C->Quota->Gate);I.Objects=C->Quota->Count;I.ObjectBytes=C->Quota->Bytes;xrtMutexUnlock(&C->Quota->Gate);*Out=I;return true;
 }
 XMQTT_API bool xmqttClientClose(xmqttclient* C)
@@ -4058,11 +3991,11 @@ XMQTT_API xwaitresult xmqttClientWaitFor(xmqttclient* C,int64 Timeout)
 }
 #if defined(XMQTT_FEATURE_XMQTT_RECONNECT)
 XMQTT_INTERNAL bool xmqttInternalClientLifecycle(xmqttclient* C,xnetworker* Worker,
-    xmqttsession* Session,xmqttclientinbox* Inbox,const xmqttclientlifecycle* Observer,
+    xmqttsession* Session,const xmqttclientlifecycle* Observer,
     size_t* MaxOutgoingBytes,struct xmqttstorewrite* Writer)
 {
     if(!C || C->Worker!=Worker || !xrtNetWorkerIsCurrent(Worker) || !C->Session ||
-       C->Session->State!=Session || C->Inbox!=Inbox || C->Lifecycle || !Observer || !Observer->Changed)
+       C->Session->State!=Session || C->Lifecycle || !Observer || !Observer->Changed)
         return xmqttClientError(XERR_STATE,"reconnect factory returned an incompatible Client");
 #if defined(XMQTT_FEATURE_XMQTT_RECONNECT_STORE)
     if(Writer&&(!C->Store||C->Store->Plan.Writer!=Writer))
@@ -4101,13 +4034,9 @@ XMQTT_INTERNAL bool xmqttInternalClientWsAttach(ptr Native,bool TLS,xnetbuf* Ini
 #endif
     {Worker=xrtNetStreamWorker(Native);if(xrtNetStreamState(Native)!=XNET_STREAM_OPEN)return xmqttClientError(XERR_STATE,"WS requires OPEN native TCP");}
     if(!xrtNetWorkerIsCurrent(Worker))return xmqttClientError(XERR_STATE,"WS handoff requires the exclusive native owner");
-#if !defined(XMQTT_FEATURE_XMQTT_CLIENT_INBOX)
-    if(K.Inbox)return xmqttClientError(XERR_UNSUPPORTED,"Inbox feature is not selected");
-#endif
 #if !defined(XMQTT_FEATURE_XMQTT_CLIENT_SESSION)
     if(K.Session)return xmqttClientError(XERR_UNSUPPORTED,"Session feature is not selected");
 #endif
-    if(K.Session&&!K.Inbox)return xmqttClientError(XERR_ARGUMENT,"Session requires shared Inbox");
     const void* Auth=NULL;
 #if defined(XMQTT_FEATURE_XMQTT_CLIENT_AUTH)
     xmqttauthconfig A;if(K.Auth){if(xrtMemRangesOverlap(K.Auth,sizeof(*K.Auth),Out,sizeof(*Out))||!xmqttAuthConfigCopy(K.Auth,&A))return false;Auth=&A;}
@@ -4115,7 +4044,7 @@ XMQTT_INTERNAL bool xmqttInternalClientWsAttach(ptr Native,bool TLS,xnetbuf* Ini
     if(K.Auth)return xmqttClientError(XERR_UNSUPPORTED,"Auth feature is not selected");
 #endif
     xmqttwsplan P={.Native=Native,.TLS=TLS,.Initial=Initial,.Config=K};xnetengine* Engine=xrtNetWorkerEngine(Worker);
-    return xmqttClientConnectImpl(Engine,NULL,xrtNetWorkerIndex(Worker),Config,Connect,Out,Auth,Entered,NULL,NULL,K.Inbox,K.Session,&P XMQTT_CLIENT_STORE_ARG(NULL));
+    return xmqttClientConnectImpl(Engine,NULL,xrtNetWorkerIndex(Worker),Config,Connect,Out,Auth,Entered,NULL,NULL,K.Session,&P XMQTT_CLIENT_STORE_ARG(NULL));
 }
 #endif
 
@@ -4130,23 +4059,19 @@ XMQTT_INTERNAL bool xmqttInternalClientWsConnect(xnetengine* E,xnetresolver* Res
     if(!Out||!xrtMemRangeValid(Out,sizeof(*Out))||!Policy||!xrtMemRangeValid(Policy,sizeof(*Policy))||xrtMemRangesOverlap(Policy,sizeof(*Policy),Out,sizeof(*Out))||!Q||!xrtMemRangeValid(Q,sizeof(*Q))||xrtMemRangesOverlap(Q,sizeof(*Q),Out,sizeof(*Out)))return xmqttClientError(XERR_ARGUMENT,"invalid WS connect input/output");
     xmqttclientwsconnectconfig K=*Policy;xmqttclientwsconfig W=K.WebSocket;
     if(W.Size!=sizeof(W)||W.Stream.Role!=XWS_ROLE_CLIENT||W.Stream.Protocol.Size!=4||!xrtMemRangeValid(W.Stream.Protocol.Data,4)||memcmp(W.Stream.Protocol.Data,"mqtt",4)||xrtMemRangesOverlap(W.Stream.Protocol.Data,4,Out,sizeof(*Out))||!W.MaxStagedBytes||W.MaxStagedBytes>XMQTT_WS_STAGED_MAX||W.KeepStagedBytes>W.MaxStagedBytes||W.Stream.FrameLimit>W.MaxStagedBytes||W.Stream.DeflateEnabled||!xrtWsStreamConfigValid(&W.Stream))return xmqttClientError(XERR_ARGUMENT,"invalid MQTT WS connect transport policy");
-#if !defined(XMQTT_FEATURE_XMQTT_CLIENT_INBOX)
-    if(W.Inbox)return xmqttClientError(XERR_UNSUPPORTED,"WS Inbox feature is not selected");
-#endif
 #if !defined(XMQTT_FEATURE_XMQTT_CLIENT_SESSION)
     if(W.Session)return xmqttClientError(XERR_UNSUPPORTED,"WS Session feature is not selected");
 #endif
 #if defined(XMQTT_FEATURE_XMQTT_CLIENT_STORE_WS)
     xmqttclientstoreplan Durable;
     if(StoreSession||Store){
-        if(W.Session||W.Inbox)return xmqttClientError(XERR_ARGUMENT,"durable WS policy cannot carry a volatile Session or Inbox");
+        if(W.Session)return xmqttClientError(XERR_ARGUMENT,"durable WS policy supplies its Session separately");
         if(!xmqttStorePlanCreate(StoreSession,Store,Out,&Durable))return false;
         W.Session=StoreSession;
-    }else
+    }
 #else
     (void)StoreSession;(void)Store;
 #endif
-    if(W.Session&&!W.Inbox)return xmqttClientError(XERR_ARGUMENT,"WS Session requires Inbox");
     const void* Auth=NULL;
 #if defined(XMQTT_FEATURE_XMQTT_CLIENT_AUTH)
     xmqttauthconfig A;if(W.Auth){if(xrtMemRangesOverlap(W.Auth,sizeof(*W.Auth),Out,sizeof(*Out))||!xmqttAuthConfigCopy(W.Auth,&A))return false;Auth=&A;}
@@ -4166,7 +4091,7 @@ XMQTT_INTERNAL bool xmqttInternalClientWsConnect(xnetengine* E,xnetresolver* Res
     xmqttwshttp* H=xmqttInternalWsHttpCreate(&K,Out);if(!H)return false;H->Info.Secure=TLS!=NULL;
     W.Stream.Protocol=XRT_STR_LITERAL("mqtt");xmqttwsplan P={.Config=W,.Http=H};xnetaddrlist* Temporary=NULL;
     if(Address){Temporary=xrtNetAddrListCreate(Address,1);if(!Temporary){xmqttInternalWsHttpDrop(H);return false;}Addresses=Temporary;}
-    bool OK=xmqttClientDialCreate(E,Resolver,Addresses,Host,Port,Affinity,Config,&K.Dial,Auth,Q,Out,Entered,TLS,W.Inbox,W.Session,&P
+    bool OK=xmqttClientDialCreate(E,Resolver,Addresses,Host,Port,Affinity,Config,&K.Dial,Auth,Q,Out,Entered,TLS,W.Session,&P
 #if defined(XMQTT_FEATURE_XMQTT_CLIENT_STORE_WS)
         XMQTT_CLIENT_STORE_ARG(Store?&Durable:NULL)
 #else
@@ -4196,7 +4121,7 @@ XMQTT_API bool xmqttClientConnectStore(xnetengine* E,const xnetaddr* R,uint64 A,
     double At=xrtTimer();
     xmqttclientstoreplan Plan;
     if(!xmqttStorePlanCreate(S,Store,Out,&Plan))return false;
-    return xmqttClientConnectImpl(E,R,A,K,Q,Out,NULL,At,NULL,NULL,NULL,S,NULL XMQTT_CLIENT_STORE_ARG(&Plan));
+    return xmqttClientConnectImpl(E,R,A,K,Q,Out,NULL,At,NULL,NULL,S,NULL XMQTT_CLIENT_STORE_ARG(&Plan));
 }
 #if defined(XMQTT_FEATURE_XMQTT_CLIENT_AUTH)
 XMQTT_API bool xmqttClientConnectStoreAuth(xnetengine* E,const xnetaddr* R,uint64 A,const xmqttclientconfig* K,
@@ -4205,7 +4130,7 @@ XMQTT_API bool xmqttClientConnectStoreAuth(xnetengine* E,const xnetaddr* R,uint6
     double At=xrtTimer();
     xmqttauthconfig AK;xmqttclientstoreplan Plan;
     if(!xmqttAuthConfigCopy(Auth,&AK)||!xmqttStorePlanCreate(S,Store,Out,&Plan))return false;
-    return xmqttClientConnectImpl(E,R,A,K,Q,Out,&AK,At,NULL,NULL,NULL,S,NULL XMQTT_CLIENT_STORE_ARG(&Plan));
+    return xmqttClientConnectImpl(E,R,A,K,Q,Out,&AK,At,NULL,NULL,S,NULL XMQTT_CLIENT_STORE_ARG(&Plan));
 }
 #endif
 #if defined(XMQTT_FEATURE_XMQTT_CLIENT_DIAL)
@@ -4217,7 +4142,7 @@ static bool xmqttClientStoreDialFactory(xnetengine* E,xnetresolver* Resolver,xne
     xmqttclientstoreplan Plan;
     if(!xmqttStorePlanCreate(Session,Store,Out,&Plan))return false;
     return xmqttClientDialCreate(E,Resolver,Addresses,Host,Port,Affinity,Config,Dial,Auth,Connect,Out,
-        Entered,NULL,NULL,Session,NULL XMQTT_CLIENT_STORE_ARG(&Plan));
+        Entered,NULL,Session,NULL XMQTT_CLIENT_STORE_ARG(&Plan));
 }
 XMQTT_API bool xmqttClientDialStore(xnetengine* E,xnetresolver* R,xstrview Host,uint16 Port,
     uint64 Affinity,const xmqttclientconfig* Config,const xmqttclientdialconfig* Dial,xmqttsession* Session,
@@ -4267,7 +4192,7 @@ static bool xmqttClientStoreTlsFactory(xnetengine* E,xnetresolver* Resolver,xnet
 {
     xmqttclientstoreplan Plan;
     if(!xmqttStorePlanCreate(S,Store,Out,&Plan))return false;
-    return xmqttClientTlsFactory(E,Resolver,L,Address,H,Port,A,C,T,Auth,Q,Out,At,NULL,S XMQTT_CLIENT_STORE_ARG(&Plan));
+    return xmqttClientTlsFactory(E,Resolver,L,Address,H,Port,A,C,T,Auth,Q,Out,At,S XMQTT_CLIENT_STORE_ARG(&Plan));
 }
 XMQTT_API bool xmqttClientTlsConnectStore(xnetengine* E,const xnetaddr* R,uint64 A,const xmqttclientconfig* C,
     const xmqttclienttlsconfig* T,xmqttsession* S,const xmqttclientstoreconfig* Store,const xmqttpacket* Q,xmqttclient** Out)
@@ -4315,10 +4240,4 @@ XMQTT_API bool xmqttClientTlsDialAddressesStoreAuth(xnetengine* E,xnetaddrlist* 
 }
 #endif
 #endif
-XMQTT_INTERNAL bool xmqttInternalClientConnectStore(xnetengine* E,const xnetaddr* R,uint64 A,const xmqttclientconfig* K,
-    xmqttsession* S,xmqttclientinbox* I,const xmqttpacket* Q,const xmqttclientstoreplan* P,xmqttclient** Out)
-{
-    double At=xrtTimer();if(!S||!I||!P||!xrtMemRangeValid(P,sizeof(*P))||!P->Writer||!P->Wall)return xmqttClientError(XERR_ARGUMENT,"invalid private store plan");
-    return xmqttClientConnectImpl(E,R,A,K,Q,Out,NULL,At,NULL,NULL,I,S,NULL XMQTT_CLIENT_STORE_ARG(P));
-}
 #endif

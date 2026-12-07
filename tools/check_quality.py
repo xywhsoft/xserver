@@ -14,9 +14,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_inputs():
-    return {path.name:hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in sorted((ROOT/'tools').iterdir())
-            if path.is_file() and path.suffix in ['.py','.c','.json']}
+    tools = {path.name:hashlib.sha256(path.read_bytes()).hexdigest()
+             for path in sorted((ROOT/'tools').iterdir())
+             if path.is_file() and path.suffix in ['.py','.c','.json']}
+    for path in ['dev/xrpc_http/main.c','dev/xrpc_http/xs.json','dev/xtp3/main.c']:
+        tools[path] = hashlib.sha256((ROOT/path).read_bytes()).hexdigest()
+    return tools
 
 
 def main():
@@ -51,6 +54,11 @@ def main():
             commands.append(['tools/'+test,'--exe',str(exe)])
         if 'xrudp' in extensions:
             commands.append(['tools/xrudp_service_test.py','--exe',str(exe)])
+        commands.append(['tools/mqtt_service_test.py','--exe',str(exe)] +
+                        ([] if 'xmqtt' in extensions else ['--without-xmqtt']))
+        protocols = [name for name in ('xrpc','xmqtt') if name in extensions]
+        if protocols:
+            commands.append(['tools/test_protocol_examples.py','--exe',str(exe),*protocols])
         if os.name != 'nt':
             commands.append(['tools/test_tcc_clock.py','--host',str(exe)])
     report = {'schema':1,'started_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),

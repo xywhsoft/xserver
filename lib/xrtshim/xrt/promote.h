@@ -254,6 +254,9 @@
 #if (defined(XRT_MODULE_ALL) || defined(XRT_MODULE_CRYPTO_X448_KEYPAIR)) && !defined(XRT_FEATURE_CRYPTO_X448_KEYPAIR)
 #define XRT_FEATURE_CRYPTO_X448_KEYPAIR
 #endif
+#if (defined(XRT_MODULE_ALL) || defined(XRT_MODULE_CURRENCY)) && !defined(XRT_FEATURE_CURRENCY)
+#define XRT_FEATURE_CURRENCY
+#endif
 #if (defined(XRT_MODULE_ALL) || defined(XRT_MODULE_DEFLATE)) && !defined(XRT_FEATURE_DEFLATE)
 #define XRT_FEATURE_DEFLATE
 #endif
@@ -416,6 +419,9 @@
 #if (defined(XRT_MODULE_ALL) || defined(XRT_MODULE_INFLATE)) && !defined(XRT_FEATURE_INFLATE)
 #define XRT_FEATURE_INFLATE
 #endif
+#if (defined(XRT_MODULE_ALL) || defined(XRT_MODULE_INT128)) && !defined(XRT_FEATURE_INT128)
+#define XRT_FEATURE_INT128
+#endif
 #if (defined(XRT_MODULE_ALL) || defined(XRT_MODULE_INT_MAP)) && !defined(XRT_FEATURE_INT_MAP)
 #define XRT_FEATURE_INT_MAP
 #endif
@@ -505,6 +511,9 @@
 #endif
 #if (defined(XRT_MODULE_ALL) || defined(XRT_MODULE_LOGGER_RING)) && !defined(XRT_FEATURE_LOGGER_RING)
 #define XRT_FEATURE_LOGGER_RING
+#endif
+#if (defined(XRT_MODULE_ALL) || defined(XRT_MODULE_LONG_CURRENCY)) && !defined(XRT_FEATURE_LONG_CURRENCY)
+#define XRT_FEATURE_LONG_CURRENCY
 #endif
 #if (defined(XRT_MODULE_ALL) || defined(XRT_MODULE_MAP)) && !defined(XRT_FEATURE_MAP)
 #define XRT_FEATURE_MAP

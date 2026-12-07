@@ -16,6 +16,7 @@
 #include "../protocol/ws.h"
 #include "../protocol/udp.h"
 #include "../protocol/xrudp.h"
+#include "../protocol/mqtt.h"
 
 static void XS_ServerDriverUnit(XS_ServerInfo* pServer);
 
@@ -70,6 +71,16 @@ static bool XS_ServerDriverStartEx(
 #endif
 		return false;
 	}
+	if ( strcmp(pServer->Class, "mqtt") == 0 ) {
+#ifdef XS_USE_XMQTT
+		if ( XS_MqttStartEx(pServer, bStartEndpoint, bAcceptEndpoint, sErr, iErrCap) ) return true;
+		XS_MqttStop(pServer->Runtime);
+		XS_ServerDriverUnit(pServer);
+#else
+		snprintf(sErr, iErrCap, "class 'mqtt' requires an xs build with the xmqtt extension");
+#endif
+		return false;
+	}
 	snprintf(sErr, iErrCap, "unknown class '%s'", pServer->Class);
 	return false;
 }
@@ -107,6 +118,13 @@ static XS_ListenerSlot* XS_ServerDriverListenerSlot(
 		return runtime->Slot;
 	}
 #endif
+#ifdef XS_USE_XMQTT
+	if ( strcmp(pServer->Class, "mqtt") == 0 ) {
+		XS_MqttRuntime* pRuntime = pServer->Runtime;
+		*ppExpectedRuntime = pRuntime;
+		return pRuntime->pSlot;
+	}
+#endif
 	return NULL;
 }
 
@@ -128,6 +146,9 @@ static bool XS_ServerDriverHandoff(XS_ServerInfo* pOld, XS_ServerInfo* pNew)
 #ifdef XS_USE_XRUDP
 	if ( strcmp(pOld->Class, "xrudp") == 0 ) return XS_RudpHandoff(pOld->Runtime, pNew->Runtime);
 #endif
+#ifdef XS_USE_XMQTT
+	if ( strcmp(pOld->Class, "mqtt") == 0 ) return XS_MqttHandoff(pOld->Runtime, pNew->Runtime, pNew->Generation);
+#endif
 	return false;
 }
 
@@ -140,6 +161,12 @@ static bool XS_ServerDriverCanHandoff(XS_ServerInfo* pOld, XS_ServerInfo* pNew)
 	     strcmp(pOld->Class, pNew->Class) != 0 ) return false;
 #ifdef XS_USE_XRUDP
 	if ( strcmp(pOld->Class, "xrudp") == 0 && !XS_RudpCanHandoff(pOld->Runtime, pNew->Runtime) ) return false;
+#endif
+#ifdef XS_USE_XMQTT
+	if ( strcmp(pOld->Class, "mqtt") == 0 && !XS_MqttCanHandoff(pOld->Runtime, pNew->Runtime) ) {
+		printf("[xs] mqtt server '%s' cannot change broker settings on a retained listener\n", pOld->Name);
+		return false;
+	}
 #endif
 	pSlot = XS_ServerDriverListenerSlot(pOld, &pExpected);
 	return XS_ListenerSlotCanHandoff(pSlot, pExpected);
@@ -193,9 +220,12 @@ static void XS_ServerDriverStop(XS_ServerInfo* pServer)
 #ifdef XS_USE_XRUDP
 	else if ( strcmp(pServer->Class, "xrudp") == 0 ) XS_RudpStop(pServer->Runtime);
 #endif
+#ifdef XS_USE_XMQTT
+	else if ( strcmp(pServer->Class, "mqtt") == 0 ) XS_MqttStop(pServer->Runtime);
+#endif
 }
 
-/* 进程退出才主动关闭旧连接；在线换代只 Stop listener 后自然排空。 */
+/* 脚本协议的已接入连接仅在进程退出时主动关闭，MQTT 连接由 Broker 收口。 */
 static void XS_ServerDriverCloseConnections(XS_ServerInfo* pServer)
 {
 	if ( pServer == NULL || pServer->Runtime == NULL ) return;
@@ -222,6 +252,9 @@ static void XS_ServerDriverUnit(XS_ServerInfo* pServer)
 #ifdef XS_USE_XRUDP
 	else if ( strcmp(pServer->Class, "xrudp") == 0 ) XS_RudpUnit(pServer->Runtime);
 #endif
+#ifdef XS_USE_XMQTT
+	else if ( strcmp(pServer->Class, "mqtt") == 0 ) XS_MqttUnit(pServer->Runtime);
+#endif
 	pServer->Runtime = NULL;
 }
 
@@ -233,6 +266,7 @@ static bool XS_HostHasScript(XS_HostInfo* pHost)
 
 static bool XS_ServerScriptsLoad(XS_ServerInfo* pServer)
 {
+	if ( strcmp(pServer->Class, "mqtt") == 0 ) return true;
 #ifndef XS_USE_XRUDP
 	if ( strcmp(pServer->Class, "xrudp") == 0 ) {
 		printf("[xs] class 'xrudp' requires an xs build with the xrudp extension\n");

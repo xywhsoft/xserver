@@ -110,7 +110,7 @@ static bool XS_ClassIsHttp(const char* sClass)
 
 typedef struct XS_ServerInfo {
 	bool			Enabled;
-	const char*			Class;		/* "http"|"app"|"ws"|"tcp"|"udp"|"xrudp"|"custom"；app 复用 http 全套装配 */
+	const char*			Class;		/* "http"|"app"|"ws"|"tcp"|"udp"|"xrudp"|"mqtt"|"custom"；app 复用 http 全套装配 */
 	const char*			Name;		/* 唯一名，xsServerFind 的键 */
 	const char*			IP;
 	uint16			Port;
