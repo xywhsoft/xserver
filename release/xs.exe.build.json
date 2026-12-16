@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "source_commit": "3c13a6a-dirty",
-  "source_sha256": "1f94fd55641a5bb9069e34479667befae518f04ef4b578bf97ad81968697e0c7",
-  "binary_sha256": "8ba1ce5b26a5d67e489aa73f4933efb82ac6f7e205526016d722521510008be5",
+  "source_commit": "3906503-dirty",
+  "source_sha256": "3bbdc6444207ca73882eb1f59268766a1d3efa64d16cc3e980e2219e8fc663c3",
+  "binary_sha256": "1c853898d3c49e8878dd153fd33ce3a01dc0fc88ab5bc64ce63f15f95d290c6d",
   "platform": "windows",
   "extensions": [
     "sqlite",
@@ -33,9 +33,11 @@
     "xcron",
     "xmqtt",
     "xredis",
-    "xrpc"
+    "xrpc",
+    "graphqlite",
+    "sqlite-vec"
   ],
-  "banner": "[xs] XServer 1.0.0 (commit 3c13a6a-dirty, 2026-11-09, windows)\n[xs] extensions (29): sqlite, xtp, xllm, xllm-session, xwork, xmail, xsmtp, xpop3, ximap, md4c, xacme, qrcodegen, xjwt, xoauth2, webview, xhttp, xhttp-client, xhttp-policy, xhttp-server, xssh, xws, xws-client, xws-group, xws-server, xrudp, xcron, xmqtt, xredis, xrpc",
+  "banner": "[xs] XServer 1.0.0 (commit 3906503-dirty, 2026-12-16, windows)\n[xs] extensions (31): sqlite, xtp, xllm, xllm-session, xwork, xmail, xsmtp, xpop3, ximap, md4c, xacme, qrcodegen, xjwt, xoauth2, webview, xhttp, xhttp-client, xhttp-policy, xhttp-server, xssh, xws, xws-client, xws-group, xws-server, xrudp, xcron, xmqtt, xredis, xrpc, graphqlite, sqlite-vec",
   "build_options": {
     "compiler": "gcc",
     "cflags": [],
