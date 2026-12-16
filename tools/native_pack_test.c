@@ -14,6 +14,11 @@
 
 bool g_XS_VfsDisabled = false;
 
+/* Single-thread file mock. Real atomic publication runs in native_boundaries_test. */
+void xrtAtomicPtrInit(xatomicptr* p, ptr v) { p->Value = v; }
+ptr xrtAtomicPtrLoad(const xatomicptr* p, xmemoryorder o) { (void)o; return p->Value; }
+void xrtAtomicPtrStore(xatomicptr* p, ptr v, xmemoryorder o) { (void)o; p->Value = v; }
+
 static struct {
 	void* pointer;
 	size_t size;
@@ -297,7 +302,7 @@ static void check_compressed_entry_read(void)
 		positioned_file.reads = 0;
 		assert(XS_VfsEntryDataLocked(0, &size) == NULL);
 		assert(largest_allocation == 0 && positioned_file.reads == 0);
-		assert(live_bytes == 0 && entry.pCached == NULL && g_XS_Vfs.iCachedBytes == 0);
+		assert(live_bytes == 0 && xrtAtomicPtrLoad(&entry.pCached, XMEMORY_ACQUIRE) == NULL && g_XS_Vfs.iCachedBytes == 0);
 	}
 	positioned_file.size = 64u + sizeof(compressed);
 	entry.CompSize = sizeof(compressed);
@@ -307,15 +312,15 @@ static void check_compressed_entry_read(void)
 	positioned_file.reads = 0;
 	positioned_file.fail_read = 1;
 	assert(XS_VfsEntryDataLocked(0, &size) == NULL);
-	assert(live_bytes == 0 && entry.pCached == NULL && g_XS_Vfs.iCachedBytes == 0);
+	assert(live_bytes == 0 && xrtAtomicPtrLoad(&entry.pCached, XMEMORY_ACQUIRE) == NULL && g_XS_Vfs.iCachedBytes == 0);
 	positioned_file.reads = 0;
 	positioned_file.fail_read = 0;
 	const uint8_t* output = XS_VfsEntryDataLocked(0, &size);
 	assert(output != NULL && size == sizeof(expected) && memcmp(output, expected, size) == 0);
 	assert(positioned_file.reads == 1 && positioned_file.largest_read == sizeof(compressed));
 	assert(XS_VfsEntryDataLocked(0, &size) == output && positioned_file.reads == 1);
-	xrtFree(entry.pCached);
-	entry.pCached = NULL;
+	xrtFree(xrtAtomicPtrLoad(&entry.pCached, XMEMORY_ACQUIRE));
+	xrtAtomicPtrStore(&entry.pCached, NULL, XMEMORY_RELEASE);
 	assert(live_bytes == 0);
 	memset(&g_XS_Vfs, 0, sizeof(g_XS_Vfs));
 }

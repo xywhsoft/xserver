@@ -10,20 +10,16 @@
 #define XRT_MODULE_ALL
 #endif
 
-
-
-
-
-
-
-
-
 #define XRT_IMPLEMENTATION
 #include "lib/xrt.h"
 
 #include <stdio.h>
 #include <string.h>
 #include <signal.h>
+
+/* 站点 VFS：实现宏须在首次包含前定义（xs_pack.h 借用其格式常量） */
+#define XS_VFS_IMPLEMENTATION
+#include "src/core/xs_vfs.h"
 
 #include "src/sdk/xsbase.h"
 #include "src/core/config.h"
@@ -32,10 +28,6 @@
 #include "src/core/assemble.h"
 #include "src/core/appnode.h"
 #include "src/core/xs_version.h"
-
-/* 站点 VFS：实现宏须在首次包含前定义（xs_pack.h 借用其格式常量） */
-#define XS_VFS_IMPLEMENTATION
-#include "src/core/xs_vfs.h"
 
 #define XS_PACK_IMPLEMENTATION
 #include "src/core/xs_pack.h"
@@ -55,7 +47,6 @@ void XS_RequestStop(void)
 {
 	g_XS_Stop = 1;
 }
-static bool g_XS_VfsActive = false;   /* 站点 VFS 单文件模式（main 装载后置位） */
 bool g_XS_VfsDisabled = false;          /* --no-vfs：跳过应用包装载 */
 
 
@@ -308,6 +299,7 @@ static void XS_PrintVersion(void)
 
 int main(int argc, char** argv)
 {
+	int iExit = 1;
 	XS_App tApp;
 	char sConfigPath[4200];
 	const char* sArgConfig = NULL;
@@ -421,7 +413,6 @@ int main(int argc, char** argv)
 			}
 			printf("[xs] config loaded: app-pack:xs.json (%u servers)\n",
 				tApp.ServerCount);
-			g_XS_VfsActive = true;
 		}
 		else {
 			XS_PrintVersion();
@@ -461,62 +452,39 @@ int main(int argc, char** argv)
 
 	/* 引擎启动（进程级，常驻；见设计 §3.2） */
 	if ( !XS_EngineStartup(&tApp) ) {
-	XS_AppFrontendFail("引擎启动失败");
-		XS_ConfigFree(&tApp);
-		return XS_MainExit(1, pOwnedArgv, iOwnedArgc);
+		XS_AppFrontendFail("引擎启动失败");
+		goto FreeConfig;
 	}
 	if ( !XS_GenerationReaperInit() ) {
 		printf("[xs] generation reaper init failed\n");
 		XS_AppFrontendFail("generation reaper 初始化失败");
-		XS_EngineShutdown(&tApp);
-		XS_ConfigFree(&tApp);
-		return XS_MainExit(1, pOwnedArgv, iOwnedArgc);
+		goto StopEngine;
 	}
 	if ( !XS_TlsRuntimeInit() ) {
 		printf("[xs] tls runtime init failed\n");
 		XS_AppFrontendFail("TLS 运行时初始化失败");
-		XS_GenerationReaperUnit();
-		XS_EngineShutdown(&tApp);
-		XS_ConfigFree(&tApp);
-		return XS_MainExit(1, pOwnedArgv, iOwnedArgc);
+		goto StopReaper;
 	}
 	g_XS_App = &tApp;
 	if ( !XS_TopologyRuntimeInit(&tApp) ) {
 		printf("[xs] topology runtime init failed\n");
 		XS_AppFrontendFail("拓扑运行时初始化失败");
-		XS_EngineShutdown(&tApp);
-		XS_GenerationReaperUnit();
-		XS_TlsRuntimeUnit();
-		XS_ConfigFree(&tApp);
-		return XS_MainExit(1, pOwnedArgv, iOwnedArgc);
+		goto StopTls;
 	}
-	if ( !XS_ReloadRuntimeInit(&tApp, sConfigPath) ) {
-		printf("[xs] reload runtime init failed\n");
-		XS_AppFrontendFail("reload 运行时初始化失败");
-		XS_EngineShutdown(&tApp);
-		XS_TopologyRuntimeUnit();
-		XS_GenerationReaperUnit();
-		XS_TlsRuntimeUnit();
-		XS_ConfigFree(&tApp);
-		return XS_MainExit(1, pOwnedArgv, iOwnedArgc);
+	XS_ByteBudgetInit(&g_XS_StreamBudget, (uint64)tApp.StreamLimit);
+	XS_ByteBudgetInit(&g_XS_WsBudget, (uint64)tApp.WsMemoryLimit);
+	g_XS_RegistryLock = xrtMutexCreate();
+	if ( g_XS_RegistryLock == NULL || !XS_ReloadRuntimeInit(&tApp, sConfigPath) ) {
+		printf("[xs] registry/reload runtime init failed\n");
+		XS_AppFrontendFail("registry/reload 运行时初始化失败");
+		goto StopTopology;
 	}
-
 
 	/* 所有初始服务就绪后才开放 reload admission。 */
 	if ( !XS_AssembleServers(&tApp) ) {
 		printf("[xs] assemble failed, exit\n");
 		XS_AppFrontendFail("服务装配失败，详见控制台日志");
-		XS_ServersDrain(&tApp);
-		XS_ShutdownServers(&tApp);
-		XS_EngineShutdown(&tApp);
-		XS_ShutdownAfterEngine(&tApp);
-		XS_GenerationReaperDrain();
-		XS_ReloadRuntimeUnit();
-		XS_TopologyRuntimeUnit();
-		XS_GenerationReaperUnit();
-		XS_TlsRuntimeUnit();
-		XS_ConfigFree(&tApp);
-		return XS_MainExit(1, pOwnedArgv, iOwnedArgc);
+		goto Drain;
 	}
 	XS_ReloadRuntimeStart();
 	if ( !XS_AcmeDaemonStart(&tApp, tApp.Acme,
@@ -535,7 +503,7 @@ int main(int argc, char** argv)
 
 	printf("[xs] running, press Ctrl+C to stop\n");
 	while ( !g_XS_Stop ) {
-		xrtSleep(100);
+		xrtSleep(XS_RegistryPoll(XS_SWEEP_IDLE));
 	}
 
 	/* 优雅停机：停止接入并退役 builtin → 等待网络终态并停止引擎 →
@@ -543,16 +511,25 @@ int main(int argc, char** argv)
 	printf("[xs] stopping\n");
 	XS_AppFrontendUnit();
 	XS_AcmeDaemonStop();	/* 先于服务排空：续签写盘+刷新链不再触达拓扑 */
+	iExit = 0;
+Drain:
 	XS_ServersDrain(&tApp);
 	XS_ShutdownServers(&tApp);
 	XS_EngineShutdown(&tApp);
 	XS_ShutdownAfterEngine(&tApp);
 	XS_GenerationReaperDrain();
 	XS_ReloadRuntimeUnit();
+StopTopology:
+	if ( g_XS_RegistryLock != NULL ) xrtMutexDestroy(g_XS_RegistryLock);
 	XS_TopologyRuntimeUnit();
-	XS_GenerationReaperUnit();
+StopTls:
 	XS_TlsRuntimeUnit();
+StopReaper:
+	XS_GenerationReaperUnit();
+StopEngine:
+	if ( tApp.Engine != NULL ) XS_EngineShutdown(&tApp);
+FreeConfig:
 	XS_ConfigFree(&tApp);
-	printf("[xs] bye\n");
-	return XS_MainExit(0, pOwnedArgv, iOwnedArgc);
+	if ( iExit == 0 ) printf("[xs] bye\n");
+	return XS_MainExit(iExit, pOwnedArgv, iOwnedArgc);
 }

@@ -10,10 +10,14 @@
 #include <stdio.h>
 #include <string.h>
 
-static int64 g_Tick = 0;
+#ifndef XS_HTTP_ERROR
+#define XS_HTTP_ERROR (-1) /* 兼容内嵌旧版 SDK 的宿主 */
+#endif
+
+static xatomic64 g_Tick;
 static int64 g_ReloadCount = 0;
 static int64 g_Ready = 0;
-static XS_ServerInfo* g_HeldServer = NULL;
+static xatomicptr g_HeldServer;
 
 static int64 ConfigInt(xvalue* pObject, const char* sName)
 {
@@ -28,10 +32,10 @@ static int64 ConfigInt(xvalue* pObject, const char* sName)
 static void TickProc(void* pUserData)
 {
 	(void)pUserData;
-	g_Tick++;
+	(void)xrtAtomic64FetchAdd(&g_Tick, 1, XMEMORY_RELAXED);
 }
 
-static bool Reply(XS_HttpReq* pReq, uint16 iStatus, const char* sContentType,
+static XS_RequestResult Reply(XS_HttpReq* pReq, uint16 iStatus, const char* sContentType,
 	const void* pBody, size_t iBodyLen)
 {
 	char arrHead[1024];
@@ -41,7 +45,6 @@ static bool Reply(XS_HttpReq* pReq, uint16 iStatus, const char* sContentType,
 	size_t iHeadLen = 0;
 	size_t iWritten = 0;
 	xstrview tReason;
-	size_t iTotal;
 
 	snprintf(arrLen, sizeof(arrLen), "%llu", (unsigned long long)iBodyLen);
 	arrFields[iFields].Name = XRT_STR_LITERAL("Content-Length");
@@ -55,29 +58,27 @@ static bool Reply(XS_HttpReq* pReq, uint16 iStatus, const char* sContentType,
 	tReason = xrtHttpStatusText(iStatus);
 	if ( !xrtHttp1ResponseWrite(XHTTP_VERSION_1_1, iStatus, tReason,
 		arrFields, iFields, arrHead, sizeof(arrHead), &iHeadLen) ) {
-		return false;
+		return XS_HTTP_ERROR;
 	}
-	iTotal = iHeadLen;
 	if ( pReq->tls != NULL ) {
 		if ( xrtTlsStreamSend(pReq->tls, arrHead, iHeadLen, &iWritten) != XTLS_OK || iWritten != iHeadLen ) {
-			return false;
+			return XS_HTTP_ERROR;
 		}
 		if ( iBodyLen > 0 && (xrtTlsStreamSend(pReq->tls, pBody, iBodyLen, &iWritten) != XTLS_OK || iWritten != iBodyLen) ) {
-			return false;
+			return XS_HTTP_ERROR;
 		}
 	} else {
 		if ( xrtNetStreamSend(pReq->tcp, arrHead, iHeadLen) != XNET_RESULT_OK ) {
-			return false;
+			return XS_HTTP_ERROR;
 		}
 		if ( iBodyLen > 0 && xrtNetStreamSend(pReq->tcp, pBody, iBodyLen) != XNET_RESULT_OK ) {
-			return false;
+			return XS_HTTP_ERROR;
 		}
 	}
-	(void)iTotal;
-	return true;
+	return XS_OK;
 }
 
-static bool ReplyLit(XS_HttpReq* pReq, uint16 iStatus, const char* sContentType, const char* sText)
+static XS_RequestResult ReplyLit(XS_HttpReq* pReq, uint16 iStatus, const char* sContentType, const char* sText)
 {
 	return Reply(pReq, iStatus, sContentType, sText, strlen(sText));
 }
@@ -131,11 +132,11 @@ static XS_RequestResult ReplyReloadAccepted(XS_HttpReq* pReq, XS_ReloadId iId)
 
 	if ( iId == 0 ) {
 		return ReplyLit(pReq, 503, "application/json; charset=utf-8",
-			"{\"status\":\"rejected\"}") ? XS_OK : XS_OK;
+			"{\"status\":\"rejected\"}");
 	}
 	iLen = snprintf(arrJson, sizeof(arrJson),
 		"{\"reload_id\":%llu,\"status\":\"accepted\"}", (unsigned long long)iId);
-	return Reply(pReq, 202, "application/json; charset=utf-8", arrJson, (size_t)iLen) ? XS_OK : XS_OK;
+	return Reply(pReq, 202, "application/json; charset=utf-8", arrJson, (size_t)iLen);
 }
 
 XS_RequestResult RequestProc(XS_HttpReq* pReq)
@@ -143,37 +144,38 @@ XS_RequestResult RequestProc(XS_HttpReq* pReq)
 	/* POST /echo：读 body 后回显（演示 xhttp1body 用法） */
 	if ( pReq->head->MethodCode == XHTTP_METHOD_POST &&
 	     PathIs(pReq, "/echo") ) {
-		unsigned char arrBuf[8192];
-		size_t iUsed = 0;
-		size_t iAvail;
-		size_t iGot;
-		size_t iConsumed = 0;
-		xbytesview tData;
-		xhttp1errorinfo tErr;
-		const xnetbuf* pBuf;
-
-		if ( pReq->tls != NULL ) {
-			pBuf = xrtTlsStreamBuffer(pReq->tls);
-		} else {
-			pBuf = xrtNetStreamBuffer(pReq->tcp);
-		}
-		iAvail = pBuf != NULL ? xrtNetBufSize(pBuf) : 0;
-		iGot = iAvail > sizeof(arrBuf) ? sizeof(arrBuf) : iAvail;
-		iGot = pBuf != NULL ? xrtNetBufPeek(pBuf, 0, arrBuf, iGot) : 0;
-		tData.Data = arrBuf;
-		tData.Size = iGot;
-		while ( xrtHttp1BodyRead(pReq->body, tData, false, &iConsumed, &tData, &tErr) == XHTTP1_BODY_DATA ) {
-			if ( iUsed + tData.Size <= sizeof(arrBuf) ) {
-				/* chunked 解码视图可能指向 arrBuf 内部，源/目标允许重叠。 */
-				memmove(arrBuf + iUsed, tData.Data, tData.Size);
-				iUsed += tData.Size;
+		const xnetbuf* pBuf = pReq->tls ? xrtTlsStreamBuffer(pReq->tls) : xrtNetStreamBuffer(pReq->tcp);
+		size_t iSize = xrtNetBufSize(pBuf);
+		size_t iRead = 0, iUsed = 0;
+		XS_RequestResult iResult = XS_HTTP_ERROR;
+		/* 示例限制本条请求的线路字节。不能把流水线中下一条请求算作正文。 */
+		if ( iSize > 262144 ) iSize = 262144;
+		unsigned char* pData = xrtMalloc(iSize ? iSize : 1);
+		if ( pData == NULL ) return ReplyLit(pReq, 503, "text/plain", "busy");
+		if ( xrtNetBufPeek(pBuf, 0, pData, iSize) == iSize ) {
+			for ( ;; ) {
+				xbytesview tInput = {pData + iRead, iSize - iRead}, tData;
+				xhttp1errorinfo tErr;
+				size_t iConsumed = 0;
+				xhttp1bodystatus e = xrtHttp1BodyRead(pReq->body, tInput, false, &iConsumed, &tData, &tErr);
+				if ( e == XHTTP1_BODY_DONE ) {
+					iResult = Reply(pReq, 200, "application/octet-stream", pData, iUsed);
+					break;
+				}
+				if ( e == XHTTP1_BODY_ERROR || e == XHTTP1_BODY_FIELDS ) break;
+				if ( !iConsumed ) {
+					iResult = ReplyLit(pReq, 413, "text/plain", "echo too large");
+					break;
+				}
+				iRead += iConsumed;
+				if ( e == XHTTP1_BODY_DATA ) {
+					memmove(pData + iUsed, tData.Data, tData.Size);
+					iUsed += tData.Size;
+				}
 			}
-			tData.Data = arrBuf;
-			tData.Size = iGot;	/* BodyRead 的输入视图按消费递进，此处简化为单轮 */
-			break;
 		}
-		(void)iConsumed;
-		return Reply(pReq, 200, "application/octet-stream", arrBuf, iUsed) ? XS_OK : XS_OK;
+		xrtFree(pData);
+		return iResult;
 	}
 	if ( pReq->head->MethodCode == XHTTP_METHOD_GET ) {
 		XS_ReloadId iStatusId;
@@ -185,17 +187,17 @@ XS_RequestResult RequestProc(XS_HttpReq* pReq)
 
 			if ( !xsReloadQuery(iStatusId, &tResult) ) {
 				return ReplyLit(pReq, 404, "application/json; charset=utf-8",
-					"{\"status\":\"unknown\"}") ? XS_OK : XS_OK;
+					"{\"status\":\"unknown\"}");
 			}
 			iLen = snprintf(arrJson, sizeof(arrJson),
 				"{\"reload_id\":%llu,\"status\":\"%s\",\"revision\":%llu}",
 				(unsigned long long)tResult.Id, ReloadStateName(tResult.State),
 				(unsigned long long)tResult.Revision);
 			return Reply(pReq, 200, "application/json; charset=utf-8",
-				arrJson, (size_t)iLen) ? XS_OK : XS_OK;
+				arrJson, (size_t)iLen);
 		}
 		if ( PathIs(pReq, "/text") ) {
-			return ReplyLit(pReq, 200, "text/plain; charset=utf-8", "xs3 http ok") ? XS_OK : XS_OK;
+			return ReplyLit(pReq, 200, "text/plain; charset=utf-8", "xs3 http ok");
 		}
 		if ( PathIs(pReq, "/json") ) {
 			xvalue* pObj = xrtValueObject();
@@ -214,12 +216,12 @@ XS_RequestResult RequestProc(XS_HttpReq* pReq)
 			sJson = xrtJsonStringify(pObj, false, NULL);
 			xrtValueRelease(pObj);
 			if ( sJson != NULL ) {
-				bool bOk = Reply(pReq, 200, "application/json; charset=utf-8",
+				XS_RequestResult iResult = Reply(pReq, 200, "application/json; charset=utf-8",
 					sJson, xrtStrView(sJson).Size);
 				xrtFree(sJson);
-				return bOk ? XS_OK : XS_OK;
+				return iResult;
 			}
-			return XS_OK;
+			return XS_HTTP_ERROR;
 		}
 		if ( PathIs(pReq, "/reload-svr") ) {
 			return ReplyReloadAccepted(pReq, xsReloadServerSubmit("main"));
@@ -232,23 +234,23 @@ XS_RequestResult RequestProc(XS_HttpReq* pReq)
 		}
 		if ( PathIs(pReq, "/tick") ) {
 			(void)xsTimerAfter(pReq->host, 50, TickProc, NULL);
-			return ReplyLit(pReq, 200, "text/plain; charset=utf-8", "ticked") ? XS_OK : XS_OK;
+			return ReplyLit(pReq, 200, "text/plain; charset=utf-8", "ticked");
 		}
 		if ( PathIs(pReq, "/tick-get") ) {
 			char arrNum[32];
-			int iLen = snprintf(arrNum, sizeof(arrNum), "%lld", (long long)g_Tick);
-			return Reply(pReq, 200, "text/plain; charset=utf-8", arrNum, (size_t)iLen) ? XS_OK : XS_OK;
+			int iLen = snprintf(arrNum, sizeof(arrNum), "%lld", (long long)xrtAtomic64Load(&g_Tick, XMEMORY_RELAXED));
+			return Reply(pReq, 200, "text/plain; charset=utf-8", arrNum, (size_t)iLen);
 		}
 		if ( PathIs(pReq, "/swapstat") ) {
 			char arrNum[32];
 			int iLen = snprintf(arrNum, sizeof(arrNum), "%lld", (long long)g_ReloadCount);
-			return Reply(pReq, 200, "text/plain; charset=utf-8", arrNum, (size_t)iLen) ? XS_OK : XS_OK;
+			return Reply(pReq, 200, "text/plain; charset=utf-8", arrNum, (size_t)iLen);
 		}
 		if ( PathIs(pReq, "/configstat") ) {
 			char arrNum[32];
 			int iLen = snprintf(arrNum, sizeof(arrNum), "%lld",
 				(long long)ConfigInt(pReq->server->Custom, "config_marker"));
-			return Reply(pReq, 200, "text/plain; charset=utf-8", arrNum, (size_t)iLen) ? XS_OK : XS_OK;
+			return Reply(pReq, 200, "text/plain; charset=utf-8", arrNum, (size_t)iLen);
 		}
 		if ( PathIs(pReq, "/rootstat") ) {
 			xvalue* pRoot = xsConfigRoot();
@@ -258,7 +260,7 @@ XS_RequestResult RequestProc(XS_HttpReq* pReq)
 
 			xrtValueRelease(pRoot);
 			iLen = snprintf(arrNum, sizeof(arrNum), "%lld", (long long)iValue);
-			return Reply(pReq, 200, "text/plain; charset=utf-8", arrNum, (size_t)iLen) ? XS_OK : XS_OK;
+			return Reply(pReq, 200, "text/plain; charset=utf-8", arrNum, (size_t)iLen);
 		}
 		if ( PathIs(pReq, "/topology") ) {
 			XS_ServerInfo* pFound = xsServerFind("main");
@@ -267,30 +269,22 @@ XS_RequestResult RequestProc(XS_HttpReq* pReq)
 				pFound != NULL ? (unsigned)pFound->Port : 0u);
 
 			xsServerRelease(pFound);
-			return Reply(pReq, 200, "text/plain; charset=utf-8", arrNum, (size_t)iLen) ? XS_OK : XS_OK;
+			return Reply(pReq, 200, "text/plain; charset=utf-8", arrNum, (size_t)iLen);
 		}
 		if ( PathIs(pReq, "/ready") ) {
 			return ReplyLit(pReq, g_Ready == 1 ? 200 : 503, "text/plain; charset=utf-8",
-				g_Ready == 1 ? "ready" : "initializing") ? XS_OK : XS_OK;
+				g_Ready == 1 ? "ready" : "initializing");
 		}
-		if ( PathIs(pReq, "/lease-hold") ) {
+		if ( PathIs(pReq, "/lease-hold") || PathIs(pReq, "/lease-release") ) {
 			char arrNum[32];
-			int iLen;
-
-			if ( g_HeldServer == NULL ) g_HeldServer = xsServerFind("tcp-echo");
-			iLen = snprintf(arrNum, sizeof(arrNum), "%u",
-				g_HeldServer != NULL ? (unsigned)g_HeldServer->Port : 0u);
-			return Reply(pReq, g_HeldServer != NULL ? 200 : 404,
-				"text/plain; charset=utf-8", arrNum, (size_t)iLen) ? XS_OK : XS_OK;
-		}
-		if ( PathIs(pReq, "/lease-release") ) {
-			char arrNum[32];
-			int iLen = snprintf(arrNum, sizeof(arrNum), "%u",
-				g_HeldServer != NULL ? (unsigned)g_HeldServer->Port : 0u);
-
-			xsServerRelease(g_HeldServer);
-			g_HeldServer = NULL;
-			return Reply(pReq, 200, "text/plain; charset=utf-8", arrNum, (size_t)iLen) ? XS_OK : XS_OK;
+			bool bHold = PathIs(pReq, "/lease-hold");
+			XS_ServerInfo* pNew = bHold ? xsServerFind("tcp-echo") : NULL;
+			unsigned iPort = pNew != NULL ? (unsigned)pNew->Port : 0;
+			XS_ServerInfo* pOld = xrtAtomicPtrExchange(&g_HeldServer, pNew, XMEMORY_ACQ_REL);
+			if ( !bHold && pOld != NULL ) iPort = (unsigned)pOld->Port;
+			xsServerRelease(pOld);
+			int iLen = snprintf(arrNum, sizeof(arrNum), "%u", iPort);
+			return Reply(pReq, bHold && !iPort ? 404 : 200, "text/plain; charset=utf-8", arrNum, (size_t)iLen);
 		}
 		if ( PathIs(pReq, "/takeover") ) {
 			/* 演示接管：直接对裸流发提示并 Close；终态 Destroy 由 xs 完成 */
@@ -317,6 +311,8 @@ void ServiceInit(XS_HostInfo* pHost)
 	xvalue* pSwap = xsSwapTake(pHost);
 	int64 iDelay = ConfigInt(pHost->Custom, "init_delay_ms");
 
+	xrtAtomic64Init(&g_Tick, 0);
+	xrtAtomicPtrInit(&g_HeldServer, NULL);
 	if ( iDelay > 0 && iDelay <= 5000 ) xrtSleep((uint32)iDelay);
 
 	if ( pSwap != NULL ) {
@@ -336,6 +332,5 @@ bool ServiceSwap(XS_HostInfo* pHost, xvalue** ppShared)
 void ServiceUnit(XS_HostInfo* pHost)
 {
 	(void)pHost;
-	xsServerRelease(g_HeldServer);
-	g_HeldServer = NULL;
+	xsServerRelease(xrtAtomicPtrExchange(&g_HeldServer, NULL, XMEMORY_ACQ_REL));
 }

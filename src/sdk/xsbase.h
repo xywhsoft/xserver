@@ -152,6 +152,7 @@ typedef struct {
 
 typedef int XS_RequestResult;
 
+#define XS_HTTP_ERROR		(-1)	/* 响应失败，关闭连接，禁止继续解析流水线 */
 #define XS_OK			0	/* 已写出完整响应，驱动消费 body 余量后继续 keep-alive */
 #define XS_FALLBACK		1	/* 未处理：GET/HEAD 落入静态层，其余 404 */
 #define XS_TAKEOVER		2	/* 应用接管连接：用 pull/Future 自行收发并最终 Close；不得替换事件表，

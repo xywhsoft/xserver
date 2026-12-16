@@ -225,19 +225,6 @@ static void XS_ServerDriverStop(XS_ServerInfo* pServer)
 #endif
 }
 
-/* 脚本协议的已接入连接仅在进程退出时主动关闭，MQTT 连接由 Broker 收口。 */
-static void XS_ServerDriverCloseConnections(XS_ServerInfo* pServer)
-{
-	if ( pServer == NULL || pServer->Runtime == NULL ) return;
-	if ( strcmp(pServer->Class, "tcp") == 0 ) {
-		XS_TcpCloseConnections((XS_TcpRuntime*)pServer->Runtime);
-	} else if ( XS_ClassIsHttp(pServer->Class) ) {
-		XS_HttpCloseConnections((XS_HttpRuntime*)pServer->Runtime);
-	} else if ( strcmp(pServer->Class, "ws") == 0 ) {
-		XS_WsCloseConnections((XS_WsRuntime*)pServer->Runtime);
-	}
-}
-
 static void XS_ServerDriverUnit(XS_ServerInfo* pServer)
 {
 	if ( strcmp(pServer->Class, "tcp") == 0 ) {
@@ -258,12 +245,6 @@ static void XS_ServerDriverUnit(XS_ServerInfo* pServer)
 	pServer->Runtime = NULL;
 }
 
-static bool XS_HostHasScript(XS_HostInfo* pHost)
-{
-	return pHost->DevFile != NULL && pHost->DevFile[0] != '\0' &&
-	       (pHost->DevLang == NULL || strcmp(pHost->DevLang, "c") == 0);
-}
-
 static bool XS_ServerScriptsLoad(XS_ServerInfo* pServer)
 {
 	if ( strcmp(pServer->Class, "mqtt") == 0 ) return true;
@@ -279,15 +260,14 @@ static bool XS_ServerScriptsLoad(XS_ServerInfo* pServer)
 	uint32 i;
 
 	if ( bVirtualHosts ) {
-		XS_VHostTable tCheck;
+		XS_ServerGeneration* pGeneration = pServer->Generation;
 		char sErr[256];
 
-		if ( !XS_VHostTableBuild(pServer, &tCheck, sErr, sizeof(sErr)) ) {
+		if ( !XS_VHostTableBuild(pServer, &pGeneration->tVHosts, sErr, sizeof(sErr)) ) {
 			printf("[xs] server '%s' virtual host config invalid: %s\n",
 				pServer->Name, sErr);
 			return false;
 		}
-		XS_VHostTableUnit(&tCheck);
 	}
 
 	for ( i = 0; i < iCount; i++ ) {

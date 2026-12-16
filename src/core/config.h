@@ -26,6 +26,8 @@ struct XS_AcmeConfig;				/* acme.h 稍后给出完整定义 */
 typedef struct XS_App {
 	char			ParseError[512];	/* 装载失败原因 */
 	xvalue*			Root;			/* xs.json 根对象（弹掉 services 后即根 Custom） */
+	int64			StreamLimit;
+	int64			WsMemoryLimit;
 	uint32			EngineWorkers;		/* 0 = xrt 默认 */
 	uint32			ServerCount;
 	XS_ServerInfo**		Servers;
@@ -572,6 +574,14 @@ static bool XS_ConfigBuild(const char* sSource, xvalue* pRoot, XS_App* pApp)
 	memset(pApp, 0, sizeof(XS_App));
 	if ( pRoot == NULL || xrtValueType(pRoot) != XVALUE_OBJECT ) {
 		const xerror* pErr = xrtGetError();
+		xjsonlocation tLocation;
+		if ( pRoot == NULL && pErr != NULL && xrtJsonErrorLocation(pErr, &tLocation) ) {
+			snprintf(pApp->ParseError, sizeof(pApp->ParseError),
+				"parse '%.180s' failed at line %llu, column %llu: %.220s",
+				sSource != NULL ? sSource : "<memory>", (unsigned long long)tLocation.Line,
+				(unsigned long long)tLocation.Column, xrtErrorMessage(pErr));
+			return false;
+		}
 		snprintf(pApp->ParseError, sizeof(pApp->ParseError), "parse '%.200s' failed: %.240s",
 			sSource != NULL ? sSource : "<memory>",
 			pRoot == NULL && pErr != NULL ? xrtErrorMessage(pErr) : "root expect object");
@@ -580,7 +590,7 @@ static bool XS_ConfigBuild(const char* sSource, xvalue* pRoot, XS_App* pApp)
 	}
 	pApp->Root = pRoot;
 
-	/* 根级 engine 旋钮：仅消费 engine.workers，其余留在根 Custom */
+	/* 根级 engine 旋钮：进程级 worker 和跨代资源上限，其余留在根 Custom */
 	pEngine = xrtValueObjectGet(pRoot, XRT_STR_LITERAL("engine"));
 	if ( pEngine != NULL ) {
 		if ( xrtValueType(pEngine) != XVALUE_OBJECT ) {
@@ -597,6 +607,14 @@ static bool XS_ConfigBuild(const char* sSource, xvalue* pRoot, XS_App* pApp)
 			return false;
 		}
 		pApp->EngineWorkers = (uint32)iWorkers;
+		if ( !XS_ConfigTakeInt(pEngine, "stream_limit", &pApp->StreamLimit, pApp->ParseError, sizeof(pApp->ParseError)) ||
+		     !XS_ConfigTakeInt(pEngine, "ws_memory_limit", &pApp->WsMemoryLimit, pApp->ParseError, sizeof(pApp->ParseError)) )
+			return false;
+		if ( pApp->StreamLimit < 0 || pApp->WsMemoryLimit < 0 ) {
+			snprintf(pApp->ParseError, sizeof(pApp->ParseError), "engine.%s must be non-negative",
+				pApp->StreamLimit < 0 ? "stream_limit" : "ws_memory_limit");
+			return false;
+		}
 	}
 
 	/* 根级 acme 节：证书自动续签配置（acme.h；无 xacme 扩展时恒空） */
@@ -698,28 +716,6 @@ static bool XS_ConfigBuild(const char* sSource, xvalue* pRoot, XS_App* pApp)
 	return true;
 }
 
-static bool XS_ConfigLoad(const char* sPath, XS_App* pApp)
-{
-	bytes pData;
-	size_t iSize = 0;
-	bool bOk;
-	if ( sPath == NULL || pApp == NULL ) return false;
-	memset(pApp, 0, sizeof(*pApp));
-	pData = xrtFileReadAllLimit(sPath, XS_CONFIG_BYTES_LIMIT, &iSize);
-	if ( pData == NULL ) {
-		snprintf(pApp->ParseError, sizeof(pApp->ParseError), "config read failed or exceeds byte limit");
-		return false;
-	}
-	if ( !XS_TextValid((const char*)pData, iSize, XS_CONFIG_BYTES_LIMIT) ) {
-		xrtFree(pData);
-		snprintf(pApp->ParseError, sizeof(pApp->ParseError), "config contains NUL or exceeds byte limit");
-		return false;
-	}
-	bOk = XS_ConfigBuild(sPath, xrtJsonParse(xrtStrViewN((const char*)pData, iSize)), pApp);
-	xrtFree(pData);
-	return bOk;
-}
-
 /* reload coordinator 先冻结文件字节，并让一个 intent 只解析出一个共享的
  * ConfigRevision，避免同一次 reconcile 内不同 server 观察到不同的 xs.json。 */
 static bool XS_ConfigLoadMemory(
@@ -738,6 +734,23 @@ static bool XS_ConfigLoadMemory(
 	}
 	tText = xrtStrViewN((const char*)pData, iSize);
 	return XS_ConfigBuild(sSource, xrtJsonParse(tText), pApp);
+}
+
+static bool XS_ConfigLoad(const char* sPath, XS_App* pApp)
+{
+	bytes pData;
+	size_t iSize = 0;
+	bool bOk;
+	if ( sPath == NULL || pApp == NULL ) return false;
+	memset(pApp, 0, sizeof(*pApp));
+	pData = xrtFileReadAllLimit(sPath, XS_CONFIG_BYTES_LIMIT, &iSize);
+	if ( pData == NULL ) {
+		snprintf(pApp->ParseError, sizeof(pApp->ParseError), "config read failed or exceeds byte limit");
+		return false;
+	}
+	bOk = XS_ConfigLoadMemory(sPath, pData, iSize, pApp);
+	xrtFree(pData);
+	return bOk;
 }
 
 static void XS_ConfigFree(XS_App* pApp)

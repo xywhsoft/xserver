@@ -634,7 +634,7 @@ static int XS_PackDoPack(const char* sSiteDir, const char* sOut)
 	size_t iIndexCap, iIndexLen = 0;
 	uint8_t aHeader[XS_VFS_HEADER_SIZE];
 	uint8_t aTrailer[XS_VFS_TRAILER_SIZE];
-	uint64_t uDataCursor = 0;
+	uint64_t uDataCursor = 0, uCacheBytes = 0;
 	uint32_t nLzma = 0, nStore = 0;
 	uint32_t i;
 	xfile fOut = NULL;
@@ -719,6 +719,14 @@ static int XS_PackDoPack(const char* sSiteDir, const char* sOut)
 			printf("[pack] cannot read: %s\n", pF->sAbs);
 			goto done;
 		}
+		/* 包内视图终身借用，无淘汰。拒绝生成只能按访问顺序部分读取的包。 */
+		if ( !XS_U64Range(uCacheBytes, iOrig, XS_VFS_CACHE_BYTES_LIMIT) ) {
+			printf("[pack] uncompressed site exceeds VFS cache limit (%llu bytes) at %s\n",
+				(unsigned long long)XS_VFS_CACHE_BYTES_LIMIT, pF->sRel);
+			free(pOrig);
+			goto done;
+		}
+		uCacheBytes += iOrig;
 		uCrc = XS_PackCrc32(0, pOrig, iOrig);
 		if ( iOrig > 64 ) {
 			size_t iC = 0;

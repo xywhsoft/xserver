@@ -27,9 +27,6 @@ typedef struct XS_TcpRuntime {
 	XS_TlsTable		tTls;
 	XS_ConnRegistry	tRegistry;
 	XS_ServerGeneration*	pGeneration;
-	uint64			iIdleMs;	/* 0 = 显式关闭；缺省 XS_IDLE_TIMEOUT_DEFAULT_MS */
-	XS_GenerationTimer	tSweepTimer;
-	xatomic32		tStopping;
 } XS_TcpRuntime;
 
 /* Custom 旋钮只读（不弹出，键仍留给应用读取）。
@@ -95,6 +92,49 @@ static void XS_TcpConnView(XS_ConnRecord* pRecord, XS_StreamConn* pConn)
 	pConn->tls = pRecord->pTls;
 }
 
+/* 先做连接准入，再分配协议记录。tReg 是 HTTP/WS 的首成员。 */
+static void* XS_StreamNew(XS_ListenerSlot* pSlot, xnetstream* pTcp, xtlsstream* pTls,
+	size_t iSize, void** ppRuntime)
+{
+	XS_ServerGeneration* pGeneration;
+	if ( !(pTls ? XS_TlsAcquireConnection(pSlot, pTls, ppRuntime, &pGeneration) :
+		XS_ListenerSlotAcquireConnection(pSlot, 0, ppRuntime, &pGeneration)) ) return NULL;
+	if ( g_XS_StreamBudget.Limit && !XS_ByteBudgetReserve(&g_XS_StreamBudget, 1) ) {
+		XS_GenerationConnectionRelease(pGeneration);
+		return NULL;
+	}
+	XS_ConnRecord* pRecord = xrtCalloc(1, iSize);
+	if ( !pRecord ) {
+		if ( g_XS_StreamBudget.Limit ) (void)XS_ByteBudgetRelease(&g_XS_StreamBudget, 1);
+		XS_GenerationConnectionRelease(pGeneration);
+		return NULL;
+	}
+	pRecord->iReferences = 1;
+	pRecord->pGeneration = pGeneration;
+	pRecord->pTcp = pTcp;
+	pRecord->pTls = pTls;
+	return pRecord;
+}
+
+static bool XS_StreamBind(XS_ConnRegistry* pRegistry, XS_ConnRecord* r, const xtlsstreamevents* pEvents)
+{
+	if ( !XS_RegistryAdd(pRegistry, r) ) return false;
+	if ( r->pTls ? xrtTlsStreamSetEvents(r->pTls, pEvents, r) : xrtNetStreamSetData(r->pTcp, r) )
+		return true;
+	XS_RegistryRemove(pRegistry, r);
+	return false;
+}
+
+static void XS_StreamFree(XS_ConnRecord* r)
+{
+	XS_ScriptRuntime* pScript = r->pScript;
+	XS_ServerGeneration* pGeneration = r->pGeneration;
+	xrtFree(r);
+	if ( g_XS_StreamBudget.Limit ) (void)XS_ByteBudgetRelease(&g_XS_StreamBudget, 1);
+	XS_ScriptRelease(pScript);
+	XS_GenerationConnectionRelease(pGeneration);
+}
+
 /* 终态可能在发送 API 内同步重入。记录所有权由 Close 撤销，但脚本、
  * generation 与记录本身必须活到所有在途回调退出。 */
 static bool XS_TcpRecordRetain(XS_ConnRecord* pRecord)
@@ -104,15 +144,7 @@ static bool XS_TcpRecordRetain(XS_ConnRecord* pRecord)
 
 static void XS_TcpRecordRelease(XS_ConnRecord* pRecord)
 {
-	XS_ScriptRuntime* pScript;
-	XS_ServerGeneration* pGeneration;
-
-	if ( pRecord == NULL || xrtRefRelease(&pRecord->iReferences) != 0 ) return;
-	pScript = pRecord->pScript;
-	pGeneration = pRecord->pGeneration;
-	xrtFree(pRecord);
-	XS_ScriptRelease(pScript);
-	XS_GenerationConnectionRelease(pGeneration);
+	if ( pRecord && xrtRefRelease(&pRecord->iReferences) == 0 ) XS_StreamFree(pRecord);
 }
 
 /* —— 明文流事件 shim —— */
@@ -199,45 +231,28 @@ static const xnetstreamevents g_XS_TcpStreamEvents = {
 	XS_TcpOnClose
 };
 
+static const xtlsstreamevents g_XS_TlsStreamEvents;
+
+static bool XS_TcpAccept(XS_ListenerSlot* pSlot, xnetstream* pTcp, xtlsstream* pTls)
+{
+	void* runtime;
+	XS_ConnRecord* r = XS_StreamNew(pSlot, pTcp, pTls, sizeof(*r), &runtime);
+	if ( !r ) return false;
+	XS_TcpRuntime* pRuntime = runtime;
+	r->pHost = pRuntime->pHost;
+	r->pScript = XS_ScriptAcquireHost(r->pHost);
+	if ( !r->pScript || !XS_StreamBind(&pRuntime->tRegistry, r, &g_XS_TlsStreamEvents) ) {
+		XS_TcpRecordRelease(r);
+		return false;
+	}
+	if ( pTcp ) XS_TcpOnOpen(pTcp, r); /* 明文事件表的 Open 留空，TLS 由库触发。 */
+	return true;
+}
+
 static bool XS_TcpOnAccept(xnetlistener* pListener, xnetstream* pStream, ptr pData)
 {
-	XS_ListenerSlot* pSlot = (XS_ListenerSlot*)pData;
-	XS_TcpRuntime* pRuntime = NULL;
-	XS_ServerGeneration* pGeneration = NULL;
-	XS_ConnRecord* pRecord = (XS_ConnRecord*)xrtCalloc(1, sizeof(XS_ConnRecord));
-	XS_ScriptRuntime* pScript;
-
 	(void)pListener;
-	if ( pRecord == NULL ) return false;
-	pRecord->iReferences = 1;
-	if ( !XS_ListenerSlotAcquireConnection(pSlot, 0, (void**)&pRuntime, &pGeneration) ) {
-		XS_TcpRecordRelease(pRecord);
-		return false;		/* 拒绝接入（库立即关闭该流） */
-	}
-	pRecord->pGeneration = pGeneration;
-	if ( xrtAtomic32Load(&pRuntime->tStopping, XMEMORY_ACQUIRE) != 0 ) {
-		XS_TcpRecordRelease(pRecord);
-		return false;
-	}
-	pScript = XS_ScriptAcquireHost(pRuntime->pHost);
-	if ( pScript == NULL ) {
-		XS_TcpRecordRelease(pRecord);
-		return false;
-	}
-	pRecord->pHost = pRuntime->pHost;
-	pRecord->pTcp = pStream;
-	pRecord->pScript = pScript;
-	if ( !XS_RegistryAdd(&pRuntime->tRegistry, pRecord) ) {
-		XS_TcpRecordRelease(pRecord);
-		return false;
-	}
-	if ( !xrtNetStreamSetData(pStream, pRecord) ) {
-		XS_RegistryRemove(&pRuntime->tRegistry, pRecord);
-		XS_TcpRecordRelease(pRecord);
-		return false;
-	}
-	XS_TcpOnOpen(pStream, (ptr)pRecord);		/* 补发 Open（事件表 Open 位留空防双发） */
-	return true;
+	return XS_TcpAccept(pData, pStream, NULL);
 }
 
 static void XS_TcpOnListenerClose(xnetlistener* pListener, ptr pData)
@@ -340,42 +355,8 @@ static const xtlsstreamevents g_XS_TlsStreamEvents = {
 
 static bool XS_TlsOnAccept(xtlslistener* pListener, xtlsstream* pStream, ptr pData)
 {
-	XS_ListenerSlot* pSlot = (XS_ListenerSlot*)pData;
-	XS_TcpRuntime* pRuntime = NULL;
-	XS_ServerGeneration* pGeneration = NULL;
-	XS_ConnRecord* pRecord = (XS_ConnRecord*)xrtCalloc(1, sizeof(XS_ConnRecord));
-	XS_ScriptRuntime* pScript;
-
 	(void)pListener;
-	if ( pRecord == NULL ) return false;
-	pRecord->iReferences = 1;
-	if ( !XS_TlsAcquireConnection(pSlot, pStream, (void**)&pRuntime, &pGeneration) ) {
-		XS_TcpRecordRelease(pRecord);
-		return false;
-	}
-	pRecord->pGeneration = pGeneration;
-	if ( xrtAtomic32Load(&pRuntime->tStopping, XMEMORY_ACQUIRE) != 0 ) {
-		XS_TcpRecordRelease(pRecord);
-		return false;
-	}
-	pScript = XS_ScriptAcquireHost(pRuntime->pHost);
-	if ( pScript == NULL ) {
-		XS_TcpRecordRelease(pRecord);
-		return false;
-	}
-	pRecord->pHost = pRuntime->pHost;
-	pRecord->pTls = pStream;
-	pRecord->pScript = pScript;
-	if ( !XS_RegistryAdd(&pRuntime->tRegistry, pRecord) ) {
-		XS_TcpRecordRelease(pRecord);
-		return false;
-	}
-	if ( !xrtTlsStreamSetEvents(pStream, &g_XS_TlsStreamEvents, pRecord) ) {
-		XS_RegistryRemove(&pRuntime->tRegistry, pRecord);
-		XS_TcpRecordRelease(pRecord);
-		return false;
-	}
-	return true;
+	return XS_TcpAccept(pData, NULL, pStream);
 }
 
 static void XS_TlsOnListenerClose(xtlslistener* pListener, ptr pData)
@@ -392,50 +373,6 @@ static const xtlslistenerevents g_XS_TlsListenerEvents = {
 	NULL,			/* Error */
 	XS_TlsOnListenerClose
 };
-
-/* —— idle 扫描（引擎定时器，周期 = min(idle/2, 1s)）—— */
-
-static void XS_TcpSweepProc(xnetworker* pWorker, uint64 iId, xnetresult iResult, ptr pData)
-{
-	XS_TcpRuntime* pRuntime = (XS_TcpRuntime*)pData;
-	XS_ServerGeneration* pGeneration = XS_GenerationTimerFinish(&pRuntime->tSweepTimer);
-
-	(void)pWorker; (void)iId;
-	if ( pGeneration == NULL ) return;
-	if ( iResult == XNET_RESULT_OK &&
-	     xrtAtomic32Load(&pRuntime->tStopping, XMEMORY_ACQUIRE) == 0 ) {
-		(void)XS_RegistrySweepIdle(&pRuntime->tRegistry, pRuntime->iIdleMs);
-		{
-			uint64 iInterval = pRuntime->iIdleMs / 2;
-
-			if ( iInterval > 1000 ) {
-				iInterval = 1000;
-			}
-			if ( iInterval < 10 ) {
-				iInterval = 10;
-			}
-			if ( XS_GenerationTimerSchedule(pRuntime->pGeneration,
-				iInterval, XS_TcpSweepProc, pData,
-				pRuntime, &pRuntime->tSweepTimer) != 0 &&
-			     xrtAtomic32Load(&pRuntime->tStopping, XMEMORY_ACQUIRE) != 0 ) {
-				XS_GenerationTimerCancelOwner(pRuntime->pGeneration, pRuntime);
-			}
-		}
-	}
-	XS_GenerationActivityRelease(pGeneration);
-	XS_GenerationRelease(pGeneration);
-}
-
-static bool XS_TcpScheduleSweep(XS_TcpRuntime* pRuntime)
-{
-	uint64 iInterval = pRuntime->iIdleMs / 2;
-
-	if ( iInterval > 1000 ) iInterval = 1000;
-	if ( iInterval < 10 ) iInterval = 10;
-	return XS_GenerationTimerSchedule(pRuntime->pGeneration,
-		iInterval, XS_TcpSweepProc, pRuntime,
-		pRuntime, &pRuntime->tSweepTimer) != 0;
-}
 
 /* —— 启动 / 停止 —— */
 
@@ -459,7 +396,6 @@ static bool XS_TcpStartEx(
 	pRuntime->pServer = pServer;
 	pRuntime->pHost = pServer->DefaultHost;
 	pRuntime->pGeneration = (XS_ServerGeneration*)pServer->Generation;
-	xrtAtomic32Init(&pRuntime->tStopping, 0);
 	pServer->Runtime = pRuntime;
 
 	if ( pScript == NULL || pScript->procEventData == NULL ) {
@@ -482,7 +418,7 @@ static bool XS_TcpStartEx(
 	}
 	if ( !XS_CustomReadUIntDefault(pServer->Custom, "idle_timeout", &iIdle,
 		XS_IDLE_TIMEOUT_DEFAULT_MS, sErr, iErrCap) ) return false;
-	pRuntime->iIdleMs = iIdle;
+	pRuntime->tRegistry.iIdleMs = iIdle;
 
 	if ( pServer->TLS ) {
 		if ( XS_TlsSharedContext() == NULL ) {
@@ -579,12 +515,7 @@ static bool XS_TcpStartEx(
 		}
 	}
 
-	if ( pRuntime->iIdleMs > 0 ) {
-		if ( !XS_TcpScheduleSweep(pRuntime) ) {
-			snprintf(sErr, iErrCap, "tcp server '%s' idle timer start failed", pServer->Name);
-			return false;
-		}
-	}
+	XS_RegistryWatch(&pRuntime->tRegistry, NULL);
 	printf("[xs] server '%s' tcp%s %s on %s:%u", pServer->Name,
 		pRuntime->bTls ? "+tcps" : "",
 		bStartEndpoint ? (bAcceptEndpoint ? "ready" : "bound") : "prepared",
@@ -593,7 +524,7 @@ static bool XS_TcpStartEx(
 		printf(" and %s:%u", pServer->IPTLS ? pServer->IPTLS :
 			(pServer->IP ? pServer->IP : "0.0.0.0"), pServer->PortTLS);
 	}
-	printf("%s\n", pRuntime->iIdleMs > 0 ? " (idle protected)" : "");
+	printf("%s\n", pRuntime->tRegistry.iIdleMs > 0 ? " (idle protected)" : "");
 	return true;
 }
 
@@ -611,19 +542,14 @@ static bool XS_TcpHandoff(XS_TcpRuntime* pOld, XS_TcpRuntime* pNew)
 	return true;
 }
 
-static void XS_TcpStop(XS_TcpRuntime* pRuntime)
+/* 只有控制线程停止监听。已取得代引用但尚未登记的连接由 RegistryAdd 拒绝。 */
+static void XS_StreamStop(void* pRuntime, XS_ListenerSlot** ppSlot, XS_ConnRegistry* pReg)
 {
-	XS_ListenerSlot* pSlot;
 	XS_ListenerResources tResources;
+	XS_ListenerSlot* pSlot = *ppSlot;
 
-	if ( pRuntime == NULL ) {
-		return;
-	}
-	if ( xrtAtomic32Exchange(&pRuntime->tStopping, 1, XMEMORY_ACQ_REL) != 0 ) return;
-	XS_GenerationTimerCancelOwner(pRuntime->pGeneration, pRuntime);
-	XS_RegistryStopAccepting(&pRuntime->tRegistry);
-	pSlot = pRuntime->pListenerSlot;
-	pRuntime->pListenerSlot = NULL;
+	XS_RegistryStopAccepting(pReg);
+	*ppSlot = NULL;
 	if ( pSlot != NULL && XS_ListenerSlotBeginClose(pSlot, pRuntime, &tResources) ) {
 		if ( tResources.pPlain != NULL ) {
 			xrtNetListenerClose(tResources.pPlain);
@@ -636,11 +562,9 @@ static void XS_TcpStop(XS_TcpRuntime* pRuntime)
 	}
 }
 
-static void XS_TcpCloseConnections(XS_TcpRuntime* pRuntime)
+static void XS_TcpStop(XS_TcpRuntime* pRuntime)
 {
-	if ( pRuntime != NULL ) {
-		XS_RegistryCloseAll(&pRuntime->tRegistry);
-	}
+	if ( pRuntime ) XS_StreamStop(pRuntime, &pRuntime->pListenerSlot, &pRuntime->tRegistry);
 }
 
 static void XS_TcpUnit(XS_TcpRuntime* pRuntime)

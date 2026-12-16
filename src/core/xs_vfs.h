@@ -105,7 +105,7 @@ typedef struct XS_VfsEntry {
 	uint64_t OrigSize;
 	uint32_t OrigCrc32;
 	/* 惰性缓存（锁内填充，之后只读借用） */
-	unsigned char* pCached;
+	xatomicptr pCached;
 } XS_VfsEntry;
 
 static struct {
@@ -114,7 +114,7 @@ static struct {
 	uint64_t uArchiveStart;  /* 归档头绝对偏移 */
 	XS_VfsHeader Header;
 	XS_VfsEntry* pEntries;
-	/* Cache pointer publication and byte accounting share a sleeping mutex. */
+	/* 仅冷读和总量记账持锁，缓存指针发布后不再写入。 */
 	xmutex* pCacheLock;
 	size_t iCachedBytes;
 } g_XS_Vfs;
@@ -196,46 +196,18 @@ static bool XS_VfsArchivePathValid(const char* sPath, size_t iLength)
 	return true;
 }
 
-static char* XS_VfsNormalizePath(const char* sPath, uint32_t* pLen)
+static bool XS_VfsNormalizePath(const char* sPath, char* sOut)
 {
-	size_t n = sPath != NULL ? strlen(sPath) : 0;
-	char* sOut;
 	size_t j = 0;
-
-	if ( n == 0 || n > XS_VFS_MAX_PATH_BYTES ) return NULL;
-	sOut = (char*)xrtMalloc(n + 1);
-	if ( sOut == NULL ) return NULL;
-	for ( size_t i = 0; i < n; i++ ) {
-		char c = sPath[i];
-		if ( c == '\\' ) { xrtFree(sOut); return NULL; }      /* 统一 / 分隔 */
-		if ( c == '/' ) {
-			if ( j == 0 || sOut[j - 1] == '/' ) continue;      /* 首部/重复斜杠 */
-			sOut[j++] = '/';
-			continue;
-		}
-		sOut[j++] = c;
+	if ( !sPath ) return false;
+	for ( size_t i = 0; sPath[i]; i++ ) {
+		if ( i >= XS_VFS_MAX_PATH_BYTES ) return false;
+		if ( sPath[i] == '/' && (!j || sOut[j - 1] == '/') ) continue;
+		sOut[j++] = sPath[i];
 	}
-	/* 逐段查 .. 与 . */
-	{
-		size_t seg = 0;
-		for ( size_t i = 0; i <= j; i++ ) {
-			if ( i == j || sOut[i] == '/' ) {
-				size_t len = i - seg;
-				if ( len == 2 && sOut[seg] == '.' && sOut[seg + 1] == '.' ) {
-					xrtFree(sOut); return NULL;
-				}
-				if ( len == 1 && sOut[seg] == '.' ) {
-					xrtFree(sOut); return NULL;
-				}
-				seg = i + 1;
-			}
-		}
-	}
-	if ( j > 0 && sOut[j - 1] == '/' ) j--;                    /* 尾斜杠去除 */
-	if ( j == 0 ) { xrtFree(sOut); return NULL; }
+	if ( j && sOut[j - 1] == '/' ) j--;
 	sOut[j] = 0;
-	if ( pLen != NULL ) *pLen = (uint32_t)j;
-	return sOut;
+	return XS_VfsArchivePathValid(sOut, j);
 }
 
 /* ------------------------------------------------------------------ */
@@ -366,6 +338,7 @@ bool XS_VfsBootstrap(void)
 		iPos = 0;
 		for ( i = 0; i < g_XS_Vfs.Header.EntryCount; i++ ) {
 			XS_VfsEntry* pE = &g_XS_Vfs.pEntries[i];
+			xrtAtomicPtrInit(&pE->pCached, NULL);
 			uint32_t uPathLen;
 			if ( iPos + 2 > (size_t)uLen ) goto fail;
 			uPathLen = XS_VfsRd16(pIndex + iPos);
@@ -460,23 +433,19 @@ uint64_t XS_VfsEntrySize(int iEntry)
 
 int XS_VfsLookup(const char* sRelPath)
 {
-	uint32_t uLen = 0;
-	char* sNorm;
+	char sNorm[XS_VFS_MAX_PATH_BYTES + 1];
 	int iLow, iHigh;
 
-	if ( !g_XS_Vfs.bActive ) return -1;
-	sNorm = XS_VfsNormalizePath(sRelPath, &uLen);
-	if ( sNorm == NULL ) return -1;
+	if ( !g_XS_Vfs.bActive || !XS_VfsNormalizePath(sRelPath, sNorm) ) return -1;
 	iLow = 0;
 	iHigh = (int)g_XS_Vfs.Header.EntryCount - 1;
 	while ( iLow <= iHigh ) {
 		int iMid = (iLow + iHigh) / 2;
 		int iCmp = strcmp(sNorm, g_XS_Vfs.pEntries[iMid].sPath);
-		if ( iCmp == 0 ) { xrtFree(sNorm); return iMid; }
+		if ( iCmp == 0 ) return iMid;
 		if ( iCmp < 0 ) iHigh = iMid - 1;
 		else iLow = iMid + 1;
 	}
-	xrtFree(sNorm);
 	return -1;
 }
 
@@ -529,9 +498,10 @@ static const unsigned char* XS_VfsEntryDataLocked(int iEntry, size_t* pSize)
 	unsigned char* pComp = NULL;
 	unsigned char* pOut = NULL;
 
-	if ( pE->pCached != NULL ) {                              /* protected by cache mutex */
+	pOut = xrtAtomicPtrLoad(&pE->pCached, XMEMORY_RELAXED);
+	if ( pOut ) {
 		*pSize = (size_t)pE->OrigSize;
-		return pE->pCached;
+		return pOut;
 	}
 	if ( !XS_U64Range(g_XS_Vfs.iCachedBytes, pE->OrigSize, XS_VFS_CACHE_BYTES_LIMIT) )
 		return NULL;
@@ -559,23 +529,36 @@ static const unsigned char* XS_VfsEntryDataLocked(int iEntry, size_t* pSize)
 		xrtFree(pOut);
 		return NULL;
 	}
-	pE->pCached = pOut;                                       /* published under cache mutex */
 	g_XS_Vfs.iCachedBytes += (size_t)pE->OrigSize;
+	xrtAtomicPtrStore(&pE->pCached, pOut, XMEMORY_RELEASE);
 	*pSize = (size_t)pE->OrigSize;
 	return pOut;
 }
 
-const unsigned char* XS_VfsEntryData(int iEntry, size_t* pSize)
+static const unsigned char* XS_VfsEntryRead(int iEntry, size_t* pSize, bool* pFull)
 {
 	const unsigned char* pResult;
 
 	if ( !g_XS_Vfs.bActive || iEntry < 0 ||
 	     (uint32_t)iEntry >= g_XS_Vfs.Header.EntryCount || pSize == NULL )
 		return NULL;
+	XS_VfsEntry* pE = &g_XS_Vfs.pEntries[iEntry];
+	pResult = xrtAtomicPtrLoad(&pE->pCached, XMEMORY_ACQUIRE);
+	if ( pResult ) {
+		*pSize = (size_t)pE->OrigSize;
+		return pResult;
+	}
 	xrtMutexLock(g_XS_Vfs.pCacheLock);
 	pResult = XS_VfsEntryDataLocked(iEntry, pSize);
+	if ( !pResult && pFull )
+		*pFull = !XS_U64Range(g_XS_Vfs.iCachedBytes, pE->OrigSize, XS_VFS_CACHE_BYTES_LIMIT);
 	xrtMutexUnlock(g_XS_Vfs.pCacheLock);
 	return pResult;
+}
+
+const unsigned char* XS_VfsEntryData(int iEntry, size_t* pSize)
+{
+	return XS_VfsEntryRead(iEntry, pSize, NULL);
 }
 
 const unsigned char* XS_VfsReadAll(const char* sRelPath, size_t* pSize)

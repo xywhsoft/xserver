@@ -489,20 +489,6 @@ def main() -> int:
             except BaseException as exc:
                 failure = exc
             finally:
-                if old_http is not None:
-                    old_http.close()
-                if old_https is not None:
-                    old_https.close()
-                if old_tcp is not None:
-                    old_tcp.close()
-                if old_tcps is not None:
-                    old_tcps.close()
-                if old_ws is not None:
-                    old_ws.close()
-                if old_wss is not None:
-                    old_wss.close()
-                if old_ws_admin is not None:
-                    old_ws_admin.close()
                 if process.poll() is None:
                     if os.name == "nt":
                         process.send_signal(signal.CTRL_BREAK_EVENT)
@@ -514,6 +500,11 @@ def main() -> int:
                     process.kill()
                     process.wait(timeout=5)
                     raise AssertionError("reload matrix server did not drain")
+                finally:
+                    # The host must initiate shutdown even when old clients stay open.
+                    for held in (old_http, old_https, old_tcp, old_tcps, old_ws, old_wss, old_ws_admin):
+                        if held is not None:
+                            held.close()
 
             if failure is not None:
                 output = log_path.read_text(encoding="utf-8", errors="replace")

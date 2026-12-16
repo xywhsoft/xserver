@@ -714,7 +714,13 @@ static bool XS_ReloadClassSupported(XS_ServerInfo* pServer, const char* sScope)
 
 static bool XS_ReloadEngineConfigCompatible(const XS_App* pCurrent, const XS_App* pFresh)
 {
+	if ( pCurrent->StreamLimit != pFresh->StreamLimit || pCurrent->WsMemoryLimit != pFresh->WsMemoryLimit ) {
+		XS_ReloadSetError(pCurrent->StreamLimit != pFresh->StreamLimit ?
+			"engine.stream_limit changed; restart required" : "engine.ws_memory_limit changed; restart required");
+		return false;
+	}
 	if ( pCurrent->EngineWorkers == pFresh->EngineWorkers ) return true;
+	XS_ReloadSetError("engine.workers changed; restart required");
 	printf("[xs] reload rejected: engine.workers is process-immutable (%u -> %u); restart required\n",
 		pCurrent->EngineWorkers, pFresh->EngineWorkers);
 	return false;
@@ -797,10 +803,9 @@ static bool XS_ReloadPrepareServer(
 		return XS_ServerDriverStartEx(pServer, bStartEndpoint, false, sErr, iErrCap);
 	}
 	if ( XS_ClassIsHttp(pServer->Class) || strcmp(pServer->Class, "ws") == 0 ) {
-		XS_VHostTable tCheck;
+		XS_ServerGeneration* pGeneration = pServer->Generation;
 
-		if ( !XS_VHostTableBuild(pServer, &tCheck, sErr, iErrCap) ) return false;
-		XS_VHostTableUnit(&tCheck);
+		if ( !XS_VHostTableBuild(pServer, &pGeneration->tVHosts, sErr, iErrCap) ) return false;
 	}
 	/* HTTP/WS 的路由单元是 host；其他协议仍只编译 DefaultHost。 */
 	iHostCount = (XS_ClassIsHttp(pServer->Class) ||
@@ -926,7 +931,6 @@ static void XS_ReloadDiscardCandidate(XS_ServerInfo* pServer)
 	XS_ReloadDiscardCandidateScripts(pServer);
 	if ( pServer->Runtime != NULL ) {
 		XS_ServerDriverStop(pServer);
-		XS_ServerDriverCloseConnections(pServer);
 	}
 	(void)XS_GcRetireServer(pServer, false);
 }
@@ -958,7 +962,6 @@ static bool XS_ReloadServerNow(XS_App* pApp, const char* sName)
 		goto Done;
 	}
 	if ( !XS_ReloadEngineConfigCompatible(pApp, &tFresh) ) {
-		XS_ReloadSetError("engine.workers changed; restart required");
 		XS_ConfigFree(&tFresh);
 		goto Done;
 	}
@@ -1128,7 +1131,9 @@ static bool XS_ReloadAllAtomicNow(XS_App* pApp)
 	XS_ServerInfo** pNextTopology = NULL;
 	XS_ServerInfo** pOldTopology = NULL;
 	XS_ReloadPlanItem* pPlan = NULL;
-	bool* pCurrentUsed = NULL;
+	enum { XS_OLD_REMOVE, XS_OLD_REPLACE, XS_OLD_HANDOFF, XS_OLD_REUSE };
+	unsigned char* pOldAction = NULL;
+	uint32 iRetiring = 0;
 	xvalue* pOldRoot = NULL;
 	uint32 iCurrent = 0;
 	uint32 iDesired = 0;
@@ -1145,7 +1150,6 @@ static bool XS_ReloadAllAtomicNow(XS_App* pApp)
 		goto Done;
 	}
 	if ( !XS_ReloadEngineConfigCompatible(pApp, &tDesired) ) {
-		XS_ReloadSetError("engine.workers changed; restart required");
 		goto Done;
 	}
 	pRevision = XS_ConfigRevisionTake(&tDesired);
@@ -1164,8 +1168,8 @@ static bool XS_ReloadAllAtomicNow(XS_App* pApp)
 		sizeof(XS_ReloadPlanItem));
 	pNextTopology = (XS_ServerInfo**)xrtCalloc(iDesired > 0 ? iDesired : 1,
 		sizeof(XS_ServerInfo*));
-	pCurrentUsed = (bool*)xrtCalloc(iCurrent > 0 ? iCurrent : 1, sizeof(bool));
-	if ( pPlan == NULL || pNextTopology == NULL || pCurrentUsed == NULL ) {
+	pOldAction = xrtCalloc(iCurrent > 0 ? iCurrent : 1, sizeof(*pOldAction));
+	if ( pPlan == NULL || pNextTopology == NULL || pOldAction == NULL ) {
 		XS_ReloadSetError("out of memory while building reload plan");
 		goto Done;
 	}
@@ -1174,20 +1178,19 @@ static bool XS_ReloadAllAtomicNow(XS_App* pApp)
 		XS_ServerInfo* pWanted = pDesired->Servers[i];
 		int32 iOld = XS_ReloadFindServerIndex(pCurrent, iCurrent, pWanted->Name);
 		XS_ServerInfo* pOld = iOld >= 0 ? pCurrent[(uint32)iOld] : NULL;
-		XS_ServerInfo* pNew;
 		bool bHandoff = false;
+		bool bCustom = strcmp(pWanted->Class, "custom") == 0;
 
 		pPlan[i].pOld = pOld;
-		if ( iOld >= 0 ) pCurrentUsed[(uint32)iOld] = true;
-		if ( strcmp(pWanted->Class, "custom") == 0 ||
-		     (pOld != NULL && strcmp(pOld->Class, "custom") == 0) ) {
-			if ( pOld != NULL && strcmp(pOld->Class, "custom") == 0 &&
-			     strcmp(pWanted->Class, "custom") == 0 &&
-			     XS_ServerConfigEquals(pOld, pWanted) ) {
-				pPlan[i].bReuse = true;
-				pNextTopology[i] = pOld;
-				continue;
-			}
+		/* 活跃服务即使配置相等也可能更换了磁盘脚本。仅复用未运行或不可热更的服务。 */
+		if ( pOld && (bCustom || (!pWanted->Enabled && !pOld->Enabled)) &&
+		     XS_ServerConfigEquals(pOld, pWanted) ) {
+			pOldAction[iOld] = XS_OLD_REUSE;
+			pPlan[i].bReuse = true;
+			pNextTopology[i] = pOld;
+			continue;
+		}
+		if ( bCustom || (pOld && strcmp(pOld->Class, "custom") == 0) ) {
 			printf("[xs] reload all rejected: custom server '%s' changed/added; restart required\n",
 				pWanted->Name);
 			XS_ReloadSetError("custom server topology/config changed; restart required");
@@ -1204,32 +1207,38 @@ static bool XS_ReloadAllAtomicNow(XS_App* pApp)
 				goto Done;
 			}
 		}
-		pNew = XS_ReloadAttachConfiguredServer(pApp, pRevision, i);
-		if ( pNew == NULL ) {
-			XS_ReloadSetError("cannot retain configured server revision");
-			goto Done;
-		}
-		pPlan[i].pNew = pNew;
 		pPlan[i].bHandoff = bHandoff;
-		pNextTopology[i] = pNew;
-		sErr[0] = '\0';
-		if ( !XS_ReloadPrepareServer(pNew, !bHandoff, sErr, sizeof(sErr)) ) {
-			printf("[xs] reload all: candidate '%s' failed: %s; active revision unchanged\n",
-				pWanted->Name, sErr);
-			XS_ReloadSetError(sErr);
-			goto Done;
-		}
+		if ( pOld ) pOldAction[iOld] = bHandoff ? XS_OLD_HANDOFF : XS_OLD_REPLACE;
 	}
 	for ( i = 0; i < iCurrent; i++ ) {
-		if ( !pCurrentUsed[i] && strcmp(pCurrent[i]->Class, "custom") == 0 ) {
+		if ( pOldAction[i] != XS_OLD_REUSE ) iRetiring++;
+		if ( pOldAction[i] == XS_OLD_REMOVE && strcmp(pCurrent[i]->Class, "custom") == 0 ) {
 			printf("[xs] reload all rejected: removing custom server '%s' requires restart\n",
 				pCurrent[i]->Name);
 			XS_ReloadSetError("removing custom server requires restart");
 			goto Done;
 		}
 	}
+	/* 先拒绝注定无法提交的批次；脚本初始化前 StageBegin 仍会复核。 */
+	if ( !XS_GenerationRetirementFits(iRetiring) ) {
+		XS_ReloadSetError("retired generation budget exceeded; old service unchanged");
+		goto Done;
+	}
 	for ( i = 0; i < iDesired; i++ ) {
 		if ( pPlan[i].bReuse ) continue;
+		XS_ServerInfo* pNew = XS_ReloadAttachConfiguredServer(pApp, pRevision, i);
+		if ( pNew == NULL ) {
+			XS_ReloadSetError("cannot retain configured server revision");
+			goto Done;
+		}
+		pPlan[i].pNew = pNextTopology[i] = pNew;
+		sErr[0] = 0;
+		if ( !XS_ReloadPrepareServer(pNew, !pPlan[i].bHandoff, sErr, sizeof(sErr)) ) {
+			printf("[xs] reload all: candidate '%s' failed: %s; active revision unchanged\n",
+				pNew->Name, sErr);
+			XS_ReloadSetError(sErr);
+			goto Done;
+		}
 		if ( pPlan[i].bHandoff ) {
 			if ( !XS_ServerDriverCanHandoff(pPlan[i].pOld, pPlan[i].pNew) ) break;
 		} else if ( !XS_ServerDriverCanActivate(pPlan[i].pNew) ) {
@@ -1240,14 +1249,7 @@ static bool XS_ReloadAllAtomicNow(XS_App* pApp)
 		XS_ReloadSetError("listener preflight failed before script staging");
 		goto Done;
 	}
-	{
-		uint32 iRetiring = 0;
-		for ( i = 0; i < iDesired; i++ )
-			if ( pPlan[i].pOld != NULL && !pPlan[i].bReuse ) iRetiring++;
-		for ( i = 0; i < iCurrent; i++ )
-			if ( !pCurrentUsed[i] ) iRetiring++;
-		if ( !XS_ReloadStageBegin(iRetiring) ) goto Done;
-	}
+	if ( !XS_ReloadStageBegin(iRetiring) ) goto Done;
 	for ( i = 0; i < iDesired; i++ ) {
 		if ( !pPlan[i].bReuse ) {
 			XS_ReloadInitializeCandidateScripts(pPlan[i].pNew, pPlan[i].pOld);
@@ -1299,16 +1301,8 @@ static bool XS_ReloadAllAtomicNow(XS_App* pApp)
 		/* 新 revision 解锁前先封住所有不再复用的旧端点。
 		 * 后续 Stop 只做异步 Close，不再存在旧代新接入窗口。 */
 		for ( i = 0; i < iCurrent; i++ ) {
-			bool bListenerReused = false;
-
-			for ( j = 0; j < iDesired; j++ ) {
-				if ( pPlan[j].pOld == pCurrent[i] &&
-				     (pPlan[j].bReuse || pPlan[j].bHandoff) ) {
-					bListenerReused = true;
-					break;
-				}
-			}
-			if ( !bListenerReused ) XS_ServerDriverDeactivate(pCurrent[i]);
+			if ( pOldAction[i] != XS_OLD_REUSE && pOldAction[i] != XS_OLD_HANDOFF )
+				XS_ServerDriverDeactivate(pCurrent[i]);
 		}
 		pOldTopology = pApp->Servers;
 		pApp->Servers = pNextTopology;
@@ -1337,15 +1331,7 @@ static bool XS_ReloadAllAtomicNow(XS_App* pApp)
 
 	/* 拓扑已切到完整新 revision；旧 listener 此后只停止接入，连接自然排空。 */
 	for ( i = 0; i < iCurrent; i++ ) {
-		bool bReused = false;
-
-		for ( j = 0; j < iDesired; j++ ) {
-			if ( pPlan[j].bReuse && pPlan[j].pOld == pCurrent[i] ) {
-				bReused = true;
-				break;
-			}
-		}
-		if ( !bReused ) {
+		if ( pOldAction[i] != XS_OLD_REUSE ) {
 			XS_ServerDriverStop(pCurrent[i]);
 			(void)XS_GcRetireServer(pCurrent[i], pCurrent[i]->ConfigOwner == NULL);
 		}
@@ -1367,7 +1353,7 @@ Done:
 	xrtFree(pCurrent);
 	xrtFree(pNextTopology);
 	xrtFree(pOldTopology);
-	xrtFree(pCurrentUsed);
+	xrtFree(pOldAction);
 	xrtFree(pPlan);
 	XS_ConfigFree(&tDesired);
 	XS_ConfigRevisionRelease(pRevision); /* 撤销本次 reconcile 的构建引用 */

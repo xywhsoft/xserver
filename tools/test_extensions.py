@@ -48,7 +48,8 @@ class SiteVfsFormatTests(unittest.TestCase):
     def test_http_layer_has_vfs_fallback(self):
         http = (ROOT / "src/protocol/http.h").read_text(encoding="utf-8")
         self.assertIn("XS_HttpVfsServe", http)
-        self.assertIn("XS_HttpSendMemoryData", http)
+        self.assertIn("XS_HttpSendFileData", http)
+        self.assertIn("xrtNetStreamSendRef", http)
         self.assertIn("pSendMem", http)
 
     def test_tls_reads_via_appfile(self):

@@ -13,13 +13,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-HTTP_SOURCE = r'''
-#include <xsbase.h>
-XS_RequestResult RequestProc(XS_HttpReq* req) {
-    const char* reply="HTTP/1.1 200 OK\r\nContent-Length:2\r\n\r\nOK";
-    return xrtNetStreamSend(req->tcp,reply,strlen(reply))==XNET_RESULT_OK?XS_OK:XS_FALLBACK;
-}
-'''
+from lifecycle_reload_test import submit_reload, wait_reload
 WS_SOURCE = r'''
 #include <xsbase.h>
 void WsBinary(XS_HostInfo* host,xwsstream* ws,xbytesview data) {
@@ -80,11 +74,11 @@ def main():
     exe = args.exe.resolve()
     with tempfile.TemporaryDirectory(prefix='xs-host-budgets-') as raw:
         site = Path(raw)
-        (site/'http.c').write_text(HTTP_SOURCE, encoding='utf-8')
+        (site/'http.c').write_bytes((ROOT/'release/script/http_main.c').read_bytes())
         (site/'ws.c').write_text(WS_SOURCE, encoding='utf-8')
         http_port, ws_port = free_port(), free_port()
         while http_port == ws_port: ws_port = free_port()
-        config = {'engine': {'workers': 2}, 'services': [
+        config = {'engine': {'workers': 2, 'stream_limit': 2, 'ws_memory_limit': 1024}, 'services': [
             {'class':'http','name':'http','ip':'127.0.0.1','port':http_port,
              'connection_limit':1,'devfile':'http.c'},
             {'class':'ws','name':'ws','ip':'127.0.0.1','port':ws_port,
@@ -99,9 +93,9 @@ def main():
                 while True:
                     held = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
                     try:
-                        held.request('GET', '/')
+                        held.request('GET', '/text')
                         response = held.getresponse()
-                        assert response.status == 200 and response.read() == b'OK'
+                        assert response.status == 200 and response.read() == b'xs3 http ok'
                         break
                     except OSError:
                         held.close()
@@ -119,9 +113,9 @@ def main():
                 while True:
                     recovered = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
                     try:
-                        recovered.request('GET', '/')
+                        recovered.request('GET', '/text')
                         response = recovered.getresponse()
-                        assert response.read() == b'OK'
+                        assert response.read() == b'xs3 http ok'
                         break
                     except (OSError, http.client.HTTPException):
                         if time.monotonic() >= deadline: raise
@@ -134,16 +128,34 @@ def main():
                     send_frame(first, 2, b'a'*800, final=False)
                     send_frame(first, 9, b'barrier')
                     assert receive_frame(first) == (10, b'barrier')
+                    # Two live WS streams must also exhaust HTTP admission.
                     second = sockets.enter_context(connect_ws(ws_port))
+                    with socket.create_connection(('127.0.0.1', http_port), timeout=3) as refused:
+                        try:
+                            refused.sendall(b'GET /text HTTP/1.1\r\nHost: localhost\r\n\r\n')
+                            assert refused.recv(1024) == b'', 'process stream limit ignored'
+                        except ConnectionError: pass
                     send_frame(second, 2, b'b'*800)
                     opcode, payload = receive_frame(second)
                     assert opcode == 8 and struct.unpack('!H', payload[:2])[0] == 1013, (opcode, payload)
+                    second.close()
+                    # A draining generation still owns the fragmented message.
+                    result = wait_reload(http_port, submit_reload(http_port, '/reload-all'))
+                    assert result['status'] == 'succeeded', result
+                    with connect_ws(ws_port) as fresh:
+                        send_frame(fresh, 2, b'b'*800)
+                        opcode, payload = receive_frame(fresh)
+                        assert opcode == 8 and struct.unpack('!H', payload[:2])[0] == 1013
                     first.close()
                     time.sleep(.15)
                     third = sockets.enter_context(connect_ws(ws_port))
                     send_frame(third, 2, b'c'*800)
                     assert receive_frame(third) == (2, b'c'*800)
-                print('PASS WS service memory budget closes with 1013 and releases reservations')
+                print('PASS shared stream and WS memory limits across protocols and reloads')
+                config['engine']['stream_limit'] = 3
+                path.write_text(json.dumps(config), encoding='utf-8')
+                result = wait_reload(http_port, submit_reload(http_port, '/reload-all'))
+                assert result['status'] == 'failed', result
             except BaseException:
                 log.flush(); log.seek(0); print(log.read())
                 raise

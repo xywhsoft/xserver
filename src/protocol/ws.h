@@ -30,30 +30,18 @@ typedef struct XS_WsRuntime {
 	bool			bTls;
 	XS_ListenerSlot*	pListenerSlot;
 	XS_TlsTable		tTls;
-	XS_VHostTable		tVHosts;
 	xhttp1limits		tLimits;
 	size_t			iReceiveLimit;	/* 握手期线路硬边界，防止 ReadLimit 满后永久 MORE */
 	str			sProtocol;	/* ws_protocol 旋钮（可空） */
 	uint64			iMessageLimit;	/* effective limit shared with the native stream */
 	XS_ByteBudget		tMessageBudget;
-	uint64			iIdleMs;	/* 0 = 显式关闭；缺省 XS_IDLE_TIMEOUT_DEFAULT_MS */
-	XS_GenerationTimer	tSweepTimer;
-	struct XS_WsConn*	pConns;		/* 活动连接链（停机批量收口） */
-	uint32			iConnCount;
-	xmutex*			pConnLock;
+	XS_ConnRegistry		tRegistry;
 	XS_ServerGeneration*	pGeneration;
-	xatomic32		tStopping;
 } XS_WsRuntime;
 
 typedef struct XS_WsConn {
-	struct XS_WsConn*	pNext;
-	volatile int32		iReferences;	/* 连接所有权 1 + 正在执行的协议回调 */
+	XS_ConnRecord		tReg;	/* 首成员，供注册表关闭回调使用 */
 	XS_WsRuntime*		pRuntime;
-	XS_HostInfo*		pHost;
-	XS_ServerGeneration*	pGeneration;
-	XS_ScriptRuntime*	pScript;
-	xnetstream*		pTcp;
-	xtlsstream*		pTls;
 	xwsstream*		pWs;
 	/* 握手期请求头 */
 	xhttp1head		tHead;
@@ -63,58 +51,43 @@ typedef struct XS_WsConn {
 	size_t			iMsgSize;
 	size_t			iMsgCap;
 	uint8			iMsgOpcode;
-	xatomic64		tLastActive;	/* xrtNow() 毫秒 */
 	bool			bUpgradeStarted;
 	bool			bHandshakeDone;
 	bool			bMessageFailed;
 } XS_WsConn;
 
-static void XS_WsTouch(XS_WsConn* pConn)
+static void XS_WsAbort(XS_ConnRecord* pRecord)
 {
-	if ( pConn != NULL ) {
-		xrtAtomic64Store(&pConn->tLastActive, (uint64)xrtNow(), XMEMORY_RELAXED);
-	}
-}
-
-static bool XS_WsListAdd(XS_WsRuntime* pRuntime, XS_WsConn* pConn)
-{
-	bool bAdded = false;
-
-	xrtMutexLock(pRuntime->pConnLock);
-	if ( xrtAtomic32Load(&pRuntime->tStopping, XMEMORY_ACQUIRE) == 0 ) {
-		pConn->pNext = pRuntime->pConns;
-		pRuntime->pConns = pConn;
-		pRuntime->iConnCount++;
-		bAdded = true;
-	}
-	xrtMutexUnlock(pRuntime->pConnLock);
-	return bAdded;
-}
-
-static void XS_WsListRemove(XS_WsRuntime* pRuntime, XS_WsConn* pConn)
-{
-	XS_WsConn** ppLink;
-
-	xrtMutexLock(pRuntime->pConnLock);
-	for ( ppLink = &pRuntime->pConns; *ppLink != NULL; ppLink = &(*ppLink)->pNext ) {
-		if ( *ppLink == pConn ) {
-			*ppLink = pConn->pNext;
-			pRuntime->iConnCount--;
-			break;
-		}
-	}
-	xrtMutexUnlock(pRuntime->pConnLock);
+	XS_WsConn* pConn = (XS_WsConn*)pRecord;
+	if ( pConn->pWs != NULL ) (void)xrtWsStreamAbort(pConn->pWs);
+	else if ( pRecord->pTls != NULL ) (void)xrtTlsStreamAbort(pRecord->pTls);
+	else if ( pRecord->pTcp != NULL ) (void)xrtNetStreamAbort(pRecord->pTcp);
 }
 
 static bool XS_WsConnRetain(XS_WsConn* pConn)
 {
-	return pConn != NULL && xrtRefRetain(&pConn->iReferences) > 0;
+	return pConn != NULL && xrtRefRetain(&pConn->tReg.iReferences) > 0;
+}
+
+static bool XS_WsReserve(XS_WsRuntime* pRuntime, size_t iBytes)
+{
+	if ( !XS_ByteBudgetReserve(&pRuntime->tMessageBudget, iBytes) ) return false;
+	if ( !g_XS_WsBudget.Limit || XS_ByteBudgetReserve(&g_XS_WsBudget, iBytes) ) return true;
+	(void)XS_ByteBudgetRelease(&pRuntime->tMessageBudget, iBytes);
+	return false;
+}
+
+static void XS_WsRelease(XS_WsRuntime* pRuntime, size_t iBytes)
+{
+	(void)XS_ByteBudgetRelease(&pRuntime->tMessageBudget, iBytes);
+	if ( g_XS_WsBudget.Limit ) (void)XS_ByteBudgetRelease(&g_XS_WsBudget, iBytes);
 }
 
 static void XS_WsMessageFree(XS_WsConn* pConn)
 {
+	if ( !pConn->iMsgCap ) return;
 	xrtFree(pConn->pMsg);
-	(void)XS_ByteBudgetRelease(&pConn->pRuntime->tMessageBudget, pConn->iMsgCap);
+	XS_WsRelease(pConn->pRuntime, pConn->iMsgCap);
 	pConn->pMsg = NULL;
 	pConn->iMsgCap = 0;
 	pConn->iMsgSize = 0;
@@ -122,16 +95,9 @@ static void XS_WsMessageFree(XS_WsConn* pConn)
 
 static void XS_WsConnRelease(XS_WsConn* pConn)
 {
-	XS_ScriptRuntime* pScript;
-	XS_ServerGeneration* pGeneration;
-
-	if ( pConn == NULL || xrtRefRelease(&pConn->iReferences) != 0 ) return;
-	pScript = pConn->pScript;
-	pGeneration = pConn->pGeneration;
+	if ( !pConn || xrtRefRelease(&pConn->tReg.iReferences) != 0 ) return;
 	XS_WsMessageFree(pConn);
-	xrtFree(pConn);
-	XS_ScriptRelease(pScript);
-	XS_GenerationConnectionRelease(pGeneration);
+	XS_StreamFree(&pConn->tReg);
 }
 
 static bool XS_WsNetCallbackEnter(XS_WsConn* pConn, xnetstream* pStream)
@@ -184,11 +150,11 @@ static bool XS_WsSendRaw(XS_WsConn* pConn, const void* pData, size_t iSize)
 {
 	size_t iWritten = 0;
 
-	if ( pConn->pTls != NULL ) {
-		return xrtTlsStreamSend(pConn->pTls, pData, iSize, &iWritten) == XTLS_OK &&
+	if ( pConn->tReg.pTls != NULL ) {
+		return xrtTlsStreamSend(pConn->tReg.pTls, pData, iSize, &iWritten) == XTLS_OK &&
 		       iWritten == iSize;
 	}
-	return xrtNetStreamSend(pConn->pTcp, pData, iSize) == XNET_RESULT_OK;
+	return xrtNetStreamSend(pConn->tReg.pTcp, pData, iSize) == XNET_RESULT_OK;
 }
 
 static void XS_WsReject(XS_WsConn* pConn, uint16 iStatus)
@@ -205,27 +171,27 @@ static void XS_WsReject(XS_WsConn* pConn, uint16 iStatus)
 		arrFields, 1, arrHead, sizeof(arrHead), &iSize) ) {
 		(void)XS_WsSendRaw(pConn, arrHead, iSize);
 	}
-	if ( pConn->pTls != NULL ) {
-		(void)xrtTlsStreamClose(pConn->pTls);
+	if ( pConn->tReg.pTls != NULL ) {
+		(void)xrtTlsStreamClose(pConn->tReg.pTls);
 	} else {
-		(void)xrtNetStreamClose(pConn->pTcp);
+		(void)xrtNetStreamClose(pConn->tReg.pTcp);
 	}
 }
 
 static size_t XS_WsHandshakeAvailable(XS_WsConn* pConn)
 {
-	const xnetbuf* pBuffer = pConn->pTls != NULL ?
-		xrtTlsStreamBuffer(pConn->pTls) : xrtNetStreamBuffer(pConn->pTcp);
+	const xnetbuf* pBuffer = pConn->tReg.pTls != NULL ?
+		xrtTlsStreamBuffer(pConn->tReg.pTls) : xrtNetStreamBuffer(pConn->tReg.pTcp);
 
 	return pBuffer != NULL ? xrtNetBufSize(pBuffer) : 0;
 }
 
 static bool XS_WsConsumeHandshake(XS_WsConn* pConn)
 {
-	if ( pConn->pTls != NULL ) {
-		return xrtTlsStreamConsume(pConn->pTls, pConn->tHead.Bytes);
+	if ( pConn->tReg.pTls != NULL ) {
+		return xrtTlsStreamConsume(pConn->tReg.pTls, pConn->tHead.Bytes);
 	}
-	return xrtNetStreamConsume(pConn->pTcp, pConn->tHead.Bytes) ==
+	return xrtNetStreamConsume(pConn->tReg.pTcp, pConn->tHead.Bytes) ==
 		pConn->tHead.Bytes;
 }
 
@@ -256,7 +222,7 @@ static bool XS_WsUpgrade(XS_WsConn* pConn)
 		XS_WsReject(pConn, 400);
 		return false;
 	}
-	eRoute = XS_VHostRouteHead(&pRuntime->tVHosts, &pConn->tHead, true, &pHost);
+	eRoute = XS_VHostRouteHead(&pRuntime->pGeneration->tVHosts, &pConn->tHead, true, &pHost, NULL, NULL);
 	if ( eRoute != XS_VHOST_FOUND ) {
 		XS_WsReject(pConn, eRoute == XS_VHOST_BAD_REQUEST ? 400 : 404);
 		return false;
@@ -269,8 +235,8 @@ static bool XS_WsUpgrade(XS_WsConn* pConn)
 		return false;
 	}
 	/* upgrade 是 WS 连接的唯一路由点；此后 host+脚本一直固定到 Close。 */
-	pConn->pHost = pHost;
-	pConn->pScript = pScript;
+	pConn->tReg.pHost = pHost;
+	pConn->tReg.pScript = pScript;
 	if ( !xrtWsUpgradeResponseFields(xrtStrViewN(tUpgrade.Accept, strlen(tUpgrade.Accept)),
 		tUpgrade.Protocol, xrtStrViewN(tUpgrade.Extensions, tUpgrade.ExtensionSize),
 		arrFields, 4, &iCount) ||
@@ -294,21 +260,21 @@ static bool XS_WsUpgrade(XS_WsConn* pConn)
 		XS_WsReject(pConn, 500);
 		return false;
 	}
-	if ( pConn->pTls != NULL ) {
-		pWs = xrtWsStreamAttachTls(pConn->pTls, 0,
+	if ( pConn->tReg.pTls != NULL ) {
+		pWs = xrtWsStreamAttachTls(pConn->tReg.pTls, 0,
 			&tStreamCfg, &g_XS_WsStreamEvents, pConn);
 	} else {
-		pWs = xrtWsStreamAttach(pConn->pTcp, 0,
+		pWs = xrtWsStreamAttach(pConn->tReg.pTcp, 0,
 			&tStreamCfg, &g_XS_WsStreamEvents, pConn);
 	}
 	if ( pWs == NULL ) {
 		XS_WsReject(pConn, 500);
 		return false;
 	}
-	xrtMutexLock(pRuntime->pConnLock);
+	xrtMutexLock(pRuntime->tRegistry.pLock);
 	pConn->pWs = pWs;
 	pConn->bHandshakeDone = true;
-	xrtMutexUnlock(pRuntime->pConnLock);
+	xrtMutexUnlock(pRuntime->tRegistry.pLock);
 	pWsGuard = xrtWsStreamRef(pWs);
 	if ( pWsGuard == NULL ) {
 		(void)xrtWsStreamAbort(pWs);
@@ -321,12 +287,12 @@ static bool XS_WsUpgrade(XS_WsConn* pConn)
 		return false;
 	}
 	{
-		XS_ScriptRuntime* pScript = pConn->pScript;
+		XS_ScriptRuntime* pScript = pConn->tReg.pScript;
 
 		if ( pScript != NULL && pScript->procWsOpen != NULL ) {
 			XS_ScriptRuntime* pPrevious = XS_ScriptEnter(pScript);
 
-			pScript->procWsOpen(pConn->pHost, pWs);
+			pScript->procWsOpen(pConn->tReg.pHost, pWs);
 			XS_ScriptLeave(pPrevious);
 		}
 	}
@@ -345,11 +311,11 @@ static void XS_WsOnRead(xnetstream* pStream, xnetbuf* pBuffer, ptr pData)
 
 	(void)pBuffer;
 	if ( !XS_WsNetCallbackEnter(pConn, pStream) ) return;
-	XS_WsTouch(pConn);
+	XS_RegistryTouch(&pConn->tReg);
 	if ( pConn->bHandshakeDone || pConn->bUpgradeStarted ) {
 		goto Done;		/* 已移交 WS 层，不该再收到 */
 	}
-	switch ( xrtHttp1RequestParseBuffer((xnetbuf*)xrtNetStreamBuffer(pConn->pTcp),
+	switch ( xrtHttp1RequestParseBuffer((xnetbuf*)xrtNetStreamBuffer(pConn->tReg.pTcp),
 		&pConn->tHead, &pConn->pRuntime->tLimits, &tErr) ) {
 	case XHTTP1_MORE:
 		if ( XS_WsHandshakeAvailable(pConn) >= pConn->pRuntime->iReceiveLimit ) {
@@ -384,7 +350,7 @@ static void XS_WsOnClose(xnetstream* pStream, xnetresult iResult, const xerror* 
 
 	(void)iResult; (void)pError;
 	if ( !pConn->bHandshakeDone ) {
-		XS_WsListRemove(pConn->pRuntime, pConn);
+		XS_RegistryRemove(pConn->tReg.pRegistry, &pConn->tReg);
 		xrtNetStreamDestroy(pStream);
 		XS_WsConnRelease(pConn);
 	}
@@ -402,11 +368,11 @@ static void XS_WsTlsOnRead(xtlsstream* pStream, const xnetbuf* pBuffer, ptr pDat
 
 	(void)pBuffer;
 	if ( !XS_WsTlsCallbackEnter(pConn, pStream) ) return;
-	XS_WsTouch(pConn);
+	XS_RegistryTouch(&pConn->tReg);
 	if ( pConn->bHandshakeDone || pConn->bUpgradeStarted ) {
 		goto Done;
 	}
-	switch ( xrtHttp1RequestParseTls(pConn->pTls, &pConn->tHead, &pConn->pRuntime->tLimits, &tErr) ) {
+	switch ( xrtHttp1RequestParseTls(pConn->tReg.pTls, &pConn->tHead, &pConn->pRuntime->tLimits, &tErr) ) {
 	case XHTTP1_MORE:
 		if ( XS_WsHandshakeAvailable(pConn) >= pConn->pRuntime->iReceiveLimit ) {
 			XS_WsReject(pConn, 431);
@@ -440,7 +406,7 @@ static void XS_WsTlsOnClose(xtlsstream* pStream, xnetresult iResult, const xerro
 
 	(void)iResult; (void)pError;
 	if ( !pConn->bHandshakeDone ) {
-		XS_WsListRemove(pConn->pRuntime, pConn);
+		XS_RegistryRemove(pConn->tReg.pRegistry, &pConn->tReg);
 		xrtTlsStreamDestroy(pStream);
 		XS_WsConnRelease(pConn);
 	}
@@ -459,7 +425,7 @@ static void XS_WsOnMessageBegin(xwsstream* pStream, const xwsmessageinfo* pInfo,
 	XS_WsConn* pConn = (XS_WsConn*)pData;
 
 	if ( !XS_WsStreamCallbackEnter(pConn, pStream) ) return;
-	XS_WsTouch(pConn);
+	XS_RegistryTouch(&pConn->tReg);
 	pConn->iMsgSize = 0;
 	pConn->iMsgOpcode = pInfo->Opcode;
 	pConn->bMessageFailed = false;
@@ -474,7 +440,7 @@ static void XS_WsOnMessageData(xwsstream* pStream, xbytesview Data, ptr pData)
 
 	if ( !XS_WsStreamCallbackEnter(pConn, pStream) ) return;
 	iLimit = pConn->pRuntime->iMessageLimit;
-	XS_WsTouch(pConn);
+	XS_RegistryTouch(&pConn->tReg);
 	if ( pConn->bMessageFailed ) goto Done;
 	if ( Data.Size > SIZE_MAX - pConn->iMsgSize ) {
 		pConn->bMessageFailed = true;
@@ -503,14 +469,14 @@ static void XS_WsOnMessageData(xwsstream* pStream, xbytesview Data, ptr pData)
 		}
 		if ( (uint64)iNewCap > iLimit ) iNewCap = (size_t)iLimit;
 		size_t iReservation = iNewCap - pConn->iMsgCap;
-		if ( !XS_ByteBudgetReserve(&pConn->pRuntime->tMessageBudget, iReservation) ) {
+		if ( !XS_WsReserve(pConn->pRuntime, iReservation) ) {
 			pConn->bMessageFailed = true;
 			(void)xrtWsStreamClose(pStream, 1013, XRT_STR_LITERAL("message memory budget"));
 			goto Done;
 		}
 		pNew = (unsigned char*)xrtRealloc(pConn->pMsg, iNewCap);
 		if ( pNew == NULL ) {
-			(void)XS_ByteBudgetRelease(&pConn->pRuntime->tMessageBudget, iReservation);
+			XS_WsRelease(pConn->pRuntime, iReservation);
 			pConn->bMessageFailed = true;
 			(void)xrtWsStreamClose(pStream, 1011, XRT_STR_LITERAL("oom"));
 			goto Done;
@@ -530,20 +496,20 @@ static void XS_WsOnMessageEnd(xwsstream* pStream, ptr pData)
 	XS_ScriptRuntime* pScript;
 
 	if ( !XS_WsStreamCallbackEnter(pConn, pStream) ) return;
-	pScript = pConn->pScript;
-	XS_WsTouch(pConn);
+	pScript = pConn->tReg.pScript;
+	XS_RegistryTouch(&pConn->tReg);
 	if ( !pConn->bMessageFailed && pScript != NULL ) {
 		XS_ScriptRuntime* pPrevious = XS_ScriptEnter(pScript);
 
 		if ( pConn->iMsgOpcode == XWS_OPCODE_TEXT && pScript->procWsText != NULL ) {
-			pScript->procWsText(pConn->pHost, pStream,
+			pScript->procWsText(pConn->tReg.pHost, pStream,
 				xrtStrViewN((cstr)pConn->pMsg, pConn->iMsgSize));
 		} else if ( pConn->iMsgOpcode == XWS_OPCODE_BINARY && pScript->procWsBinary != NULL ) {
 			xbytesview tData;
 
 			tData.Data = pConn->pMsg;
 			tData.Size = pConn->iMsgSize;
-			pScript->procWsBinary(pConn->pHost, pStream, tData);
+			pScript->procWsBinary(pConn->tReg.pHost, pStream, tData);
 		}
 		XS_ScriptLeave(pPrevious);
 	}
@@ -561,12 +527,12 @@ static void XS_WsOnPing(xwsstream* pStream, xbytesview Payload, ptr pData)
 	XS_ScriptRuntime* pScript;
 
 	if ( !XS_WsStreamCallbackEnter(pConn, pStream) ) return;
-	pScript = pConn->pScript;
-	XS_WsTouch(pConn);
+	pScript = pConn->tReg.pScript;
+	XS_RegistryTouch(&pConn->tReg);
 	if ( pScript != NULL && pScript->procWsPing != NULL ) {
 		XS_ScriptRuntime* pPrevious = XS_ScriptEnter(pScript);
 
-		pScript->procWsPing(pConn->pHost, pStream, Payload);
+		pScript->procWsPing(pConn->tReg.pHost, pStream, Payload);
 		XS_ScriptLeave(pPrevious);
 	}
 	XS_WsStreamCallbackLeave(pConn, pStream);
@@ -578,12 +544,12 @@ static void XS_WsOnPong(xwsstream* pStream, xbytesview Payload, ptr pData)
 	XS_ScriptRuntime* pScript;
 
 	if ( !XS_WsStreamCallbackEnter(pConn, pStream) ) return;
-	pScript = pConn->pScript;
-	XS_WsTouch(pConn);
+	pScript = pConn->tReg.pScript;
+	XS_RegistryTouch(&pConn->tReg);
 	if ( pScript != NULL && pScript->procWsPong != NULL ) {
 		XS_ScriptRuntime* pPrevious = XS_ScriptEnter(pScript);
 
-		pScript->procWsPong(pConn->pHost, pStream, Payload);
+		pScript->procWsPong(pConn->tReg.pHost, pStream, Payload);
 		XS_ScriptLeave(pPrevious);
 	}
 	XS_WsStreamCallbackLeave(pConn, pStream);
@@ -592,7 +558,7 @@ static void XS_WsOnPong(xwsstream* pStream, xbytesview Payload, ptr pData)
 static void XS_WsOnWsClose(xwsstream* pStream, const xwsstreamclose* pClose, ptr pData)
 {
 	XS_WsConn* pConn = (XS_WsConn*)pData;
-	XS_ScriptRuntime* pScript = pConn->pScript;
+	XS_ScriptRuntime* pScript = pConn->tReg.pScript;
 
 	if ( pScript != NULL && pScript->procWsClose != NULL ) {
 		uint16 iCode = 0;
@@ -604,11 +570,11 @@ static void XS_WsOnWsClose(xwsstream* pStream, const xwsstreamclose* pClose, ptr
 			tReason = pClose->Reason;
 		}
 		pPrevious = XS_ScriptEnter(pScript);
-		pScript->procWsClose(pConn->pHost, pStream, iCode, tReason);
+		pScript->procWsClose(pConn->tReg.pHost, pStream, iCode, tReason);
 		XS_ScriptLeave(pPrevious);
 	}
 	/* 先出活动表，避免 idle/停机线程对已经 Destroy 的 WS 句柄再次 Abort。 */
-	XS_WsListRemove(pConn->pRuntime, pConn);
+	XS_RegistryRemove(pConn->tReg.pRegistry, &pConn->tReg);
 	xrtWsStreamDestroy(pStream);	/* 附带关闭并回收底层传输 */
 	XS_WsConnRelease(pConn);
 }
@@ -630,165 +596,40 @@ static const xwsstreamevents g_XS_WsStreamEvents = {
  * 接入 shim
  * ============================================================ */
 
-static bool XS_WsOnAccept(xnetlistener* pListener, xnetstream* pStream, ptr pData)
+static bool XS_WsAccept(XS_ListenerSlot* pSlot, xnetstream* pTcp, xtlsstream* pTls)
 {
-	XS_ListenerSlot* pSlot = (XS_ListenerSlot*)pData;
-	XS_WsRuntime* pRuntime = NULL;
-	XS_ServerGeneration* pGeneration = NULL;
-	XS_WsConn* pConn = (XS_WsConn*)xrtCalloc(1, sizeof(XS_WsConn));
-
-	(void)pListener;
-	if ( pConn == NULL ) return false;
-	pConn->iReferences = 1;
-	if ( !XS_ListenerSlotAcquireConnection(pSlot, 0, (void**)&pRuntime, &pGeneration) ) {
-		XS_WsConnRelease(pConn);
-		return false;
-	}
-	pConn->pGeneration = pGeneration;
-	if ( xrtAtomic32Load(&pRuntime->tStopping, XMEMORY_ACQUIRE) != 0 ) {
-		XS_WsConnRelease(pConn);
-		return false;
-	}
-	pConn->pRuntime = pRuntime;
-	pConn->pTcp = pStream;
-	xrtAtomic64Init(&pConn->tLastActive, (uint64)xrtNow());
-	xrtHttp1HeadInit(&pConn->tHead, pConn->arrFields, XS_WS_MAX_FIELDS);
-	if ( !XS_WsListAdd(pRuntime, pConn) ) {
-		XS_WsConnRelease(pConn);
-		return false;
-	}
-	if ( !xrtNetStreamSetData(pStream, pConn) ) {
-		XS_WsListRemove(pRuntime, pConn);
-		XS_WsConnRelease(pConn);
+	void* runtime;
+	XS_WsConn* r = XS_StreamNew(pSlot, pTcp, pTls, sizeof(*r), &runtime);
+	if ( !r ) return false;
+	XS_WsRuntime* pRuntime = runtime;
+	r->pRuntime = pRuntime;
+	xrtHttp1HeadInit(&r->tHead, r->arrFields, XS_WS_MAX_FIELDS);
+	if ( !XS_StreamBind(&pRuntime->tRegistry, &r->tReg, &g_XS_WsTlsTransportEvents) ) {
+		XS_WsConnRelease(r);
 		return false;
 	}
 	return true;
 }
 
-static void XS_WsOnListenerClose(xnetlistener* pListener, ptr pData)
+static bool XS_WsOnAccept(xnetlistener* pListener, xnetstream* pStream, ptr pData)
 {
-	XS_ListenerSlot* pSlot = (XS_ListenerSlot*)pData;
-
-	XS_ListenerSlotResourceClose(pSlot, XS_LISTENER_RESOURCE_PLAIN);
-	xrtNetListenerDestroy(pListener);
+	(void)pListener;
+	return XS_WsAccept(pData, pStream, NULL);
 }
 
 static const xnetlistenerevents g_XS_WsListenerEvents = {
-	XS_WsOnAccept, NULL, XS_WsOnListenerClose
+	XS_WsOnAccept, NULL, XS_TcpOnListenerClose
 };
 
 static bool XS_WsTlsOnAccept(xtlslistener* pListener, xtlsstream* pStream, ptr pData)
 {
-	XS_ListenerSlot* pSlot = (XS_ListenerSlot*)pData;
-	XS_WsRuntime* pRuntime = NULL;
-	XS_ServerGeneration* pGeneration = NULL;
-	XS_WsConn* pConn = (XS_WsConn*)xrtCalloc(1, sizeof(XS_WsConn));
-
 	(void)pListener;
-	if ( pConn == NULL ) return false;
-	pConn->iReferences = 1;
-	if ( !XS_TlsAcquireConnection(pSlot, pStream, (void**)&pRuntime, &pGeneration) ) {
-		XS_WsConnRelease(pConn);
-		return false;
-	}
-	pConn->pGeneration = pGeneration;
-	if ( xrtAtomic32Load(&pRuntime->tStopping, XMEMORY_ACQUIRE) != 0 ) {
-		XS_WsConnRelease(pConn);
-		return false;
-	}
-	pConn->pRuntime = pRuntime;
-	pConn->pTls = pStream;
-	xrtAtomic64Init(&pConn->tLastActive, (uint64)xrtNow());
-	xrtHttp1HeadInit(&pConn->tHead, pConn->arrFields, XS_WS_MAX_FIELDS);
-	if ( !XS_WsListAdd(pRuntime, pConn) ) {
-		XS_WsConnRelease(pConn);
-		return false;
-	}
-	if ( !xrtTlsStreamSetEvents(pStream, &g_XS_WsTlsTransportEvents, pConn) ) {
-		XS_WsListRemove(pRuntime, pConn);
-		XS_WsConnRelease(pConn);
-		return false;
-	}
-	return true;
-}
-
-static void XS_WsTlsOnListenerClose(xtlslistener* pListener, ptr pData)
-{
-	XS_ListenerSlot* pSlot = (XS_ListenerSlot*)pData;
-
-	XS_ListenerSlotResourceClose(pSlot, XS_LISTENER_RESOURCE_TLS);
-	xrtTlsListenerDestroy(pListener);
+	return XS_WsAccept(pData, NULL, pStream);
 }
 
 static const xtlslistenerevents g_XS_WsTlsListenerEvents = {
-	XS_WsTlsOnAccept, XS_TlsHandshakeError, NULL, XS_WsTlsOnListenerClose
+	XS_WsTlsOnAccept, XS_TlsHandshakeError, NULL, XS_TlsOnListenerClose
 };
-
-/* ============================================================
- * idle 扫描
- * ============================================================ */
-
-static uint32 XS_WsSweepIdle(XS_WsRuntime* pRuntime)
-{
-	XS_WsConn* pConn;
-	int64 tNow = xrtNow();
-	uint32 iStale = 0;
-
-	if ( pRuntime == NULL || pRuntime->iIdleMs == 0 ) return 0;
-	xrtMutexLock(pRuntime->pConnLock);
-	for ( pConn = pRuntime->pConns; pConn != NULL; pConn = pConn->pNext ) {
-		int64 tLast = (int64)xrtAtomic64Load(&pConn->tLastActive, XMEMORY_RELAXED);
-		uint64 iElapsedMs = tNow > tLast ? (uint64)(tNow - tLast) : 0;
-
-		if ( iElapsedMs <= pRuntime->iIdleMs ) continue;
-		iStale++;
-		if ( pConn->pWs != NULL ) {
-			(void)xrtWsStreamAbort(pConn->pWs);
-		} else if ( pConn->pTls != NULL ) {
-			(void)xrtTlsStreamAbort(pConn->pTls);
-		} else if ( pConn->pTcp != NULL ) {
-			(void)xrtNetStreamAbort(pConn->pTcp);
-		}
-	}
-	xrtMutexUnlock(pRuntime->pConnLock);
-	return iStale;
-}
-
-static void XS_WsSweepProc(xnetworker* pWorker, uint64 iId, xnetresult iResult, ptr pData)
-{
-	XS_WsRuntime* pRuntime = (XS_WsRuntime*)pData;
-	XS_ServerGeneration* pGeneration = XS_GenerationTimerFinish(&pRuntime->tSweepTimer);
-
-	(void)pWorker; (void)iId;
-	if ( pGeneration == NULL ) return;
-	if ( iResult == XNET_RESULT_OK &&
-	     xrtAtomic32Load(&pRuntime->tStopping, XMEMORY_ACQUIRE) == 0 ) {
-		uint64 iInterval = pRuntime->iIdleMs / 2u;
-
-		(void)XS_WsSweepIdle(pRuntime);
-		if ( iInterval > 1000 ) iInterval = 1000;
-		if ( iInterval < 10 ) iInterval = 10;
-		if ( XS_GenerationTimerSchedule(pRuntime->pGeneration,
-			iInterval, XS_WsSweepProc, pRuntime,
-			pRuntime, &pRuntime->tSweepTimer) != 0 &&
-		     xrtAtomic32Load(&pRuntime->tStopping, XMEMORY_ACQUIRE) != 0 ) {
-			XS_GenerationTimerCancelOwner(pRuntime->pGeneration, pRuntime);
-		}
-	}
-	XS_GenerationActivityRelease(pGeneration);
-	XS_GenerationRelease(pGeneration);
-}
-
-static bool XS_WsScheduleSweep(XS_WsRuntime* pRuntime)
-{
-	uint64 iInterval = pRuntime->iIdleMs / 2u;
-
-	if ( iInterval > 1000 ) iInterval = 1000;
-	if ( iInterval < 10 ) iInterval = 10;
-	return XS_GenerationTimerSchedule(pRuntime->pGeneration,
-		iInterval, XS_WsSweepProc, pRuntime,
-		pRuntime, &pRuntime->tSweepTimer) != 0;
-}
 
 /* ============================================================
  * 启动 / 停止
@@ -814,9 +655,7 @@ static bool XS_WsStartEx(
 	}
 	pRuntime->pServer = pServer;
 	pRuntime->pGeneration = (XS_ServerGeneration*)pServer->Generation;
-	xrtAtomic32Init(&pRuntime->tStopping, 0);
-	pRuntime->pConnLock = xrtMutexCreate();
-	if ( pRuntime->pConnLock == NULL ) {
+	if ( !XS_RegistryInit(&pRuntime->tRegistry) ) {
 		xrtFree(pRuntime);
 		snprintf(sErr, iErrCap, "out of memory");
 		return false;
@@ -840,9 +679,6 @@ static bool XS_WsStartEx(
 				return false;
 			}
 		}
-	}
-	if ( !XS_VHostTableBuild(pServer, &pRuntime->tVHosts, sErr, iErrCap) ) {
-		return false;
 	}
 	if ( !xrtNetAddrParse(&tAddr, pServer->IP ? pServer->IP : "0.0.0.0", pServer->Port) ) {
 		snprintf(sErr, iErrCap, "ws server '%s' addr parse failed", pServer->Name);
@@ -881,7 +717,7 @@ static bool XS_WsStartEx(
 	XS_ByteBudgetInit(&pRuntime->tMessageBudget, iVal);
 	if ( !XS_CustomReadUIntDefault(pServer->Custom, "idle_timeout", &iVal,
 		XS_IDLE_TIMEOUT_DEFAULT_MS, sErr, iErrCap) ) return false;
-	pRuntime->iIdleMs = iVal;
+	pRuntime->tRegistry.iIdleMs = iVal;
 	{
 		if ( pServer->Custom != NULL ) {
 			xvalue* pVal = xrtValueObjectGet(pServer->Custom,
@@ -998,10 +834,7 @@ static bool XS_WsStartEx(
 			return false;
 		}
 	}
-	if ( pRuntime->iIdleMs > 0 && !XS_WsScheduleSweep(pRuntime) ) {
-		snprintf(sErr, iErrCap, "ws server '%s' idle timer start failed", pServer->Name);
-		return false;
-	}
+	XS_RegistryWatch(&pRuntime->tRegistry, XS_WsAbort);
 	printf("[xs] server '%s' ws%s %s on %s:%u", pServer->Name,
 		pRuntime->bTls ? "+wss" : "",
 		bStartEndpoint ? (bAcceptEndpoint ? "ready" : "bound") : "prepared",
@@ -1012,7 +845,7 @@ static bool XS_WsStartEx(
 	}
 	printf("%s%s\n",
 		pRuntime->sProtocol != NULL ? " (subprotocol required)" : "",
-		pRuntime->iIdleMs > 0 ? " (idle protected)" : "");
+		pRuntime->tRegistry.iIdleMs > 0 ? " (idle protected)" : "");
 	return true;
 }
 
@@ -1032,45 +865,7 @@ static bool XS_WsHandoff(XS_WsRuntime* pOld, XS_WsRuntime* pNew)
 
 static void XS_WsStop(XS_WsRuntime* pRuntime)
 {
-	XS_ListenerSlot* pSlot;
-	XS_ListenerResources tResources;
-
-	if ( pRuntime == NULL ) {
-		return;
-	}
-	if ( xrtAtomic32Exchange(&pRuntime->tStopping, 1, XMEMORY_ACQ_REL) != 0 ) return;
-	XS_GenerationTimerCancelOwner(pRuntime->pGeneration, pRuntime);
-	pSlot = pRuntime->pListenerSlot;
-	pRuntime->pListenerSlot = NULL;
-	if ( pSlot != NULL && XS_ListenerSlotBeginClose(pSlot, pRuntime, &tResources) ) {
-		if ( tResources.pPlain != NULL ) {
-			xrtNetListenerClose(tResources.pPlain);
-			xrtNetListenerDestroy(tResources.pPlain);
-		}
-		if ( tResources.pTls != NULL ) {
-			xrtTlsListenerClose(tResources.pTls);
-			xrtTlsListenerDestroy(tResources.pTls);
-		}
-	}
-}
-
-static void XS_WsCloseConnections(XS_WsRuntime* pRuntime)
-{
-	XS_WsConn* pConn;
-
-	if ( pRuntime == NULL ) return;
-	xrtMutexLock(pRuntime->pConnLock);
-	for ( pConn = pRuntime->pConns; pConn != NULL; pConn = pConn->pNext ) {
-		if ( pConn->pWs != NULL ) {
-			/* Close 要求所属 worker；Abort 是跨线程安全的终态收口 API。 */
-			(void)xrtWsStreamAbort(pConn->pWs);
-		} else if ( pConn->pTls != NULL ) {
-			(void)xrtTlsStreamAbort(pConn->pTls);
-		} else if ( pConn->pTcp != NULL ) {
-			(void)xrtNetStreamAbort(pConn->pTcp);
-		}
-	}
-	xrtMutexUnlock(pRuntime->pConnLock);
+	if ( pRuntime ) XS_StreamStop(pRuntime, &pRuntime->pListenerSlot, &pRuntime->tRegistry);
 }
 
 static void XS_WsUnit(XS_WsRuntime* pRuntime)
@@ -1079,15 +874,12 @@ static void XS_WsUnit(XS_WsRuntime* pRuntime)
 		return;
 	}
 	xrtFree(pRuntime->sProtocol);
-	XS_VHostTableUnit(&pRuntime->tVHosts);
 	XS_TlsTableUnit(&pRuntime->tTls);
 	if ( pRuntime->pListenerSlot != NULL ) {
 		XS_ListenerSlotDestroyEmpty(pRuntime->pListenerSlot);
 		pRuntime->pListenerSlot = NULL;
 	}
-	if ( pRuntime->pConnLock != NULL ) {
-		xrtMutexDestroy(pRuntime->pConnLock);
-	}
+	XS_RegistryUnit(&pRuntime->tRegistry);
 	xrtFree(pRuntime);
 }
 

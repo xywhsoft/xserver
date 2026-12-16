@@ -39,16 +39,12 @@ typedef struct XS_HttpRuntime {
 	bool			bTls;
 	XS_ListenerSlot*	pListenerSlot;
 	XS_TlsTable		tTls;
-	XS_VHostTable		tVHosts;
 	XS_ConnRegistry		tRegistry;
 	XS_ServerGeneration*	pGeneration;
 	xhttp1limits		tLimits;
 	uint64			iBodyLimit;	/* 0 = recv_limit（整体 body 回调模型的有界默认） */
 	size_t			iReceiveLimit;	/* 完整请求回调模型的线路硬边界 */
 	uint64			iPathLimit;	/* 0 = 默认 2048 */
-	uint64			iIdleMs;	/* 0 = 显式关闭；缺省 XS_IDLE_TIMEOUT_DEFAULT_MS */
-	XS_GenerationTimer	tSweepTimer;
-	xatomic32		tStopping;
 	/* static.headers 装配期预渲染缓存（每 host 一条；请求路径零字符串处理） */
 	struct XS_HttpHostHdrs**	arrHdrCache;	/* 指针数组（每 host 一条） */
 	uint32			iHdrCacheCount;
@@ -56,7 +52,8 @@ typedef struct XS_HttpRuntime {
 
 /* host 的自定义响应头缓存：blob 内 "name\0value\0" 依次排布，字段为借用视图 */
 typedef struct XS_HttpHostHdrs {
-	XS_HostInfo*		pHost;
+	bool			bDenyDot;
+	bool			bScript;
 	xroot			pRoot;		/* 锚定 host 根，所有静态文件操作都在根内解析 */
 	char*			sBlob;		/* 持久分配，随 runtime 释放 */
 	size_t			iBlobSize;
@@ -68,6 +65,8 @@ typedef struct XS_HttpRecord {
 	XS_ConnRecord		tReg;		/* 注册表链（首成员） */
 	XS_HttpRuntime*		pRuntime;
 	XS_HostInfo*		pHost;		/* 当前请求归属 */
+	uint32			iSite;
+	xstrview		tPath;
 	xhttp1head		tHead;
 	xhttpfield		arrFields[XS_HTTP_MAX_FIELDS];
 	xhttp1body		tBody;
@@ -129,18 +128,10 @@ static bool XS_HttpRecordRetain(XS_HttpRecord* pRec)
 
 static void XS_HttpRecordRelease(XS_HttpRecord* pRec)
 {
-	XS_ScriptRuntime* pScript;
-	XS_ServerGeneration* pGeneration;
-
-	if ( pRec == NULL ) return;
-	if ( xrtRefRelease(&pRec->tReg.iReferences) != 0 ) return;
-	pScript = pRec->tReg.pScript;
-	pGeneration = pRec->tReg.pGeneration;
+	if ( !pRec || xrtRefRelease(&pRec->tReg.iReferences) != 0 ) return;
 	XS_HttpFileStateReset(pRec);
 	xrtFree(pRec->pHeadData);
-	xrtFree(pRec);
-	XS_ScriptRelease(pScript);
-	XS_GenerationConnectionRelease(pGeneration);
+	XS_StreamFree(&pRec->tReg);
 }
 
 /* ============================================================
@@ -167,35 +158,16 @@ static void XS_HttpConsume(XS_HttpRecord* pRec, size_t iSize)
 	}
 }
 
-/* 取前 iSize 字节到栈缓冲（body/head 视图用） */
-static size_t XS_HttpPeek(XS_HttpRecord* pRec, void* pOut, size_t iSize)
+static const xnetbuf* XS_HttpBuffer(XS_HttpRecord* pRec)
 {
-	if ( pRec->tReg.pTls != NULL ) {
-		const xnetbuf* pBuf = xrtTlsStreamBuffer(pRec->tReg.pTls);
-		return pBuf != NULL ? xrtNetBufPeek(pBuf, 0, pOut, iSize) : 0;
-	}
-	return xrtNetBufPeek(xrtNetStreamBuffer(pRec->tReg.pTcp), 0, pOut, iSize);
-}
-
-static size_t XS_HttpPeekAt(XS_HttpRecord* pRec, size_t iOffset, void* pOut, size_t iSize)
-{
-	if ( pRec->tReg.pTls != NULL ) {
-		const xnetbuf* pBuf = xrtTlsStreamBuffer(pRec->tReg.pTls);
-		return pBuf != NULL ? xrtNetBufPeek(pBuf, iOffset, pOut, iSize) : 0;
-	}
-	return xrtNetBufPeek(xrtNetStreamBuffer(pRec->tReg.pTcp), iOffset, pOut, iSize);
+	return pRec->tReg.pTls ? xrtTlsStreamBuffer(pRec->tReg.pTls) :
+		xrtNetStreamBuffer(pRec->tReg.pTcp);
 }
 
 static size_t XS_HttpAvail(XS_HttpRecord* pRec)
 {
-	const xnetbuf* pBuf;
-
-	if ( pRec->tReg.pTls != NULL ) {
-		pBuf = xrtTlsStreamBuffer(pRec->tReg.pTls);
-	} else {
-		pBuf = xrtNetStreamBuffer(pRec->tReg.pTcp);
-	}
-	return pBuf != NULL ? xrtNetBufSize(pBuf) : 0;
+	const xnetbuf* pBuf = XS_HttpBuffer(pRec);
+	return pBuf ? xrtNetBufSize(pBuf) : 0;
 }
 
 static xhttp1status XS_HttpParseHead(XS_HttpRecord* pRec, xhttp1errorinfo* pErr)
@@ -220,9 +192,17 @@ static uint16 XS_HttpHeadErrorStatus(xhttp1error iError)
 	}
 }
 
-/* xhttp1head 的所有字符串/字段都借用解析输入。网络 Header 消费后 body 可能在
- * 后续 Read 中覆盖同一 ring-buffer 区域，因此先复制完整 Header 并重新解析，
- * 让视图在本次请求（包括等待完整 body）期间始终指向连接自有存储。 */
+/* XRT 的请求头视图借用连续输入。消费接收缓冲前复制一次，按偏移重定位；
+ * 若后端返回非连续输入或外部视图，退回在副本上解析。 */
+static bool XS_HttpPinView(xstrview* v, const unsigned char* src, const char* dst, size_t n)
+{
+	if ( !v->Data ) return v->Size == 0;
+	uintptr_t off = (uintptr_t)v->Data - (uintptr_t)src;
+	if ( off > n || v->Size > n - off ) return false;
+	v->Data = dst + off;
+	return true;
+}
+
 static bool XS_HttpPinHead(XS_HttpRecord* pRec, xhttp1errorinfo* pErr)
 {
 	unsigned char* pData;
@@ -236,7 +216,22 @@ static bool XS_HttpPinHead(XS_HttpRecord* pRec, xhttp1errorinfo* pErr)
 		pRec->pHeadData = pData;
 		pRec->iHeadCapacity = iBytes;
 	}
-	if ( XS_HttpPeek(pRec, pRec->pHeadData, iBytes) != iBytes ) return false;
+	const xnetbuf* pBuf = XS_HttpBuffer(pRec);
+	xnetspan span;
+	if ( !pBuf ) return false;
+	if ( xrtNetBufFront(pBuf, &span) && span.Size >= iBytes ) {
+		xhttp1head* h = &pRec->tHead;
+		const char* dst = (const char*)pRec->pHeadData;
+		memcpy(pRec->pHeadData, span.Data, iBytes);
+		bool ok = XS_HttpPinView(&h->Method, span.Data, dst, iBytes) &&
+			XS_HttpPinView(&h->Target, span.Data, dst, iBytes) &&
+			XS_HttpPinView(&h->Reason, span.Data, dst, iBytes);
+		for ( size_t i = 0; ok && i < h->FieldCount; i++ ) {
+			ok = XS_HttpPinView(&h->Fields[i].Name, span.Data, dst, iBytes) &&
+				XS_HttpPinView(&h->Fields[i].Value, span.Data, dst, iBytes);
+		}
+		if ( ok ) return true;
+	} else if ( xrtNetBufPeek(pBuf, 0, pRec->pHeadData, iBytes) != iBytes ) return false;
 	xrtHttp1HeadInit(&pRec->tHead, pRec->arrFields, XS_HTTP_MAX_FIELDS);
 	tInput.Data = pRec->pHeadData;
 	tInput.Size = iBytes;
@@ -301,8 +296,6 @@ static bool XS_HttpRespond(XS_HttpRecord* pRec, XS_HttpResp* pResp)
 }
 
 static const char* XS_HttpMime(const char* sName);
-static const XS_HttpHostHdrs* XS_HttpHdrCacheFind(XS_HttpRuntime* pRuntime, XS_HostInfo* pHost);
-static str XS_HttpHostRoot(XS_HttpRuntime* pRuntime, XS_HostInfo* pHost);
 
 static bool XS_HttpStaticHeaderReserved(xstrview tName)
 {
@@ -363,6 +356,12 @@ static xfile XS_HttpRootOpenFile(xroot pRoot, const char* sRel, xfileinfo* pInfo
 	return hFile;
 }
 
+/* VFS 借用视图存活至进程结束，传输队列释放引用时无需回收字节。 */
+static void XS_HttpVfsRelease(ptr pContext, cbytes pData, size_t iSize)
+{
+	(void)pContext; (void)pData; (void)iSize;
+}
+
 /* 返回 1=文件与传输队列均已排空，0=等待可写事件，-1=终态失败。
  * 发送 API 可在本调用内同步触发 LowWater/Drain/Writable，bSendPumping
  * 把这种重入合并为一次后续泵送，避免重复收尾。 */
@@ -391,8 +390,8 @@ static int XS_HttpPumpFileData(XS_HttpRecord* pRec)
 				if ( iChunk == 0 ) break;
 				if ( pRec->pSendMem != NULL ) {
 					/* VFS 内存源：直接按可写空间分片发送（零拷贝） */
-					eSend = xrtNetStreamSend(pRec->tReg.pTcp,
-						pRec->pSendMem + pRec->iSendOffset, (size_t)iChunk);
+					eSend = xrtNetStreamSendRef(pRec->tReg.pTcp,
+						pRec->pSendMem + pRec->iSendOffset, (size_t)iChunk, XS_HttpVfsRelease, NULL);
 				}
 				else {
 					eSend = xrtNetStreamSendFile(pRec->tReg.pTcp, pRec->hSendFile,
@@ -417,28 +416,21 @@ static int XS_HttpPumpFileData(XS_HttpRecord* pRec)
 						XS_HTTP_TLS_FILE_CHUNK : (size_t)pRec->iSendRemaining;
 					size_t iRead = 0;
 
-					if ( pRec->pSendData == NULL ) {
-						pRec->pSendData = (unsigned char*)xrtMalloc(XS_HTTP_TLS_FILE_CHUNK);
-						if ( pRec->pSendData == NULL ) {
+					if ( pRec->pSendMem ) {
+						iRead = iChunk;
+					} else {
+						if ( !pRec->pSendData ) pRec->pSendData = xrtMalloc(XS_HTTP_TLS_FILE_CHUNK);
+						if ( !pRec->pSendData ||
+						     !xrtRead(pRec->hSendFile, pRec->pSendData, iChunk, &iRead) || !iRead ) {
 							iResult = -1;
 							break;
 						}
-					}
-					if ( pRec->pSendMem != NULL ) {
-						/* VFS 内存源：直接切片借用，避免整段复制到 TLS 缓冲 */
-						memcpy(pRec->pSendData,
-							pRec->pSendMem + pRec->iSendOffset, iChunk);
-						iRead = iChunk;
-					}
-					else if ( !xrtRead(pRec->hSendFile, pRec->pSendData, iChunk, &iRead) ||
-					          iRead == 0 ) {
-						iResult = -1;
-						break;
 					}
 					pRec->iSendDataSize = iRead;
 					pRec->iSendDataOffset = 0;
 				}
 				eSend = xrtTlsStreamSend(pRec->tReg.pTls,
+					pRec->pSendMem ? pRec->pSendMem + pRec->iSendOffset :
 					pRec->pSendData + pRec->iSendDataOffset,
 					pRec->iSendDataSize - pRec->iSendDataOffset, &iWritten);
 				if ( iWritten > 0 ) {
@@ -472,72 +464,26 @@ static int XS_HttpPumpFileData(XS_HttpRecord* pRec)
 	return iResult;
 }
 
-/* 静态文件统一走有界、可恢复的分块发送。调用成功后始终接管
- * hFile：同步完成时已关闭，异步完成时由 Record 持有到终态。 */
-/* VFS 内存体发送（借用视图，不接管释放）；与文件流同一 phase-3 泵 */
-static bool XS_HttpSendMemoryData(XS_HttpRecord* pRec,
-	const unsigned char* pMem, uint64 iSize)
+/* 接管磁盘句柄，内存视图仍归 VFS。两类发送源共用 phase 3 和终态。 */
+static bool XS_HttpSendFileData(XS_HttpRecord* pRec, xfile hFile, const unsigned char* pMem, uint64 iSize)
 {
-	int iPreviousPhase;
-	int iPump;
-
-	if ( pRec == NULL || pMem == NULL || iSize == 0 || pRec->iPhase == 3 )
-		return false;
-	iPreviousPhase = pRec->iPhase;
-	pRec->hSendFile = NULL;
-	pRec->pSendMem = pMem;
-	pRec->iSendOffset = 0;
-	pRec->iSendRemaining = iSize;
-	pRec->bSendQueuedAll = false;
-	pRec->bSendFinishPending = false;
-	pRec->bSendClose = false;
-	pRec->iPhase = 3;
-	iPump = XS_HttpPumpFileData(pRec);
-	if ( iPump > 0 ) {
-		XS_HttpFileStateReset(pRec);
-		pRec->iPhase = iPreviousPhase;
-		return true;
-	}
-	if ( iPump < 0 ) {
-		XS_HttpFileStateReset(pRec);
-		pRec->iPhase = iPreviousPhase;
+	int iPreviousPhase = pRec->iPhase;
+	if ( iPreviousPhase == 3 || !iSize || (!hFile && !pMem) ) {
+		if ( hFile ) xrtClose(hFile);
 		return false;
 	}
-	return true;
-}
-
-static bool XS_HttpSendFileData(XS_HttpRecord* pRec, xfile hFile, uint64 iSize)
-{
-	int iPreviousPhase;
-	int iPump;
-
-	if ( pRec == NULL || hFile == NULL || iSize == 0 || pRec->iPhase == 3 ) {
-		if ( hFile != NULL ) xrtClose(hFile);
-		return false;
-	}
-	iPreviousPhase = pRec->iPhase;
 	pRec->hSendFile = hFile;
-	pRec->iSendOffset = 0;
+	pRec->pSendMem = pMem;
 	pRec->iSendRemaining = iSize;
-	pRec->bSendQueuedAll = false;
-	pRec->bSendFinishPending = false;
-	pRec->bSendClose = false;
 	pRec->iPhase = 3;
-	iPump = XS_HttpPumpFileData(pRec);
-	if ( iPump > 0 ) {
+	int iPump = XS_HttpPumpFileData(pRec);
+	if ( iPump != 0 ) {
 		XS_HttpFileStateReset(pRec);
 		pRec->iPhase = iPreviousPhase;
-		return true;
 	}
-	if ( iPump < 0 ) {
-		XS_HttpFileStateReset(pRec);
-		pRec->iPhase = iPreviousPhase;
-		return false;
-	}
-	return true;
+	return iPump >= 0;
 }
 
-/* host Custom 的 static 对象（无则 NULL） */
 static xvalue* XS_HttpStaticCfg(XS_HostInfo* pHost)
 {
 	if ( pHost == NULL || pHost->Custom == NULL ) {
@@ -566,8 +512,7 @@ static void XS_HttpErrorPage(XS_HttpRecord* pRec, uint16 iStatus)
 			xstrview tRel;
 			if ( xrtValueGetString(pPath, &tRel) && tRel.Size > 0 && tRel.Size < 512 ) {
 				char arrRel[512];
-				const XS_HttpHostHdrs* pSite = XS_HttpHdrCacheFind(
-					pRec->pRuntime, pRec->pHost);
+				const XS_HttpHostHdrs* pSite = pRec->pRuntime->arrHdrCache[pRec->iSite];
 				xfile hFile;
 				xfileinfo tInfo;
 				bool bHeadOnly;
@@ -593,7 +538,7 @@ static void XS_HttpErrorPage(XS_HttpRecord* pRec, uint16 iStatus)
 					if ( !XS_HttpRespond(pRec, &tResp) ) {
 						pRec->bWriteFailed = true;
 					} else if ( !bHeadOnly && tInfo.Size > 0 ) {
-						if ( !XS_HttpSendFileData(pRec, hFile, tInfo.Size) ) {
+						if ( !XS_HttpSendFileData(pRec, hFile, NULL, tInfo.Size) ) {
 							pRec->bWriteFailed = true;
 						}
 						hFile = NULL;	/* SendFileData 无论成败都接管 */
@@ -619,126 +564,50 @@ static void XS_HttpErrorPage(XS_HttpRecord* pRec, uint16 iStatus)
 	}
 }
 
-/* 站点 VFS 静态兜底：磁盘未命中时查包内条目，命中走内存响应。
- * 返回非 NULL = 已接管响应（调用方直接 return）。 */
-extern bool XS_VfsActive(void);
-extern int XS_VfsLookup(const char* sRelPath);
-extern const unsigned char* XS_VfsEntryData(int iEntry, size_t* pSize);
-extern uint64_t XS_VfsEntrySize(int iEntry);
-
-static const unsigned char* XS_HttpVfsServe(XS_HttpRecord* pRec,
-	const char* sRel)
+/* 磁盘和包使用相同的响应头及完成语义。非空 hFile 在这里移交或关闭。 */
+static void XS_HttpServeFile(XS_HttpRecord* pRec, const char* sName, uint64 iSize,
+	xfile hFile, const unsigned char* pMem)
 {
-	size_t iSize = 0;
-	int iEntry;
-	const unsigned char* pMem;
-	const XS_HttpHostHdrs* pSite;
-	XS_HttpResp tResp;
-	char aPack[1024];
-
-	if ( !XS_VfsActive() || sRel == NULL || sRel[0] == '/' )
-		return NULL;
-	/* host 的 Path 是站点根（相对 appPath，如 wwwroot）；
-	 * VFS 条目以包根为基准 —— 先带前缀查，裸路径再查一次（path 为空时） */
-	iEntry = -1;
-		if ( pRec->pHost != NULL && pRec->pHost->Path != NULL && pRec->pHost->Path[0] != 0 ) {
-			/* Path 已被配置层解析为 appPath 绝对路径：剥前缀 + 反斜杠归一，
-			 * 映射到包内条目 <相对根>/<请求路径> */
-			const char* sApp2 = xsAppPath();
-			size_t nApp2 = sApp2 != NULL ? strlen(sApp2) : 0;
-			const char* pPath = pRec->pHost->Path;
-			size_t nPath = strlen(pPath);
-			size_t nRel2 = strlen(sRel);
-
-			if ( nApp2 > 0 && nPath > nApp2 + 1 &&
-				strncmp(pPath, sApp2, nApp2) == 0 &&
-				(pPath[nApp2] == '/' || pPath[nApp2] == '\\') ) {
-				pPath += nApp2 + 1;
-				nPath -= nApp2 + 1;
-			}
-			if ( nPath > 0 && nPath + nRel2 + 2 < sizeof(aPack) ) {
-				size_t j = 0, k;
-				for ( k = 0; k < nPath; k++ )
-					aPack[j++] = pPath[k] == '\\' ? '/' : pPath[k];
-				aPack[j++] = '/';
-				memcpy(aPack + j, sRel, nRel2);
-				aPack[j + nRel2] = 0;
-				iEntry = XS_VfsLookup(aPack);
-			}
-		}
-		if ( iEntry < 0 ) {
-		if ( getenv("XS_VFS_DEBUG") )
-			printf("[vfs] miss rel=%s hp=%s\n", sRel,
-			pRec->pHost != NULL && pRec->pHost->Path != NULL ? pRec->pHost->Path : "-");
-		return NULL;
-	}
-	pMem = XS_VfsEntryData(iEntry, &iSize);
-	if ( pMem == NULL ) return NULL;
-
-	pSite = XS_HttpHdrCacheFind(pRec->pRuntime, pRec->pHost);
-	memset(&tResp, 0, sizeof(tResp));
+	const XS_HttpHostHdrs* pSite = pRec->pRuntime->arrHdrCache[pRec->iSite];
+	XS_HttpResp tResp = {0};
 	tResp.iStatus = 200;
-	tResp.sContentType = XS_HttpMime(sRel);
-	tResp.iContentLength = (uint64)iSize;
+	tResp.sContentType = XS_HttpMime(sName);
+	tResp.iContentLength = iSize;
 	tResp.bHeadOnly = pRec->tHead.MethodCode == XHTTP_METHOD_HEAD;
-	if ( pSite != NULL && pSite->iCount > 0 ) {
-		memcpy(tResp.arrExtra, pSite->arrFields,
-			sizeof(xhttpfield) * pSite->iCount);
-		tResp.iExtraCount = pSite->iCount;
-	}
+	memcpy(tResp.arrExtra, pSite->arrFields, sizeof(xhttpfield) * pSite->iCount);
+	tResp.iExtraCount = pSite->iCount;
 	if ( !XS_HttpRespond(pRec, &tResp) ) {
 		pRec->bWriteFailed = true;
-		return pMem;   /* 已接管（失败也算处理完） */
+	} else if ( !tResp.bHeadOnly && iSize ) {
+		if ( !XS_HttpSendFileData(pRec, hFile, pMem, iSize) ) pRec->bWriteFailed = true;
+		return;
 	}
-	if ( !tResp.bHeadOnly && iSize > 0 ) {
-		if ( !XS_HttpSendMemoryData(pRec, pMem, (uint64)iSize) )
-			pRec->bWriteFailed = true;
-	}
-	return pMem;
+	if ( hFile ) xrtClose(hFile);
 }
 
-/* 目录请求索引候选的包内兑底：遍历 static.index（缺省 index.html），
- * 每个候选拼 <sRel>[/<name>] 查包；返回非 NULL = 已接管响应。
- * 候选选取规则与磁盘索引分支（XS_HttpStatic）保持一致。 */
-static const unsigned char* XS_HttpVfsServeIndex(XS_HttpRecord* pRec,
-	const char* sRel)
+/* false 仅表示未命中。已索引但不可读的文件不应伪装为 404。 */
+static bool XS_HttpVfsServe(XS_HttpRecord* pRec, const char* sRel)
 {
-	xvalue* pStatic = XS_HttpStaticCfg(pRec->pHost);
-	xvalue* pIndex = pStatic != NULL ?
-		xrtValueObjectGet(pStatic, XRT_STR_LITERAL("index")) : NULL;
-	size_t iCount = pIndex != NULL && xrtValueType(pIndex) == XVALUE_ARRAY ?
-		xrtValueCount(pIndex) : 1u;
-	size_t iBase = strlen(sRel);
-	size_t iIdx;
-
-	for ( iIdx = 0; iIdx < iCount; iIdx++ ) {
-		xstrview tName;
-		bool bHas;
-		char aIdx[1024];
-		size_t iAt = iBase;
-
-		if ( pIndex != NULL && xrtValueType(pIndex) == XVALUE_ARRAY ) {
-			xvalue* pItem = xrtValueArrayGet(pIndex, iIdx);
-			bHas = pItem != NULL && xrtValueGetString(pItem, &tName);
-		} else {
-			tName = XRT_STR_LITERAL("index.html");
-			bHas = true;
-		}
-		if ( !bHas || !XS_HttpSafeRelative(tName) || tName.Data[0] == '.' ||
-		     iBase + tName.Size + 3u >= sizeof(aIdx) )
-			continue;
-		memcpy(aIdx, sRel, iBase);
-		if ( iAt > 0 && aIdx[iAt - 1] != '/' )
-			aIdx[iAt++] = '/';
-		memcpy(aIdx + iAt, tName.Data, tName.Size);
-		aIdx[iAt + tName.Size] = '\0';
-		{
-			const unsigned char* pMem = XS_HttpVfsServe(pRec, aIdx);
-
-			if ( pMem != NULL ) return pMem;
-		}
-	}
-	return NULL;
+	const char* sPath = pRec->pHost->Path;
+	char aPack[XS_VFS_MAX_PATH_BYTES + 1];
+	if ( !XS_VfsActive() || !sPath || !*sPath || !*sRel || *sRel == '/' ) return false;
+	const char* sApp = xsAppPath();
+	size_t nApp = sApp ? strlen(sApp) : 0;
+	if ( nApp && strncmp(sPath, sApp, nApp) == 0 &&
+	     (sPath[nApp] == '/' || sPath[nApp] == '\\') ) sPath += nApp + 1;
+	size_t n = strlen(sPath), m = strlen(sRel);
+	if ( !n || n >= XS_VFS_MAX_PATH_BYTES || m > XS_VFS_MAX_PATH_BYTES - n - 1 ) return false;
+	for ( size_t i = 0; i < n; i++ ) aPack[i] = sPath[i] == '\\' ? '/' : sPath[i];
+	aPack[n] = '/';
+	memcpy(aPack + n + 1, sRel, m + 1);
+	int iEntry = XS_VfsLookup(aPack);
+	if ( iEntry < 0 ) return false;
+	size_t iSize;
+	bool bFull = false;
+	const unsigned char* pMem = XS_VfsEntryRead(iEntry, &iSize, &bFull);
+	if ( pMem ) XS_HttpServeFile(pRec, sRel, iSize, NULL, pMem);
+	else XS_HttpErrorPage(pRec, bFull ? 503 : 500);
+	return true;
 }
 
 /* ============================================================
@@ -785,28 +654,23 @@ static const char* XS_HttpMime(const char* sName)
 	return "application/octet-stream";
 }
 
-/* host 根路径解析（相对 appPath；结果缓存于运行时线性表） */
-static str XS_HttpHostRoot(XS_HttpRuntime* pRuntime, XS_HostInfo* pHost)
+static str XS_HttpHostRoot(XS_HostInfo* pHost)
 {
-	str sPath;
-
-	(void)pRuntime;
 	if ( pHost->Path == NULL ) {
 		return xrtStrDup(XS_AppPath());
 	}
 	if ( xrtPathIsAbs(pHost->Path) ) {
 		return xrtStrDup(pHost->Path);
 	}
-	sPath = xrtPathJoin(XS_AppPath(), pHost->Path);
-	return sPath;
+	return xrtPathJoin(XS_AppPath(), pHost->Path);
 }
 
 static void XS_HttpStatic(XS_HttpRecord* pRec)
 {
 	XS_HttpRuntime* pRuntime = pRec->pRuntime;
 	const XS_HttpHostHdrs* pSite;
-	xhttptarget tParsedTarget;
-	xstrview tTarget;
+	xstrview tTarget = pRec->tPath;
+	char arrPath[512];
 	char* sDecoded = NULL;
 	char* sRel = NULL;
 	char* sIndexPath = NULL;
@@ -818,20 +682,12 @@ static void XS_HttpStatic(XS_HttpRecord* pRec)
 	size_t iStart;
 	size_t i;
 	bool bDirectory = false;
-	bool bHeadOnly;
+	char arrIndex[512];
 
 	if ( (pRec->tHead.MethodCode != XHTTP_METHOD_GET) &&
 	     (pRec->tHead.MethodCode != XHTTP_METHOD_HEAD) ) {
 		XS_HttpErrorPage(pRec, 405);
 		return;
-	}
-	if ( !xrtHttpTargetParse(pRec->tHead.Method, pRec->tHead.Target, &tParsedTarget) ) {
-		XS_HttpErrorPage(pRec, 400);
-		return;
-	}
-	tTarget = tParsedTarget.Path;
-	if ( tTarget.Size == 0 && tParsedTarget.Form == XHTTP_TARGET_ABSOLUTE ) {
-		tTarget = XRT_STR_LITERAL("/");
 	}
 	for ( iEncoded = 0;
 	      iEncoded < tTarget.Size && tTarget.Data[iEncoded] != '?';
@@ -840,7 +696,7 @@ static void XS_HttpStatic(XS_HttpRecord* pRec)
 		XS_HttpErrorPage(pRec, 400);
 		return;
 	}
-	sDecoded = (char*)xrtMalloc(iEncoded + 1u);
+	sDecoded = iEncoded < sizeof(arrPath) ? arrPath : (char*)xrtMalloc(iEncoded + 1u);
 	if ( sDecoded == NULL ) {
 		XS_HttpErrorPage(pRec, 500);
 		goto cleanup;
@@ -884,14 +740,7 @@ static void XS_HttpStatic(XS_HttpRecord* pRec)
 
 	/* 词法检查负责策略，xroot 负责最终的链接/重解析点根约束。 */
 	{
-		bool bDenyDot = true;
-		xvalue* pStatic = XS_HttpStaticCfg(pRec->pHost);
-		xvalue* pDeny;
-
-		if ( pStatic != NULL &&
-		     (pDeny = xrtValueObjectGet(pStatic, XRT_STR_LITERAL("deny_dotfiles"))) != NULL ) {
-			(void)xrtValueGetBool(pDeny, &bDenyDot);
-		}
+		pSite = pRuntime->arrHdrCache[pRec->iSite];
 		iStart = 1;
 		for ( i = 1; i <= iDecoded; i++ ) {
 			if ( i == iDecoded || sDecoded[i] == '/' ) {
@@ -901,7 +750,7 @@ static void XS_HttpStatic(XS_HttpRecord* pRec)
 					XS_HttpErrorPage(pRec, 403);
 					goto cleanup;
 				}
-				if ( bDenyDot && iLen > 0 && sDecoded[iStart] == '.' ) {
+				if ( pSite->bDenyDot && iLen > 0 && sDecoded[iStart] == '.' ) {
 					XS_HttpErrorPage(pRec, 403);
 					goto cleanup;
 				}
@@ -910,42 +759,16 @@ static void XS_HttpStatic(XS_HttpRecord* pRec)
 		}
 	}
 
-	pSite = XS_HttpHdrCacheFind(pRuntime, pRec->pHost);
-	if ( pSite == NULL ) {
-		XS_HttpErrorPage(pRec, 500);
-		goto cleanup;
-	}
-	if ( pSite->pRoot == NULL ) {
-		/* 站点 VFS 单文件模式（磁盘根缺失）：全部走包内兜底；
-		 * 目录请求（含根 /）按 static.index 候选补查索引页 */
-		{
-			const unsigned char* pMem = XS_HttpVfsServe(pRec, sRel);
-
-			if ( pMem == NULL && ( sRel[0] == 0 ||
-				sRel[strlen(sRel) - 1] == '/') ) {
-				pMem = XS_HttpVfsServeIndex(pRec, sRel);
-			}
-			if ( pMem != NULL ) { xrtFree(sDecoded); return; }
-		}
-		XS_HttpErrorPage(pRec, 404);
-		goto cleanup;
-	}
-	if ( sRel[0] == '\0' ) {
+	/* 根目录、磁盘目录和包目录共用一份索引遍历，每个候选仍先查磁盘。 */
+	if ( !*sRel ) {
 		bDirectory = true;
-	} else if ( !xrtRootStat(pSite->pRoot, sRel, true, &tInfo) ) {
-		/* 磁盘 miss（路径不存在）→ VFS 兜底；目录形态请求
-		 * （尾斜杠）按 static.index 候选补查索引页 */
-		{
-			const unsigned char* pMem = XS_HttpVfsServe(pRec, sRel);
-
-			if ( pMem == NULL && sRel[0] != '\0' &&
-				sRel[strlen(sRel) - 1] == '/' ) {
-				pMem = XS_HttpVfsServeIndex(pRec, sRel);
-			}
-			if ( pMem != NULL ) { xrtFree(sDecoded); return; }
+	} else if ( !pSite->pRoot || !xrtRootStat(pSite->pRoot, sRel, true, &tInfo) ) {
+		if ( XS_HttpVfsServe(pRec, sRel) ) goto cleanup;
+		if ( !XS_VfsActive() || sDecoded[iDecoded - 1] != '/' ) {
+			XS_HttpErrorPage(pRec, 404);
+			goto cleanup;
 		}
-		XS_HttpErrorPage(pRec, 404);
-		goto cleanup;
+		bDirectory = true;
 	} else if ( tInfo.Type == XFILE_TYPE_DIRECTORY ) {
 		bDirectory = true;
 	} else if ( tInfo.Type != XFILE_TYPE_FILE ) {
@@ -977,7 +800,7 @@ static void XS_HttpStatic(XS_HttpRecord* pRec)
 			if ( !bHas || !XS_HttpSafeRelative(tName) || tName.Data[0] == '.' ||
 			     iBase > SIZE_MAX - tName.Size - 2u ) continue;
 			iNeed = iBase + (iBase > 0 ? 1u : 0u) + tName.Size + 1u;
-			sIndexPath = (char*)xrtMalloc(iNeed);
+			sIndexPath = iNeed <= sizeof(arrIndex) ? arrIndex : (char*)xrtMalloc(iNeed);
 			if ( sIndexPath == NULL ) {
 				XS_HttpErrorPage(pRec, 500);
 				goto cleanup;
@@ -993,15 +816,9 @@ static void XS_HttpStatic(XS_HttpRecord* pRec)
 			sIndexPath[iBase + tName.Size] = '\0';
 			hFile = XS_HttpRootOpenFile(pSite->pRoot, sIndexPath, &tInfo);
 			if ( hFile == NULL ) {
-				/* 磁盘未命中该候选 → 同一候选路径查包内兜底
-				 * （此前循环外统一兜底时 sIndexPath 已释放置空，
-				 * 兜底恒 miss；且多候选只覆盖最后一个） */
-				const unsigned char* pMem =
-					XS_HttpVfsServe(pRec, sIndexPath);
-
-				xrtFree(sIndexPath);
+				if ( XS_HttpVfsServe(pRec, sIndexPath) ) goto cleanup;
+				if ( sIndexPath != arrIndex ) xrtFree(sIndexPath);
 				sIndexPath = NULL;
-				if ( pMem != NULL ) { xrtFree(sDecoded); return; }
 			} else {
 				sSelected = sIndexPath;
 			}
@@ -1014,43 +831,17 @@ static void XS_HttpStatic(XS_HttpRecord* pRec)
 		sSelected = sRel;
 		hFile = XS_HttpRootOpenFile(pSite->pRoot, sSelected, &tInfo);
 		if ( hFile == NULL ) {
-			const unsigned char* pMem = XS_HttpVfsServe(pRec, sSelected);
-			if ( pMem != NULL ) { xrtFree(sDecoded); return; }
+			if ( XS_HttpVfsServe(pRec, sSelected) ) goto cleanup;
 			XS_HttpErrorPage(pRec, 404);
 			goto cleanup;
 		}
 	}
 
-	bHeadOnly = pRec->tHead.MethodCode == XHTTP_METHOD_HEAD;
-	{
-		XS_HttpResp tResp;
-
-		memset(&tResp, 0, sizeof(tResp));
-		tResp.iStatus = 200;
-		tResp.sContentType = XS_HttpMime(sSelected);
-		tResp.iContentLength = tInfo.Size;
-		tResp.bHeadOnly = bHeadOnly;
-		if ( pSite->iCount > 0 ) {
-			memcpy(tResp.arrExtra, pSite->arrFields,
-				sizeof(xhttpfield) * pSite->iCount);
-			tResp.iExtraCount = pSite->iCount;
-		}
-		if ( !XS_HttpRespond(pRec, &tResp) ) {
-			pRec->bWriteFailed = true;
-			goto cleanup;
-		}
-	}
-	if ( !bHeadOnly && tInfo.Size > 0 ) {
-		if ( !XS_HttpSendFileData(pRec, hFile, tInfo.Size) ) {
-			pRec->bWriteFailed = true;
-		}
-		hFile = NULL;	/* SendFileData 无论成败都接管 */
-	}
+	XS_HttpServeFile(pRec, sSelected, tInfo.Size, hFile, NULL);
 
 cleanup:
-	if ( hFile != NULL ) xrtClose(hFile);
-	xrtFree(sIndexPath);
-	xrtFree(sDecoded);
+	if ( sIndexPath != arrIndex ) xrtFree(sIndexPath);
+	if ( sDecoded != arrPath ) xrtFree(sDecoded);
 }
 
 /* ============================================================
@@ -1080,7 +871,7 @@ static int XS_HttpBodyReady(XS_HttpRecord* pRec)
 		size_t iLocal = 0;
 
 		if ( iGot > sizeof(arrChunk) ) iGot = sizeof(arrChunk);
-		if ( XS_HttpPeekAt(pRec, pRec->iProbeOffset, arrChunk, iGot) != iGot ) {
+		if ( xrtNetBufPeek(XS_HttpBuffer(pRec), pRec->iProbeOffset, arrChunk, iGot) != iGot ) {
 			return 0;
 		}
 		while ( iLocal < iGot ) {
@@ -1152,6 +943,7 @@ static int XS_HttpDrainBody(XS_HttpRecord* pRec)
 	unsigned char arrChunk[XS_HTTP_BODY_WINDOW];
 	xhttp1errorinfo tErr;
 
+	if ( xrtHttp1BodyDone(&pRec->tBody) ) return 1;
 	for ( ; ; ) {
 		size_t iAvail = XS_HttpAvail(pRec);
 		size_t iGot;
@@ -1160,7 +952,7 @@ static int XS_HttpDrainBody(XS_HttpRecord* pRec)
 		xhttp1bodystatus eBody;
 
 		iGot = iAvail > sizeof(arrChunk) ? sizeof(arrChunk) : iAvail;
-		if ( iGot > 0 && XS_HttpPeek(pRec, arrChunk, iGot) != iGot ) {
+		if ( iGot > 0 && xrtNetBufPeek(XS_HttpBuffer(pRec), 0, arrChunk, iGot) != iGot ) {
 			return 0;
 		}
 		tData.Data = arrChunk;
@@ -1231,7 +1023,8 @@ static const xtlsstreamevents g_XS_HttpTlsTakenEvents = {
 static bool XS_HttpDispatch(XS_HttpRecord* pRec)
 {
 	XS_HttpRuntime* pRuntime = pRec->pRuntime;
-	XS_ScriptRuntime* pScript = XS_ScriptAcquireHost(pRec->pHost);
+	bool bScript = pRuntime->arrHdrCache[pRec->iSite]->bScript;
+	XS_ScriptRuntime* pScript = bScript ? XS_ScriptAcquireHost(pRec->pHost) : NULL;
 	XS_HttpReq tReq;
 	XS_RequestResult eResult = XS_FALLBACK;
 	uint64 iWireBefore = pRec->tBody.WireBytes;
@@ -1245,9 +1038,7 @@ static bool XS_HttpDispatch(XS_HttpRecord* pRec)
 	tReq.body = &pRec->tBody;
 	tReq.host = pRec->pHost;
 	tReq.server = pRuntime->pServer;
-	if ( pRec->pHost->DevFile != NULL && pRec->pHost->DevFile[0] != '\0' &&
-	     (pRec->pHost->DevLang == NULL || strcmp(pRec->pHost->DevLang, "c") == 0) &&
-	     pScript == NULL ) {
+	if ( bScript && !pScript ) {
 		XS_HttpErrorPage(pRec, 503);
 		XS_HttpFinishRequest(pRec, true);
 		return false;
@@ -1297,7 +1088,7 @@ static bool XS_HttpDispatch(XS_HttpRecord* pRec)
 	}
 	XS_ScriptRelease(pScript);
 	if ( eResult != XS_OK && eResult != XS_FALLBACK ) {
-		/* ABI 外的返回值没有可恢复语义；禁止误当作成功后复用连接。 */
+		/* XS_HTTP_ERROR 和未知返回值都不能复用连接。 */
 		XS_HttpFinishRequest(pRec, true);
 		return false;
 	}
@@ -1387,6 +1178,7 @@ static void XS_HttpDrive(XS_HttpRecord* pRec)
 			if ( bClose ) return;
 		}
 		/* phase == HEAD */
+		pRec->iSite = 0;
 		pRec->pHost = pRuntime->pDefaultHost;
 		pRec->tReg.pHost = pRec->pHost;
 		xrtHttp1HeadInit(&pRec->tHead, pRec->arrFields, XS_HTTP_MAX_FIELDS);
@@ -1411,9 +1203,9 @@ static void XS_HttpDrive(XS_HttpRecord* pRec)
 			return;
 		}
 		{
-			XS_VHostResult eRoute = XS_VHostRouteHead(&pRuntime->tVHosts,
+			XS_VHostResult eRoute = XS_VHostRouteHead(&pRuntime->pGeneration->tVHosts,
 				&pRec->tHead, pRec->tHead.Version == XHTTP_VERSION_1_1,
-				&pRec->pHost);
+				&pRec->pHost, &pRec->iSite, &pRec->tPath);
 
 			if ( eRoute != XS_VHOST_FOUND ) {
 				pRec->pHost = pRuntime->pDefaultHost;
@@ -1457,7 +1249,8 @@ static void XS_HttpDrive(XS_HttpRecord* pRec)
 			return;
 		}
 		pRec->iProbeOffset = 0;
-		if ( !xrtHttp1BodyInit(&pRec->tProbeBody, &pRec->tPlan,
+		if ( pRec->tPlan.Mode == XHTTP1_BODY_CHUNKED &&
+		     !xrtHttp1BodyInit(&pRec->tProbeBody, &pRec->tPlan,
 			pRec->arrProbeTrailers, XS_HTTP_MAX_TRAILERS, &pRec->tBodyLimits) ) {
 			XS_HttpErrorPage(pRec, 400);
 			XS_HttpFinishRequest(pRec, true);
@@ -1578,52 +1371,32 @@ static const xnetstreamevents g_XS_HttpStreamEvents = {
 	XS_HttpOnLowWater, XS_HttpOnDrain, XS_HttpOnClose
 };
 
-static bool XS_HttpOnAccept(xnetlistener* pListener, xnetstream* pStream, ptr pData)
-{
-	XS_ListenerSlot* pSlot = (XS_ListenerSlot*)pData;
-	XS_HttpRuntime* pRuntime = NULL;
-	XS_ServerGeneration* pGeneration = NULL;
-	XS_HttpRecord* pRec = (XS_HttpRecord*)xrtCalloc(1, sizeof(XS_HttpRecord));
+static const xtlsstreamevents g_XS_HttpTlsStreamEvents;
 
-	(void)pListener;
-	if ( pRec == NULL ) return false;
-	pRec->tReg.iReferences = 1;
-	if ( !XS_ListenerSlotAcquireConnection(pSlot, 0, (void**)&pRuntime, &pGeneration) ) {
-		XS_HttpRecordRelease(pRec);
-		return false;
-	}
-	pRec->tReg.pGeneration = pGeneration;
-	if ( xrtAtomic32Load(&pRuntime->tStopping, XMEMORY_ACQUIRE) != 0 ) {
-		XS_HttpRecordRelease(pRec);
-		return false;
-	}
-	pRec->pRuntime = pRuntime;
-	pRec->pHost = pRuntime->pDefaultHost;
-	pRec->tReg.pHost = pRuntime->pDefaultHost;
-	pRec->tReg.pTcp = pStream;
-	xrtHttp1HeadInit(&pRec->tHead, pRec->arrFields, XS_HTTP_MAX_FIELDS);
-	if ( !XS_RegistryAdd(&pRuntime->tRegistry, &pRec->tReg) ) {
-		XS_HttpRecordRelease(pRec);
-		return false;
-	}
-	if ( !xrtNetStreamSetData(pStream, pRec) ) {
-		XS_RegistryRemove(&pRuntime->tRegistry, &pRec->tReg);
-		XS_HttpRecordRelease(pRec);
+static bool XS_HttpAccept(XS_ListenerSlot* pSlot, xnetstream* pTcp, xtlsstream* pTls)
+{
+	void* runtime;
+	XS_HttpRecord* r = XS_StreamNew(pSlot, pTcp, pTls, sizeof(*r), &runtime);
+	if ( !r ) return false;
+	XS_HttpRuntime* pRuntime = runtime;
+	r->pRuntime = pRuntime;
+	r->pHost = r->tReg.pHost = pRuntime->pDefaultHost;
+	xrtHttp1HeadInit(&r->tHead, r->arrFields, XS_HTTP_MAX_FIELDS);
+	if ( !XS_StreamBind(&pRuntime->tRegistry, &r->tReg, &g_XS_HttpTlsStreamEvents) ) {
+		XS_HttpRecordRelease(r);
 		return false;
 	}
 	return true;
 }
 
-static void XS_HttpOnListenerClose(xnetlistener* pListener, ptr pData)
+static bool XS_HttpOnAccept(xnetlistener* pListener, xnetstream* pStream, ptr pData)
 {
-	XS_ListenerSlot* pSlot = (XS_ListenerSlot*)pData;
-
-	XS_ListenerSlotResourceClose(pSlot, XS_LISTENER_RESOURCE_PLAIN);
-	xrtNetListenerDestroy(pListener);
+	(void)pListener;
+	return XS_HttpAccept(pData, pStream, NULL);
 }
 
 static const xnetlistenerevents g_XS_HttpListenerEvents = {
-	XS_HttpOnAccept, NULL, XS_HttpOnListenerClose
+	XS_HttpOnAccept, NULL, XS_TcpOnListenerClose
 };
 
 /* TLS 形态 shim */
@@ -1684,93 +1457,17 @@ static const xtlsstreamevents g_XS_HttpTlsStreamEvents = {
 
 static bool XS_HttpTlsOnAccept(xtlslistener* pListener, xtlsstream* pStream, ptr pData)
 {
-	XS_ListenerSlot* pSlot = (XS_ListenerSlot*)pData;
-	XS_HttpRuntime* pRuntime = NULL;
-	XS_ServerGeneration* pGeneration = NULL;
-	XS_HttpRecord* pRec = (XS_HttpRecord*)xrtCalloc(1, sizeof(XS_HttpRecord));
-
 	(void)pListener;
-	if ( pRec == NULL ) return false;
-	pRec->tReg.iReferences = 1;
-	if ( !XS_TlsAcquireConnection(pSlot, pStream, (void**)&pRuntime, &pGeneration) ) {
-		XS_HttpRecordRelease(pRec);
-		return false;
-	}
-	pRec->tReg.pGeneration = pGeneration;
-	if ( xrtAtomic32Load(&pRuntime->tStopping, XMEMORY_ACQUIRE) != 0 ) {
-		XS_HttpRecordRelease(pRec);
-		return false;
-	}
-	pRec->pRuntime = pRuntime;
-	pRec->pHost = pRuntime->pDefaultHost;
-	pRec->tReg.pHost = pRuntime->pDefaultHost;
-	pRec->tReg.pTls = pStream;
-	xrtHttp1HeadInit(&pRec->tHead, pRec->arrFields, XS_HTTP_MAX_FIELDS);
-	if ( !XS_RegistryAdd(&pRuntime->tRegistry, &pRec->tReg) ) {
-		XS_HttpRecordRelease(pRec);
-		return false;
-	}
-	if ( !xrtTlsStreamSetEvents(pStream, &g_XS_HttpTlsStreamEvents, pRec) ) {
-		XS_RegistryRemove(&pRuntime->tRegistry, &pRec->tReg);
-		XS_HttpRecordRelease(pRec);
-		return false;
-	}
-	return true;
-}
-
-static void XS_HttpTlsOnListenerClose(xtlslistener* pListener, ptr pData)
-{
-	XS_ListenerSlot* pSlot = (XS_ListenerSlot*)pData;
-
-	XS_ListenerSlotResourceClose(pSlot, XS_LISTENER_RESOURCE_TLS);
-	xrtTlsListenerDestroy(pListener);
+	return XS_HttpAccept(pData, NULL, pStream);
 }
 
 static const xtlslistenerevents g_XS_HttpTlsListenerEvents = {
-	XS_HttpTlsOnAccept, XS_TlsHandshakeError, NULL, XS_HttpTlsOnListenerClose
+	XS_HttpTlsOnAccept, XS_TlsHandshakeError, NULL, XS_TlsOnListenerClose
 };
 
 /* ============================================================
  * idle 扫描 / 启动 / 停止
  * ============================================================ */
-
-static void XS_HttpSweepProc(xnetworker* pWorker, uint64 iId, xnetresult iResult, ptr pData)
-{
-	XS_HttpRuntime* pRuntime = (XS_HttpRuntime*)pData;
-	XS_ServerGeneration* pGeneration = XS_GenerationTimerFinish(&pRuntime->tSweepTimer);
-
-	(void)pWorker; (void)iId;
-	if ( pGeneration == NULL ) return;
-	if ( iResult == XNET_RESULT_OK &&
-	     xrtAtomic32Load(&pRuntime->tStopping, XMEMORY_ACQUIRE) == 0 ) {
-		(void)XS_RegistrySweepIdle(&pRuntime->tRegistry, pRuntime->iIdleMs);
-		{
-			uint64 iInterval = pRuntime->iIdleMs / 2;
-
-			if ( iInterval > 1000 ) iInterval = 1000;
-			if ( iInterval < 10 ) iInterval = 10;
-			if ( XS_GenerationTimerSchedule(pRuntime->pGeneration,
-				iInterval, XS_HttpSweepProc, pData,
-				pRuntime, &pRuntime->tSweepTimer) != 0 &&
-			     xrtAtomic32Load(&pRuntime->tStopping, XMEMORY_ACQUIRE) != 0 ) {
-				XS_GenerationTimerCancelOwner(pRuntime->pGeneration, pRuntime);
-			}
-		}
-	}
-	XS_GenerationActivityRelease(pGeneration);
-	XS_GenerationRelease(pGeneration);
-}
-
-static bool XS_HttpScheduleSweep(XS_HttpRuntime* pRuntime)
-{
-	uint64 iInterval = pRuntime->iIdleMs / 2;
-
-	if ( iInterval > 1000 ) iInterval = 1000;
-	if ( iInterval < 10 ) iInterval = 10;
-	return XS_GenerationTimerSchedule(pRuntime->pGeneration,
-		iInterval, XS_HttpSweepProc, pRuntime,
-		pRuntime, &pRuntime->tSweepTimer) != 0;
-}
 
 /* 装配期渲染一个 host 的 static.headers：JSON 遍历与字符串拷贝只发生在这里。
  * 报文形态 "name\0value\0" 依次排布进 blob，字段视图直接指入 —— 请求路径零处理 */
@@ -1800,8 +1497,9 @@ static XS_HttpHostHdrs* XS_HttpHdrCacheBuild(
 
 	pHdrs = (XS_HttpHostHdrs*)xrtCalloc(1, sizeof(XS_HttpHostHdrs));
 	if ( pHdrs == NULL ) return NULL;
-	pHdrs->pHost = pHost;
-	sRoot = XS_HttpHostRoot(NULL, pHost);
+	pHdrs->bDenyDot = true;
+	pHdrs->bScript = XS_HostHasScript(pHost);
+	sRoot = XS_HttpHostRoot(pHost);
 	if ( sRoot == NULL ) {
 		snprintf(sErr, iErrCap, "http host '%s' static root path allocation failed",
 			pHost->Name != NULL ? pHost->Name : "?");
@@ -1811,8 +1509,6 @@ static XS_HttpHostHdrs* XS_HttpHdrCacheBuild(
 	if ( pHdrs->pRoot == NULL ) {
 		/* 站点 VFS 单文件模式：磁盘根缺失不阻断装配——
 		 * 请求期 XS_HttpVfsServe 以包内条目兜底（pRoot 留空） */
-		extern bool XS_VfsActive(void);
-
 		if ( !XS_VfsActive() ) {
 			const xerror* pError = xrtGetError();
 			const char* sMessage = pError != NULL ? xrtErrorMessage(pError) : NULL;
@@ -1835,9 +1531,7 @@ static XS_HttpHostHdrs* XS_HttpHdrCacheBuild(
 	}
 	pOption = xrtValueObjectGet(pStatic, XRT_STR_LITERAL("deny_dotfiles"));
 	if ( pOption != NULL ) {
-		bool bValue;
-
-		if ( !xrtValueGetBool(pOption, &bValue) ) {
+		if ( !xrtValueGetBool(pOption, &pHdrs->bDenyDot) ) {
 			snprintf(sErr, iErrCap,
 				"http host '%s' static.deny_dotfiles expect bool",
 				pHost->Name != NULL ? pHost->Name : "?");
@@ -1975,18 +1669,6 @@ failed:
 	return NULL;
 }
 
-static const XS_HttpHostHdrs* XS_HttpHdrCacheFind(XS_HttpRuntime* pRuntime, XS_HostInfo* pHost)
-{
-	uint32 i;
-
-	for ( i = 0; i < pRuntime->iHdrCacheCount; i++ ) {
-		if ( pRuntime->arrHdrCache[i]->pHost == pHost ) {
-			return pRuntime->arrHdrCache[i];
-		}
-	}
-	return NULL;
-}
-
 static bool XS_HttpHdrCacheBuildAll(
 	XS_HttpRuntime* pRuntime,
 	XS_ServerInfo* pServer,
@@ -2000,22 +1682,12 @@ static bool XS_HttpHdrCacheBuildAll(
 	if ( pRuntime->arrHdrCache == NULL ) {
 		return false;
 	}
-	{
-		XS_HttpHostHdrs* pHdrs;
-
-		if ( pServer->DefaultHost->Enabled ) {
-			pHdrs = XS_HttpHdrCacheBuild(pServer->DefaultHost, sErr, iErrCap);
-			if ( pHdrs == NULL ) return false;
-			pRuntime->arrHdrCache[pRuntime->iHdrCacheCount++] = pHdrs;
-		}
-	}
-	for ( i = 0; i < pServer->HostCount; i++ ) {
-		XS_HttpHostHdrs* pHdrs;
-
-		if ( !pServer->Hosts[i]->Enabled ) continue;
-		pHdrs = XS_HttpHdrCacheBuild(pServer->Hosts[i], sErr, iErrCap);
-		if ( pHdrs == NULL ) return false;
-		pRuntime->arrHdrCache[pRuntime->iHdrCacheCount++] = pHdrs;
+	pRuntime->iHdrCacheCount = iTotal;
+	for ( i = 0; i < iTotal; i++ ) {
+		XS_HostInfo* pHost = XS_VHostAt(&pRuntime->pGeneration->tVHosts, i);
+		if ( !pHost->Enabled ) continue;
+		pRuntime->arrHdrCache[i] = XS_HttpHdrCacheBuild(pHost, sErr, iErrCap);
+		if ( pRuntime->arrHdrCache[i] == NULL ) return false;
 	}
 	return true;
 }
@@ -2094,7 +1766,6 @@ static bool XS_HttpStartEx(
 	pRuntime->pServer = pServer;
 	pRuntime->pDefaultHost = pServer->DefaultHost;
 	pRuntime->pGeneration = (XS_ServerGeneration*)pServer->Generation;
-	xrtAtomic32Init(&pRuntime->tStopping, 0);
 	pServer->Runtime = pRuntime;
 
 	for ( i = 0; i <= pServer->HostCount; i++ ) {
@@ -2134,9 +1805,6 @@ static bool XS_HttpStartEx(
 		snprintf(sErr, iErrCap, "registry init failed");
 		return false;
 	}
-	if ( !XS_VHostTableBuild(pServer, &pRuntime->tVHosts, sErr, iErrCap) ) {
-		return false;
-	}
 
 	/* 限额旋钮：header_limit / path_limit / body_limit / idle_timeout */
 	xrtNetListenConfigInit(&tNetDef);
@@ -2172,7 +1840,7 @@ static bool XS_HttpStartEx(
 	}
 	if ( !XS_CustomReadUIntDefault(pServer->Custom, "idle_timeout", &iVal,
 		XS_IDLE_TIMEOUT_DEFAULT_MS, sErr, iErrCap) ) return false;
-	pRuntime->iIdleMs = iVal;
+	pRuntime->tRegistry.iIdleMs = iVal;
 	if ( !XS_HttpHdrCacheBuildAll(pRuntime, pServer, sErr, iErrCap) ) {
 		if ( sErr[0] == '\0' ) {
 			snprintf(sErr, iErrCap, "http static site cache allocation failed");
@@ -2310,12 +1978,7 @@ static bool XS_HttpStartEx(
 			return false;
 		}
 	}
-	if ( pRuntime->iIdleMs > 0 ) {
-		if ( !XS_HttpScheduleSweep(pRuntime) ) {
-			snprintf(sErr, iErrCap, "http server '%s' idle timer start failed", pServer->Name);
-			return false;
-		}
-	}
+	XS_RegistryWatch(&pRuntime->tRegistry, NULL);
 	printf("[xs] server '%s' http%s %s on %s:%u", pServer->Name,
 		pRuntime->bTls ? "+https" : "",
 		bStartEndpoint ? (bAcceptEndpoint ? "ready" : "bound") : "prepared",
@@ -2344,34 +2007,7 @@ static bool XS_HttpHandoff(XS_HttpRuntime* pOld, XS_HttpRuntime* pNew)
 
 static void XS_HttpStop(XS_HttpRuntime* pRuntime)
 {
-	XS_ListenerSlot* pSlot;
-	XS_ListenerResources tResources;
-
-	if ( pRuntime == NULL ) {
-		return;
-	}
-	if ( xrtAtomic32Exchange(&pRuntime->tStopping, 1, XMEMORY_ACQ_REL) != 0 ) return;
-	XS_GenerationTimerCancelOwner(pRuntime->pGeneration, pRuntime);
-	XS_RegistryStopAccepting(&pRuntime->tRegistry);
-	pSlot = pRuntime->pListenerSlot;
-	pRuntime->pListenerSlot = NULL;
-	if ( pSlot != NULL && XS_ListenerSlotBeginClose(pSlot, pRuntime, &tResources) ) {
-		if ( tResources.pPlain != NULL ) {
-			xrtNetListenerClose(tResources.pPlain);
-			xrtNetListenerDestroy(tResources.pPlain);
-		}
-		if ( tResources.pTls != NULL ) {
-			xrtTlsListenerClose(tResources.pTls);
-			xrtTlsListenerDestroy(tResources.pTls);
-		}
-	}
-}
-
-static void XS_HttpCloseConnections(XS_HttpRuntime* pRuntime)
-{
-	if ( pRuntime != NULL ) {
-		XS_RegistryCloseAll(&pRuntime->tRegistry);
-	}
+	if ( pRuntime ) XS_StreamStop(pRuntime, &pRuntime->pListenerSlot, &pRuntime->tRegistry);
 }
 
 static void XS_HttpUnit(XS_HttpRuntime* pRuntime)
@@ -2381,7 +2017,6 @@ static void XS_HttpUnit(XS_HttpRuntime* pRuntime)
 	}
 	XS_RegistryUnit(&pRuntime->tRegistry);
 	XS_HttpHdrCacheUnit(pRuntime);
-	XS_VHostTableUnit(&pRuntime->tVHosts);
 	XS_TlsTableUnit(&pRuntime->tTls);
 	if ( pRuntime->pListenerSlot != NULL ) {
 		XS_ListenerSlotDestroyEmpty(pRuntime->pListenerSlot);

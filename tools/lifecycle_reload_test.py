@@ -96,6 +96,7 @@ def write_config(
                 "ip": "127.0.0.1",
                 "port": port,
                 "recv_limit": recv_limit,
+                "idle_timeout": 1500 if marker == 0 else 0,
                 "config_marker": marker,
                 "host_default": {
                     "name": "app",
@@ -220,6 +221,10 @@ def main() -> int:
                 old.request("GET", "/swapstat")
                 assert old.getresponse().read() == b"0"
                 assert get(port_a, "/swapstat") == (200, "1")
+                # A retired generation must keep enforcing its own idle policy.
+                assert old.sock is not None
+                old.sock.settimeout(4)
+                assert old.sock.recv(1) == b"", "retired HTTP did not expire"
                 old.close()
 
                 # 同端点配置换代：listener 原地切槽；旧连接仍看到旧配置。
@@ -296,7 +301,7 @@ def main() -> int:
                 draining.request("GET", "/swapstat")
                 assert draining.getresponse().read() == b"2"
                 assert get(port_b, "/swapstat") == (200, "3")
-                draining.close()
+                # Leave this retired connection open across process shutdown.
 
                 # 再换回原端口，覆盖动态配置快照所有权的二次释放。
                 write_config(app / "xs.json", port_a, marker=4, root_marker=4)
@@ -306,13 +311,40 @@ def main() -> int:
                 assert result["status"] == "succeeded", result
                 wait_refused(port_b)
                 assert get(port_a, "/swapstat") == (200, "4")
+
+                path = app / "xs.json"
+                config = json.loads(path.read_text(encoding="utf-8"))
+                config["services"].extend(
+                    {"enabled": False, "class": "http", "ip": "127.0.0.1",
+                     "name": f"inactive{i}", "port": 15001+i} for i in range(128))
+                path.write_text(json.dumps(config), encoding="utf-8")
+                for _ in range(2):  # add disabled services, then reuse them
+                    result = wait_reload(port_a, submit_reload(port_a, "/reload-all"))
+                    assert result["status"] == "succeeded", result
+                for service in config["services"]:
+                    service["config_marker"] = 5
+                path.write_text(json.dumps(config), encoding="utf-8")
+                result = wait_reload(port_a, submit_reload(port_a, "/reload-all"))
+                assert result["status"] == "failed", result
+                assert get(port_a, "/configstat") == (200, "4")
+
+                # A stopped reader may leave queued SendFile data forever.
+                with (app / "wwwroot" / "slow.bin").open("wb") as large:
+                    large.truncate(32 << 20)
+                slow = http.client.HTTPConnection("127.0.0.1", port_a, timeout=5)
+                held_connections.append(slow)
+                slow.sock = socket.socket()
+                slow.sock.settimeout(5)
+                slow.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)
+                slow.sock.connect(("127.0.0.1", port_a))
+                slow.request("GET", "/slow.bin")
+                response = slow.getresponse()
+                assert response.status == 200 and response.length == 32 << 20
             finally:
                 if hammer_stop is not None:
                     hammer_stop.set()
                 if hammer_thread is not None:
                     hammer_thread.join(timeout=3)
-                for connection in held_connections:
-                    connection.close()
                 if process.poll() is None:
                     if os.name == "nt":
                         process.send_signal(signal.CTRL_BREAK_EVENT)
@@ -324,6 +356,9 @@ def main() -> int:
                     process.kill()
                     process.wait(timeout=5)
                     raise AssertionError("server did not drain within test timeout")
+                finally:
+                    for connection in held_connections:
+                        connection.close()
 
         output = log_path.read_text(encoding="utf-8", errors="replace")
         assert process.returncode == 0, output[-2000:]

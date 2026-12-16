@@ -95,12 +95,12 @@ static void XS_AcmeConfigFree(XS_AcmeConfig* pConfig)
 	memset(pConfig, 0, sizeof(*pConfig));
 }
 
+#if defined(XS_USE_XACME)
 static char* XS_AcmeDupN(const char* sText, size_t iSize)
 {
 	return xrtStrDupN(sText, iSize);
 }
 
-#if defined(XS_USE_XACME)
 
 #include <xacme/features.h>	/* XACME_MODULE_ALL → 全特性提升（宿主 TU 无逐源 defines） */
 #include <xrt/acme.h>

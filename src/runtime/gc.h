@@ -74,6 +74,7 @@ static void XS_GenerationFinalize(XS_ServerGeneration* pGeneration)
 		xrtMutexDestroy(pGeneration->pPublishLock);
 		pGeneration->pPublishLock = NULL;
 	}
+	XS_VHostTableUnit(&pGeneration->tVHosts);
 	xrtFree(pGeneration);
 
 	/* 动态 generation 共享不可变配置 revision；最后一个终态者释放整棵树。 */

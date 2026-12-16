@@ -15,6 +15,7 @@ import json
 import random
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -100,6 +101,9 @@ def make_site(dir_: Path, dev_inc: str | None = None) -> None:
     hosts = [{"enabled": True, "name": f"h{i}", "host": f"h{i}.local",
               "path": "wwwroot", "devlang": "c", "devfile": "main.c"}
              for i in range(4)]
+    hosts[3]["host"] += ";" + ";".join(f"alias{i:03d}.local" for i in reversed(range(128)))
+    hosts[3]["static"] = {"headers": {"X-Site": "last"}}
+    hosts.insert(2, {"name": "off", "enabled": False, "host": "disabled.local"})
     if dev_inc is not None:
         # 回归：超长 dev_inc 段（512~1007）曾写穿 512 栈缓冲
         for h in hosts:
@@ -184,6 +188,16 @@ def main() -> int:
                 code, body = http_get("/index.html", host=f"h{i}.local")
                 check(f"shared packed script host h{i}",
                       code == 200 and b"pack-index" in body)
+            conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=5)
+            try:
+                for key, site_header in [("Alias000.LOCAL:80", "last"), ("alias064.local", "last"),
+                                         ("alias127.local", "last"), ("missing.local", None)]:
+                    conn.request("GET", "/index.html", headers={"Host": key})
+                    response = conn.getresponse()
+                    check(f"alias and cache index {key}",
+                          response.getheader("X-Site") == site_header and b"pack-index" in response.read())
+            finally:
+                conn.close()
             code, body = http_get("/about.html")
             check("GET /about.html 200", code == 200 and b"pack-about" in body)
             code, body = http_get("/big.js")
@@ -234,6 +248,20 @@ def main() -> int:
         finally:
             wait_down(proc)
 
+        # Damage a stored body only. The archive index and other entries remain valid.
+        data = runexe.read_bytes()
+        assert data.count(b"pack-about") == 1
+        runexe.write_bytes(data.replace(b"pack-about", b"pack-abouX"))
+        proc = subprocess.Popen([str(runexe)], cwd=str(rundir),
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            check("valid entries still readable", wait_up(PORT) and http_get("/")[0] == 200)
+            check("unreadable indexed file returns 500", http_get("/about.html")[0] == 500)
+        finally:
+            wait_down(proc)
+        shutil.copy2(packed, runexe)
+        shutil.copymode(exe, runexe)
+
         # ---- 8. --no-vfs ----
         proc = subprocess.Popen([str(runexe), "--no-vfs"], cwd=str(rundir),
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -258,10 +286,18 @@ def main() -> int:
             "#include <xsbase.h>\n"
             "XS_RequestResult RequestProc(XS_HttpReq* req)\n"
             "{ (void)req; return XS_FALLBACK; }\n", encoding="utf-8")
+        large = bytes(range(256)) * 16384
+        (www2 / "large.bin").write_bytes(large)
+        with socket.socket() as tls_sock:
+            tls_sock.bind(("127.0.0.1", 0))
+            tls_port = tls_sock.getsockname()[1]
         (siteidx / "xs.json").write_text(
             json.dumps({"services": [{"enabled": True, "class": "http",
                        "name": "t2", "ip": "127.0.0.1", "port": PORT,
+                       "tls": True, "ip_tls": "127.0.0.1", "port_tls": tls_port,
                        "host_default": {"enabled": True, "name": "h",
+                                        "tls_cert": str(ROOT / "release/tls/xtps_cert.pem"),
+                                        "tls_key": str(ROOT / "release/tls/xtps_key.pem"),
                                         "host": "h.local", "path": "wwwroot",
                                         "devlang": "c", "devfile": "main.c",
                                         "static": {"index": ["home.html",
@@ -281,6 +317,16 @@ def main() -> int:
                                 text=True, encoding="utf-8", errors="replace")
         try:
             check("server up without disk root", wait_up(PORT))
+            conn = http.client.HTTPSConnection("127.0.0.1", tls_port, timeout=8,
+                                                context=ssl._create_unverified_context())
+            try:
+                conn.request("GET", "/large.bin")
+                response = conn.getresponse()
+                check("TLS packed data across partial writes", response.read() == large)
+                conn.request("GET", "/home.html")
+                check("TLS packed next request", b"pack-home-index" in conn.getresponse().read())
+            finally:
+                conn.close()
             code, body = http_get("/")
             check("GET / honors static.index candidates",
                   code == 200 and b"pack-home-index" in body, f"status={code}")

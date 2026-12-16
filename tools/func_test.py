@@ -36,6 +36,7 @@ def fail(name, detail=''):
 def config_matrix():
     cases = [
         ('bad-json', '{ not json', 'parse'),
+        ('bad-json-location', '{\n "services": [\n ] @\n}', 'line 3'),
         ('bad-class', '{"services":[{"class":"ftp","name":"x","port":1}]}', 'class'),
         ('dup-name', '{"services":[{"class":"tcp","name":"x","port":1},{"class":"tcp","name":"x","port":2}]}', 'duplicate'),
         ('missing-port', '{"services":[{"class":"tcp","name":"x"}]}', 'port'),
@@ -49,6 +50,8 @@ def config_matrix():
                             '"header_limit":"large"}]}', "header_limit' expect int"),
         ('custom-int-negative', '{"services":[{"class":"http","name":"x","port":1,'
                                 '"idle_timeout":-1}]}', "idle_timeout' expect non-negative"),
+        ('process-stream-limit', '{"engine":{"stream_limit":-1},"services":[]}', 'engine.stream_limit'),
+        ('process-ws-limit', '{"engine":{"ws_memory_limit":-1},"services":[]}', 'engine.ws_memory_limit'),
         ('static-type', '{"services":[{"class":"http","name":"x","port":1,'
                         '"host_default":{"static":[]}}]}', "field 'static' expect object"),
         ('static-header-invalid', '{"services":[{"class":"http","name":"x","port":1,'
@@ -473,7 +476,7 @@ XS_RequestResult RequestProc(XS_HttpReq* pReq)
         '\t\t\treturn XS_TAKEOVER;\n\t\t}\n\t\t'
         'if ( PathIs(pReq, "/nested") ) {\n'
         '\t\t\treturn ReplyLit(pReq, NestedCompile() ? 200 : 500, '
-        '"text/plain", "nested") ? XS_OK : XS_OK;\n\t\t}\n\t\t'
+        '"text/plain", "nested");\n\t\t}\n\t\t'
         'if ( PathIs(pReq, "/text") ) {')
     fixture_main.write_text(fixture_text, encoding='utf-8')
     ports = {}
@@ -628,6 +631,9 @@ XS_RequestResult RequestProc(XS_HttpReq* pReq)
 
         # B2 body 上限：body_limit=16384 → 超限请求明确 413/断连。
         try:
+            status, body = local_http('/echo', method='POST', body=b'y' * 8193)
+            if status != 200 or body != b'y' * 8193:
+                fail('behavior/echo-truncated', f'status={status} length={len(body)}')
             s3, _ = local_http('/echo', method='POST', body=b'x' * 300000)
             if s3 != 413:
                 fail('behavior/body-limit', f'status={s3} expect 413')
@@ -641,12 +647,12 @@ XS_RequestResult RequestProc(XS_HttpReq* pReq)
             b'Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n')
         try:
             chunk_status, chunk_body = raw_http_parts(
-                http_port, (chunk_head, b'4\r\nte', b'st\r\n0\r', b'\n\r\n'))
+                http_port, (chunk_head, b'4\r\nte', b'st\r\n3\r\n123\r\n0\r', b'\n\r\n'))
             malformed_status, _ = raw_http_parts(
                 http_port, (chunk_head, b'Z\r\nbad\r\n0\r\n\r\n'))
             over_status, _ = raw_http_parts(
                 http_port, (chunk_head, b'4e20\r\n'))
-            if chunk_status != 200 or b'test' not in chunk_body:
+            if chunk_status != 200 or chunk_body != b'test123':
                 fail('behavior/chunked-fragmented',
                      f'status={chunk_status} body={chunk_body[:50]!r}')
             if malformed_status != 400:

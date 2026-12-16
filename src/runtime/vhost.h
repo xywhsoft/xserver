@@ -4,23 +4,24 @@
 /*
  * HTTP / WebSocket 共用的不可变虚拟主机路由表。
  *
- * 表在 server generation 候选装配期构建，发布后只读，随 driver runtime
- * 一起释放。请求热路径不复制 Host 字符串、不拆分配置、不取得全局拓扑。
+ * 表在 server generation 候选装配期构建，发布后只读，随代释放。
+ * 请求热路径不复制 Host 字符串、不拆分配置、不取得全局拓扑。
  */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "../sdk/xsbase.h"
 
 typedef struct XS_VHostAlias {
-	char*			sName;
-	size_t			iNameSize;
-	XS_HostInfo*		pHost;
+	xstrview		tName;	/* 借用本代不可变 Host 字符串 */
+	uint32			iSite;	/* 0 默认，1..HostCount 对应 Hosts[i-1] */
 } XS_VHostAlias;
 
 typedef struct XS_VHostTable {
-	XS_HostInfo*		pDefault;	/* disabled 时为 NULL */
+	XS_ServerInfo*		pServer;
+	uint32			iCapacity;
 	XS_VHostAlias*		pAliases;
 	uint32			iAliasCount;
 } XS_VHostTable;
@@ -33,79 +34,63 @@ typedef enum XS_VHostResult {
 
 static void XS_VHostTableUnit(XS_VHostTable* pTable)
 {
-	uint32 i;
-
-	if ( pTable == NULL ) return;
-	for ( i = 0; i < pTable->iAliasCount; i++ ) {
-		xrtFree(pTable->pAliases[i].sName);
-	}
 	xrtFree(pTable->pAliases);
 	memset(pTable, 0, sizeof(*pTable));
 }
 
+static int XS_VHostCompare(const void* a, const void* b)
+{
+	return xrtStrCaseCompare(((const XS_VHostAlias*)a)->tName, ((const XS_VHostAlias*)b)->tName);
+}
+
+static XS_HostInfo* XS_VHostAt(const XS_VHostTable* pTable, uint32 iSite)
+{
+	return iSite ? pTable->pServer->Hosts[iSite - 1] : pTable->pServer->DefaultHost;
+}
+
 static bool XS_VHostAliasAdd(
 	XS_VHostTable* pTable,
-	XS_HostInfo* pHost,
+	uint32 iSite,
 	xstrview tText,
 	char* sErr,
 	size_t iErrCap)
 {
 	xhttpauthority tAuthority;
-	XS_VHostAlias* pAliases;
-	char* sName;
-	uint32 i;
-
 	if ( tText.Size == 0 || !xrtHttpHostParse(tText, &tAuthority) ||
 	     tAuthority.Host.Size == 0 ||
 	     (tAuthority.Flags & XHTTP_AUTHORITY_HAS_PORT) != 0 ) {
 		snprintf(sErr, iErrCap, "host '%s' has invalid domain alias",
-			pHost != NULL && pHost->Name != NULL ? pHost->Name : "?");
+			XS_VHostAt(pTable, iSite)->Name);
 		return false;
 	}
-	for ( i = 0; i < pTable->iAliasCount; i++ ) {
-		xstrview tExisting = xrtStrViewN(
-			pTable->pAliases[i].sName,
-			pTable->pAliases[i].iNameSize);
-
-		if ( xrtHttpHostEqual(tExisting, tAuthority.Host) ) {
-			snprintf(sErr, iErrCap,
-				"duplicate virtual host alias '%.*s' (%s and %s)",
-				(int)tAuthority.Host.Size, tAuthority.Host.Data,
-				pTable->pAliases[i].pHost->Name != NULL ?
-					pTable->pAliases[i].pHost->Name : "?",
-				pHost != NULL && pHost->Name != NULL ? pHost->Name : "?");
+	if ( pTable->iAliasCount == pTable->iCapacity ) {
+		uint64 n = pTable->iCapacity ? (uint64)pTable->iCapacity * 2 : 4;
+		if ( n > SIZE_MAX / sizeof(XS_VHostAlias) || n > UINT32_MAX ) {
+			snprintf(sErr, iErrCap, "too many virtual host aliases");
 			return false;
 		}
+		XS_VHostAlias* p = xrtRealloc(pTable->pAliases, (size_t)n * sizeof(*p));
+		if ( p == NULL ) {
+			snprintf(sErr, iErrCap, "out of memory while building virtual host aliases");
+			return false;
+		}
+		pTable->pAliases = p;
+		pTable->iCapacity = (uint32)n;
 	}
-	sName = xrtStrDupN(tAuthority.Host.Data, tAuthority.Host.Size);
-	if ( sName == NULL ) {
-		snprintf(sErr, iErrCap, "out of memory while building virtual host aliases");
-		return false;
-	}
-	pAliases = (XS_VHostAlias*)xrtRealloc(pTable->pAliases,
-		(size_t)(pTable->iAliasCount + 1) * sizeof(XS_VHostAlias));
-	if ( pAliases == NULL ) {
-		xrtFree(sName);
-		snprintf(sErr, iErrCap, "out of memory while building virtual host aliases");
-		return false;
-	}
-	pTable->pAliases = pAliases;
-	pTable->pAliases[pTable->iAliasCount].sName = sName;
-	pTable->pAliases[pTable->iAliasCount].iNameSize = tAuthority.Host.Size;
-	pTable->pAliases[pTable->iAliasCount].pHost = pHost;
+	pTable->pAliases[pTable->iAliasCount].tName = tAuthority.Host;
+	pTable->pAliases[pTable->iAliasCount].iSite = iSite;
 	pTable->iAliasCount++;
 	return true;
 }
 
 static bool XS_VHostAddHost(
 	XS_VHostTable* pTable,
-	XS_HostInfo* pHost,
-	bool bRequireAlias,
+	uint32 iSite,
 	char* sErr,
 	size_t iErrCap)
 {
 	const char* pSeg;
-	bool bAdded = false;
+	XS_HostInfo* pHost = XS_VHostAt(pTable, iSite);
 
 	if ( pHost == NULL || !pHost->Enabled ) return true;
 	if ( pHost->Name == NULL || pHost->Name[0] == '\0' ) {
@@ -113,7 +98,7 @@ static bool XS_VHostAddHost(
 		return false;
 	}
 	if ( pHost->Host == NULL || pHost->Host[0] == '\0' ) {
-		if ( bRequireAlias ) {
+		if ( iSite != 0 ) {
 			snprintf(sErr, iErrCap, "virtual host '%s' requires domain alias", pHost->Name);
 			return false;
 		}
@@ -137,14 +122,9 @@ static bool XS_VHostAddHost(
 			return false;
 		}
 		tAlias = xrtStrViewN(pSeg, iLen);
-		if ( !XS_VHostAliasAdd(pTable, pHost, tAlias, sErr, iErrCap) ) return false;
-		bAdded = true;
+		if ( !XS_VHostAliasAdd(pTable, iSite, tAlias, sErr, iErrCap) ) return false;
 		if ( pEnd == NULL ) break;
 		pSeg = pEnd + 1;
-	}
-	if ( bRequireAlias && !bAdded ) {
-		snprintf(sErr, iErrCap, "virtual host '%s' requires domain alias", pHost->Name);
-		return false;
 	}
 	return true;
 }
@@ -162,10 +142,21 @@ static bool XS_VHostTableBuild(
 		return false;
 	}
 	memset(pTable, 0, sizeof(*pTable));
-	if ( pServer->DefaultHost->Enabled ) pTable->pDefault = pServer->DefaultHost;
-	if ( !XS_VHostAddHost(pTable, pServer->DefaultHost, false, sErr, iErrCap) ) goto Failed;
-	for ( i = 0; i < pServer->HostCount; i++ ) {
-		if ( !XS_VHostAddHost(pTable, pServer->Hosts[i], true, sErr, iErrCap) ) goto Failed;
+	pTable->pServer = pServer;
+	for ( i = 0; i <= pServer->HostCount; i++ ) {
+		if ( !XS_VHostAddHost(pTable, i, sErr, iErrCap) ) goto Failed;
+	}
+	if ( pTable->iAliasCount > 1 ) {
+		qsort(pTable->pAliases, pTable->iAliasCount, sizeof(XS_VHostAlias), XS_VHostCompare);
+		for ( i = 1; i < pTable->iAliasCount; i++ ) {
+			XS_VHostAlias* p = &pTable->pAliases[i];
+			if ( xrtHttpHostEqual(p[-1].tName, p->tName) ) {
+				snprintf(sErr, iErrCap, "duplicate virtual host alias '%.*s' (%s and %s)",
+					(int)p->tName.Size, p->tName.Data, XS_VHostAt(pTable, p[-1].iSite)->Name,
+					XS_VHostAt(pTable, p->iSite)->Name);
+				goto Failed;
+			}
+		}
 	}
 	return true;
 
@@ -174,39 +165,30 @@ Failed:
 	return false;
 }
 
-static XS_VHostResult XS_VHostRouteName(
-	const XS_VHostTable* pTable,
-	xstrview tName,
-	XS_HostInfo** ppHost)
+/* HTTP Host 的等价关系与 xrtStrCaseCompare 都只折叠 ASCII 大小写。 */
+static uint32 XS_VHostFind(const XS_VHostTable* pTable, xstrview tName)
 {
-	uint32 i;
-
-	if ( ppHost != NULL ) *ppHost = NULL;
-	if ( pTable == NULL || ppHost == NULL || tName.Size == 0 ) {
-		return XS_VHOST_BAD_REQUEST;
+	uint32 lo = 0, hi = pTable->iAliasCount;
+	if ( hi <= 32 ) {
+		for ( uint32 i = 0; i < hi; i++ )
+			if ( xrtHttpHostEqual(pTable->pAliases[i].tName, tName) ) return pTable->pAliases[i].iSite;
+		return 0;
 	}
-	for ( i = 0; i < pTable->iAliasCount; i++ ) {
-		xstrview tAlias = xrtStrViewN(
-			pTable->pAliases[i].sName,
-			pTable->pAliases[i].iNameSize);
-
-		if ( xrtHttpHostEqual(tAlias, tName) ) {
-			*ppHost = pTable->pAliases[i].pHost;
-			return XS_VHOST_FOUND;
-		}
+	while ( lo < hi ) {
+		uint32 mid = lo + (hi - lo) / 2;
+		int c = xrtStrCaseCompare(pTable->pAliases[mid].tName, tName);
+		if ( c == 0 ) return pTable->pAliases[mid].iSite;
+		if ( c < 0 ) lo = mid + 1;
+		else hi = mid;
 	}
-	if ( pTable->pDefault != NULL ) {
-		*ppHost = pTable->pDefault;
-		return XS_VHOST_FOUND;
-	}
-	return XS_VHOST_NOT_FOUND;
+	return 0;
 }
 
 static XS_VHostResult XS_VHostRouteHead(
 	const XS_VHostTable* pTable,
 	const xhttp1head* pHead,
 	bool bRequireHost,
-	XS_HostInfo** ppHost)
+	XS_HostInfo** ppHost, uint32* piSite, xstrview* pPath)
 {
 	const xhttpfield* pField = NULL;
 	xhttpauthority tHost;
@@ -224,25 +206,21 @@ static XS_VHostResult XS_VHostRouteHead(
 	if ( !xrtHttpTargetParse(pHead->Method, pHead->Target, &tTarget) ) {
 		return XS_VHOST_BAD_REQUEST;
 	}
-	if ( eNext == XHTTP_NEXT_END ) {
-		if ( bRequireHost ) return XS_VHOST_BAD_REQUEST;
-		if ( tTarget.Form == XHTTP_TARGET_ABSOLUTE ||
-		     tTarget.Form == XHTTP_TARGET_AUTHORITY ) {
-			return XS_VHostRouteName(pTable, tTarget.Host.Host, ppHost);
-		}
-		if ( pTable->pDefault != NULL ) {
-			*ppHost = pTable->pDefault;
-			return XS_VHOST_FOUND;
-		}
-		return XS_VHOST_NOT_FOUND;
+	if ( eNext == XHTTP_NEXT_END && bRequireHost ) return XS_VHOST_BAD_REQUEST;
+	/* absolute-form/CONNECT 从 request-target 取 authority，Host 仍须合法。 */
+	uint32 iSite = 0;
+	if ( tTarget.Form == XHTTP_TARGET_ABSOLUTE || tTarget.Form == XHTTP_TARGET_AUTHORITY )
+		iSite = XS_VHostFind(pTable, tTarget.Host.Host);
+	else if ( eNext == XHTTP_NEXT_ITEM ) iSite = XS_VHostFind(pTable, tHost.Host);
+	XS_HostInfo* pHost = XS_VHostAt(pTable, iSite);
+	if ( pHost == NULL || !pHost->Enabled ) return XS_VHOST_NOT_FOUND;
+	*ppHost = pHost;
+	if ( piSite != NULL ) *piSite = iSite;
+	if ( pPath != NULL ) {
+		*pPath = tTarget.Path;
+		if ( pPath->Size == 0 && tTarget.Form == XHTTP_TARGET_ABSOLUTE ) *pPath = XRT_STR_LITERAL("/");
 	}
-	/* absolute-form/CONNECT 的有效 authority 来自 request-target；
-	 * Host 字段仍必须单一且语法有效，但不参与路由。 */
-	if ( tTarget.Form == XHTTP_TARGET_ABSOLUTE ||
-	     tTarget.Form == XHTTP_TARGET_AUTHORITY ) {
-		return XS_VHostRouteName(pTable, tTarget.Host.Host, ppHost);
-	}
-	return XS_VHostRouteName(pTable, tHost.Host, ppHost);
+	return XS_VHOST_FOUND;
 }
 
 #endif

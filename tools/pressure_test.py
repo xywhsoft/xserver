@@ -39,29 +39,34 @@ THRESHOLDS = {
 }
 
 
-def wait_port(port: int, timeout: float = 10.0) -> bool:
+def wait_ready(port: int, timeout: float = 10.0) -> bool:
+    # Listeners bind before all scripts have initialized.
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
         try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            conn.request("GET", "/ready")
+            response = conn.getresponse()
+            if response.status == 200 and response.read() == b"ready":
                 return True
-        except OSError:
-            time.sleep(0.1)
+        except (OSError, http.client.HTTPException):
+            pass
+        finally:
+            conn.close()
+        time.sleep(0.05)
     return False
 
 
-def stop_process(proc: subprocess.Popen[object]) -> None:
+def stop_process(proc: subprocess.Popen[object]) -> bool:
     if proc.poll() is not None:
-        return
+        return False
     try:
-        if os.name == "nt":
-            proc.send_signal(signal.CTRL_BREAK_EVENT)
-        else:
-            proc.send_signal(signal.SIGTERM)
-        proc.wait(timeout=12)
+        proc.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGTERM)
+        return proc.wait(timeout=12) == 0
     except (OSError, ValueError, subprocess.TimeoutExpired):
         proc.kill()
         proc.wait(timeout=5)
+        return False
 
 
 def bench(name, worker):
@@ -97,9 +102,10 @@ def http_worker(stop, _idx):
         try:
             connection.request("GET", "/text")
             response = connection.getresponse()
-            if response.read() != b"xs3 http ok":
+            if response.read() != b"xs3 http ok" or response.status != 200:
                 err += 1
-            n += 1
+            else:
+                n += 1
         except Exception:  # noqa: BLE001
             err += 1
             connection.close()
@@ -224,7 +230,7 @@ def main() -> int:
                 [str(executable), str(config_path)], cwd=str(RELEASE),
                 stdout=log_file, stderr=subprocess.STDOUT, **popen_options)
             try:
-                if not wait_port(PORTS["main"]):
+                if not wait_ready(PORTS["main"]):
                     print("FAIL startup")
                     return 1
                 time.sleep(0.5)
@@ -234,7 +240,11 @@ def main() -> int:
                 ok = bench("udp", udp_worker) and ok
                 ok = bench("ws", ws_worker) and ok
             finally:
-                stop_process(proc)
+                stopped = stop_process(proc)
+        output = (temp_dir / "xs_pressure.log").read_text(encoding="utf-8", errors="replace")
+        if not stopped or "engine stopped" not in output or "[xs] bye" not in output:
+            print("FAIL graceful shutdown", output[-1200:])
+            ok = False
     print("PRESSURE PASS" if ok else "PRESSURE FAIL")
     return 0 if ok else 1
 

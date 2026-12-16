@@ -35,7 +35,12 @@ static void XS_ServersDrain(XS_App* pApp)
 
 		if ( pServer == NULL ) continue;
 		XS_ServerDriverStop(pServer);
-		XS_ServerDriverCloseConnections(pServer);
+	}
+	/* registry 直到 driver 最终析构才摘链，覆盖所有已从拓扑移出的旧代。 */
+	(void)XS_RegistryPoll(XS_SWEEP_CLOSE);
+	for ( i = 0; i < pApp->ServerCount; i++ ) {
+		XS_ServerInfo* pServer = pApp->Servers[i];
+		if ( pServer == NULL ) continue;
 		/* custom 资源对 xs 不透明：先让 ServiceUnit 主动关闭，TCC 暂不卸载。 */
 		if ( strcmp(pServer->Class, "custom") == 0 ) {
 			XS_ScriptRequestUnitHost(pServer->DefaultHost);
@@ -60,6 +65,7 @@ static void XS_ShutdownServers(XS_App* pApp)
 	}
 	/* 退役后最后一个脚本活动先触发 ServiceUnit，使脚本可释放其公开 lease；
 	 * lease 本身仍无超时等待，归零后才允许引擎进入最终停止。 */
+	XS_RegistryDrain();
 	XS_TopologyWaitLeases();
 }
 

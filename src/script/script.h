@@ -117,6 +117,12 @@ static void XS_ScriptCallUnit(XS_ScriptRuntime* pRuntime)
 	}
 }
 
+static bool XS_HostHasScript(XS_HostInfo* pHost)
+{
+	return pHost->DevFile != NULL && pHost->DevFile[0] != '\0' &&
+	       (pHost->DevLang == NULL || strcmp(pHost->DevLang, "c") == 0);
+}
+
 static XS_ScriptRuntime* XS_ScriptAcquireHost(XS_HostInfo* pHost)
 {
 	XS_ScriptRuntime* pRuntime = NULL;

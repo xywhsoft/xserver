@@ -15,6 +15,7 @@
 
 #include "../sdk/xsbase.h"
 #include "../core/limits.h"
+#include "vhost.h"
 
 typedef enum XS_GenerationPublishState {
 	XS_GENERATION_PREPARING = 0,
@@ -54,6 +55,7 @@ struct XS_ServerGeneration {
 	xatomic32		tPublishState;	/* 0 preparing, 1 published, 2 discarded */
 	XS_GenerationTimer*	pTimers;	/* lifecycle timer；退役时全部取消 */
 	XS_ServerInfo*		pServer;
+	XS_VHostTable		tVHosts;	/* 脚本初始化前校验，发布后只读 */
 	void*			pDriverRuntime;
 	void*			pConfigOwner;
 	bool			bFreeServer;

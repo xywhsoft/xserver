@@ -155,6 +155,7 @@ static void check_cache(void)
 	g_XS_Vfs.pEntries = xrtCalloc(1, sizeof(XS_VfsEntry));
 	assert(g_XS_Vfs.pCacheLock != NULL && g_XS_Vfs.pEntries != NULL);
 	g_XS_Vfs.Header.EntryCount = 1;
+	xrtAtomicPtrInit(&g_XS_Vfs.pEntries[0].pCached, NULL);
 	g_XS_Vfs.pEntries[0].OrigSize = 1;
 	g_XS_Vfs.pEntries[0].CompSize = 1;
 	g_XS_Vfs.pEntries[0].OrigCrc32 = XS_VfsCrc32(0, "X", 1);
@@ -163,7 +164,7 @@ static void check_cache(void)
 	size_t size = 0;
 	assert(XS_VfsEntryData(0, &size) == NULL);
 	xrtMemDebugFailClear();
-	assert(g_XS_Vfs.iCachedBytes == 0 && g_XS_Vfs.pEntries[0].pCached == NULL);
+	assert(g_XS_Vfs.iCachedBytes == 0 && xrtAtomicPtrLoad(&g_XS_Vfs.pEntries[0].pCached, XMEMORY_ACQUIRE) == NULL);
 	for ( unsigned i = 0; i < 4; i++ ) {
 		threads[i] = xrtThreadCreate(race_cache, NULL, 0);
 		assert(threads[i] != NULL);
@@ -173,10 +174,11 @@ static void check_cache(void)
 		xrtThreadDestroy(threads[i]);
 	}
 	assert(g_XS_Vfs.iCachedBytes == 1);
-	xrtFree(g_XS_Vfs.pEntries[0].pCached);
-	g_XS_Vfs.pEntries[0].pCached = NULL;
+	xrtFree(xrtAtomicPtrLoad(&g_XS_Vfs.pEntries[0].pCached, XMEMORY_ACQUIRE));
+	xrtAtomicPtrStore(&g_XS_Vfs.pEntries[0].pCached, NULL, XMEMORY_RELEASE);
 	g_XS_Vfs.iCachedBytes = XS_VFS_CACHE_BYTES_LIMIT;
-	assert(XS_VfsEntryData(0, &size) == NULL);
+	bool full = false;
+	assert(XS_VfsEntryRead(0, &size, &full) == NULL && full);
 	assert(xrtClose(g_XS_Vfs.hSelf));
 	assert(xrtFileDelete(path));
 	xrtFree(path);
@@ -287,6 +289,7 @@ static void check_lzma_entry_read(void)
 		assert(memcmp(tool, original, original_size) == 0 && memcmp(runtime, original, original_size) == 0);
 		free(tool); xrtFree(runtime);
 		XS_VfsEntry entry = {0};
+		xrtAtomicPtrInit(&entry.pCached, NULL);
 		entry.Method = 1;
 		entry.CompSize = (uint32_t)compressed_size;
 		entry.OrigSize = original_size;
@@ -298,10 +301,10 @@ static void check_lzma_entry_read(void)
 		runtime = (uint8_t*)XS_VfsEntryDataLocked(0, &size);
 		assert(runtime != NULL && size == original_size && g_XS_Vfs.iCachedBytes == original_size);
 		assert(XS_VfsEntryDataLocked(0, &size) == runtime);
-		xrtFree(entry.pCached); entry.pCached = NULL; g_XS_Vfs.iCachedBytes = 0;
+		xrtFree(xrtAtomicPtrLoad(&entry.pCached, XMEMORY_ACQUIRE)); xrtAtomicPtrStore(&entry.pCached, NULL, XMEMORY_RELEASE); g_XS_Vfs.iCachedBytes = 0;
 		entry.OrigCrc32 ^= 1;
 		assert(XS_VfsEntryDataLocked(0, &size) == NULL);
-		assert(entry.pCached == NULL && g_XS_Vfs.iCachedBytes == 0);
+		assert(xrtAtomicPtrLoad(&entry.pCached, XMEMORY_ACQUIRE) == NULL && g_XS_Vfs.iCachedBytes == 0);
 		xmemdebugsnapshot baseline;
 		xrtClearError(); xrtMemDebugSnapshot(&baseline);
 		for ( unsigned failure = 0; failure < 3; failure++ ) {
@@ -310,12 +313,12 @@ static void check_lzma_entry_read(void)
 			assert(xrtMemDebugFailTriggered());
 			xrtMemDebugFailClear(); xrtClearError(); xrtMemDebugSnapshot(&after);
 			assert(after.LiveBytes == baseline.LiveBytes && after.LiveCount == baseline.LiveCount);
-			assert(entry.pCached == NULL && g_XS_Vfs.iCachedBytes == 0);
+			assert(xrtAtomicPtrLoad(&entry.pCached, XMEMORY_ACQUIRE) == NULL && g_XS_Vfs.iCachedBytes == 0);
 		}
 		/* A short entry read must release the temporary input buffer. */
 		assert(xrtFileResize(g_XS_Vfs.hSelf, compressed_size - 1u));
 		assert(XS_VfsEntryDataLocked(0, &size) == NULL);
-		assert(entry.pCached == NULL && g_XS_Vfs.iCachedBytes == 0);
+		assert(xrtAtomicPtrLoad(&entry.pCached, XMEMORY_ACQUIRE) == NULL && g_XS_Vfs.iCachedBytes == 0);
 		xrtClearError(); xrtMemDebugSnapshot(&after);
 		assert(after.LiveBytes == baseline.LiveBytes && after.LiveCount == baseline.LiveCount);
 		assert(decode_vfs_bytes(compressed, compressed_size - 1u, original_size) == NULL);
