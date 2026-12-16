@@ -9,7 +9,7 @@ VFS 布局（与 XS_TccCreate 的 include/lib 路径一一对应）：
 
 压缩：LZMA（tools/tcc_vfs_lzma_pack.exe），压缩无收益或过小则 STORE。
 用法：python tools/gen_tcc_resources.py [sqlite] [xtp] [--store]
-输出：src/script/tcc_builtin_resources.c
+输出：.build/generated/tcc_builtin_resources.c
 """
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ RES_TCC = ROOT / "res" / "tcc"
 PACK_TOOL = ROOT / "tools" / (
     "tcc_vfs_lzma_pack.exe" if os.name == "nt" else "tcc_vfs_lzma_pack"
 )
-OUTPUT = ROOT / "src" / "script" / "tcc_builtin_resources.c"
+OUTPUT = ROOT / ".build" / "generated" / "tcc_builtin_resources.c"
 
 # (虚拟路径, 源文件) —— SDK 三件套来自源码目录，res 只承载 TCC 环境
 SDK_FILES = [
