@@ -22,6 +22,13 @@
 #include "checked.h"
 #include "limits.h"
 
+#if defined(__linux__) && defined(__GLIBC__)
+#if __GLIBC_PREREQ(2, 33)
+#include <malloc.h>
+#define XS_HAS_IDLE_TRIM 1
+#endif
+#endif
+
 /* 宿主侧应用状态（契约结构体之外的装配信息，不进 ABI） */
 struct XS_AcmeConfig;				/* acme.h 稍后给出完整定义 */
 typedef struct XS_App {
@@ -29,6 +36,8 @@ typedef struct XS_App {
 	xvalue*			Root;			/* xs.json 根对象（弹掉 services 后即根 Custom） */
 	int64			StreamLimit;
 	int64			StreamBufferLimit;
+	int64			HttpBodyLimit;
+	int64			IdleTrimBytes;
 	int64			RetiredLimit;
 	int64			WsMemoryLimit;
 	uint32			EngineWorkers;		/* 0 = xrt 默认 */
@@ -649,6 +658,8 @@ static bool XS_ConfigBuild(const char* sSource, xvalue* pRoot, XS_App* pApp)
 		struct { const char* key; int64* out; } limits[] = {
 			{ "stream_limit", &pApp->StreamLimit },
 			{ "stream_buffer_limit", &pApp->StreamBufferLimit },
+			{ "http_body_limit", &pApp->HttpBodyLimit },
+			{ "idle_trim_bytes", &pApp->IdleTrimBytes },
 			{ "ws_memory_limit", &pApp->WsMemoryLimit },
 			{ "retired_limit", &pApp->RetiredLimit }
 		};
@@ -660,6 +671,12 @@ static bool XS_ConfigBuild(const char* sSource, xvalue* pRoot, XS_App* pApp)
 				return false;
 			}
 		}
+#ifndef XS_HAS_IDLE_TRIM
+		if ( pApp->IdleTrimBytes ) {
+			snprintf(pApp->ParseError, sizeof(pApp->ParseError), "engine.idle_trim_bytes requires Linux glibc 2.33+");
+			return false;
+		}
+#endif
 		if ( pApp->RetiredLimit > UINT32_MAX ) {
 			snprintf(pApp->ParseError, sizeof(pApp->ParseError), "engine.retired_limit out of range");
 			return false;

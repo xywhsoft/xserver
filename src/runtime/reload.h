@@ -717,6 +717,8 @@ static bool XS_ReloadEngineConfigCompatible(const XS_App* pCurrent, const XS_App
 	const char* changed =
 		pCurrent->StreamLimit != pFresh->StreamLimit ? "stream_limit" :
 		pCurrent->StreamBufferLimit != pFresh->StreamBufferLimit ? "stream_buffer_limit" :
+		pCurrent->HttpBodyLimit != pFresh->HttpBodyLimit ? "http_body_limit" :
+		pCurrent->IdleTrimBytes != pFresh->IdleTrimBytes ? "idle_trim_bytes" :
 		pCurrent->WsMemoryLimit != pFresh->WsMemoryLimit ? "ws_memory_limit" :
 		pCurrent->RetiredLimit != pFresh->RetiredLimit ? "retired_limit" : NULL;
 	if ( changed ) {

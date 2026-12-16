@@ -62,7 +62,7 @@ def check(executable,secure):
             for kind in ('cert','key'):shutil.copy2(ROOT/f'release/tls/xtps_{kind}.pem',site/f'{kind}.pem')
             service.update(tls=True,port=plain,port_tls=port)
             service['host_default'].update(tls_cert='cert.pem',tls_key='key.pem')
-        config=site/'xs.json';config.write_text(json.dumps({'services':[service]}))
+        config=site/'xs.json';config.write_text(json.dumps({'engine':{'workers':2,'http_body_limit':1},'services':[service]}))
         def connect():
             s=socket.create_connection(('127.0.0.1',port),timeout=5)
             if secure:
@@ -85,8 +85,12 @@ def check(executable,secure):
                     except OSError:time.sleep(.05)
                 else:raise AssertionError('host did not start')
                 with connect() as s:
-                    s.sendall(b'GET /takeover HTTP/1.1\r\nHost: localhost\r\n\r\n')
+                    s.sendall(b'GET /takeover HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\nx')
                     body=read_head(s)
+                    # The application owns the unread byte now. HTTP capacity is reusable before Close.
+                    with connect() as other:
+                        other.sendall(b'GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\ny')
+                        assert read_head(other)==b'OK'
                     while len(body)<10:
                         chunk=s.recv(10-len(body))
                         assert chunk,'HTTP idle incorrectly closed the taken-over connection'

@@ -94,7 +94,12 @@ static bool XS_EngineStartup(XS_App* pApp)
 	xnetengineconfig tCfg;
 	uint32 i;
 
+	xnetbufpoolconfig pool;
 	xrtNetEngineConfigInit(&tCfg);
+	xrtNetBufPoolConfigInit(&pool);
+	/* TLS 解密按密文长度借块，明文会沿用整块。留出记录开销，超出仍走动态分配。 */
+	pool.BlockSize[XNET_BUFFER_CLASS_COUNT - 1] = XTLS_RECORD_PLAINTEXT_MAX + 1024u;
+	tCfg.BufferPool = &pool;
 	if ( pApp->EngineWorkers > 0 ) {
 		tCfg.Workers = pApp->EngineWorkers;
 	}

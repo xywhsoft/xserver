@@ -2,11 +2,21 @@
 
 **xs 是 xrt 的落地化部署工具。** 它把 xrt 的网络、协议、TLS、并发、数据能力装配成一个由配置文件驱动的可执行程序，并在运行时把 C 脚本编译进进程。xrt 才是主要的那个；xs 只负责部署，不提供框架、不提供治理、不教应用怎么做事。
 
-现有能力：五大协议（http(+https)/ws(+wss)/tcp(+tcps)/udp/custom）、期望状态热重载（latest-wins/整代候选/原子发布/自动排空回收）、可选库门控（sqlite、xtp、xllm、xmail 系列、md4c、xacme，可组合、支持依赖自动展开与 all 全选）、dev_inc/dev_lib 应用 SDK 目录、静态层四旋钮、Windows/Linux 双平台回归与四层测试体系（冒烟/功能/压力/攻防演练，历史记录为 6h 704 轮 0 失败）。遗留：xadmin 试点。
+xs 接受八种服务类型。每个服务可独立配置，在线重载先准备候选代，提交后由旧代排空已有连接。库按构建参数选用。
+
+| `class` | 脚本与扩展 | 传输 | 在线更新限制 |
+|---|---|---|---|
+| `http` | 可纯静态，按 host 选脚本 | HTTP / HTTPS | 同一监听端点仅支持兼容配置 |
+| `app` | 与 HTTP 相同，Windows 窗口可选 `webview` | HTTP / HTTPS | 修改窗口配置需重启 |
+| `ws` | 每个启用的 host 提供 WsText 或 WsBinary | WS / WSS | 已连接客户端沿用原脚本 |
+| `tcp` | 默认 host 脚本 | TCP / TLS | 已连接客户端沿用原脚本 |
+| `udp` | 默认 host 脚本 | UDP | 可交接兼容端点 |
+| `xrudp` | 默认 host 脚本和 `xrudp` 扩展 | XRUDP | 保留监听时须满足传输配置交接条件 |
+| `mqtt` | 原生服务，需 `xmqtt` 扩展，无脚本 | 仅明文 TCP | 保留监听时不能改变 broker 配置 |
+| `custom` | 默认 host 脚本自行装配 | 由应用决定 | 修改、增删需重启 |
 
 维护方向：现阶段冻结功能范围，以代码质量和隐藏缺陷修复为主。优先检查资源所有权、并发与重载生命周期、异常清理、输入边界以及跨平台行为；每个修复先保留复现用例，再补回归测试并独立提交。目录部署与打包部署都纳入基线验证。
 
-- 协议：HTTP 每请求虚拟主机路由（脚本+静态根）、WS 握手期路由并固定 host/脚本、TCP/TCP+TLS、UDP、custom 手动装配
 - 热重载：独立 controller、提交前 latest-wins ticket、reload-all 共享不可变配置 revision、候选 listener 先 bind 但不接入、host/server/all 均以完整 server generation 原子发布；旧代停止新接入后由终态引用自然排空，协议回调以连接记录和具体流的临时引用抵御同步 Close 重入，`ServiceUnit` 与最终析构交给专用 reaper，无泄漏、无宽限/超时强拆
 - 可选库：`build.bat all`（全部可选库）/ `bash build.sh sqlite xtp xllm xsmtp ...`，参数可组合、可去重，邮件协议库自动携带 xmail 基础库；同一扩展清单控制原生编译、VFS 头文件和 TCC 符号导入
 - 测试：`test.bat` / `bash test.sh`（正式构建、动态端口冒烟、功能边界、generation 生命周期、明文/TLS reload 矩阵与失败清理）、`tools/func_test.py`（配置失败清理、监听半启动回滚、虚拟主机/静态根、header/chunked 边界、静态发送中断、嵌套 TCC 并发、ticket 环碰撞）、`tools/lifecycle_reload_test.py`（旧 keep-alive、初始化发布屏障、拓扑 lease 与 Root 换代）、`tools/reload_matrix_test.py`（HTTP(S)/TCP(S)/UDP/WS(S) 同端点换代及跨服务 lease 回收）、`tools/pressure_test.py`、`tools/drill.py`；全部使用动态端口和临时配置，压力/演练进程会等待回收，重载破坏样本只操作临时脚本副本。
@@ -17,7 +27,7 @@ TCC 宿主吸收了 xlang（demo6）的成熟经验并推进到**单文件交付
 
 ## xs 做什么
 
-1. 五个协议入口：`http / ws / tcp / udp / custom`（custom 全手动）
+1. 按服务类型装配监听器和应用，支持同一进程运行多个服务
 2. xrt 环境导入 TCC（脚本直接调用 xrt API）
 3. 内置编译可选的扩展库（sqlite、libtcc 等，宏门控），一并导入 TCC
 4. 协议初始化能力：除 custom 外，握手、解析、分帧由 xs + xrt 完成
@@ -57,7 +67,7 @@ Linux 使用相同参数，例如 `bash build.sh sqlite xtp xllm xsmtp`；需要
 
 当前提供 31 个可选扩展，其中 xrt 扩展共 25 个。`build.bat all` 全部启用。单选 `graphqlite` 或 `sqlite-vec` 会自动携带 SQLite，组合构建也只编译一份 SQLite。两者在使用的数据库连接上显式启用。**xruntime 是 xlang 专属扩展，不进入 xs。** 更新 XRT 快照使用 `python tools/sync_xrt.py --source ../xrt`，上游模块清单同时控制源码、SDK、导出及生产依赖。
 
-`build.bat --list-extensions` 查看可选库；`build.bat sqlite xtp --dry-run` 查看实际构建命令。产物默认仍为 `release/xs.exe` 或 `release/xs`，可用 `--output` 指定其他位置。构建中间文件按平台和库组合隔离到 `.build/`，不会重写 `src/script/tcc_builtin_resources.c` 旧快照。
+`build.bat --list-extensions` 查看可选库；`build.bat sqlite xtp --dry-run` 查看实际构建命令。产物默认仍为 `release/xs.exe` 或 `release/xs`，可用 `--output` 指定其他位置。构建中间文件按平台和库组合隔离到 `.build/`，生成的资源不需要提交到源码目录。
 
 启用后，脚本直接 `#include <sqlite3.h>` / `#include <xtp.h>` / `#include <xllm.h>`，无需再定义 `XTP_IMPLEMENTATION`。脚本可用 `XS_USE_SQLITE`、`XS_USE_XTP`、`XS_USE_XLLM` 判断当前宿主能力，嵌套 `xsCreateTCC()` 环境也一致。
 
@@ -67,8 +77,33 @@ Linux 使用相同参数，例如 `bash build.sh sqlite xtp xllm xsmtp`；需要
 
 - 先等应用就绪再导流。示例站点的 `GET /ready` 应返回 200 和 `ready`。仅能连通端口时，监听器可能仍在等待所有服务初始化。
 - HTTP、TCP、WS 及其 TLS 连接在热重载后仍使用原代的 `idle_timeout`，默认 120000 毫秒，显式 0 关闭。HTTP 接管后的空闲策略由脚本负责。停机覆盖所有代，普通流先排空发送队列，约 5 秒后中止未结束的传输。宿主继续等终态回调和外借引用释放。
-- 可在 `engine` 设置 `stream_limit` 和 `ws_memory_limit`，分别限制进程内上述协议的总连接数和 WS 消息累积缓冲总字节数。两个字段默认 0，表示不额外限制。单代 `connection_limit` 与 `ws_memory_limit` 仍有效。修改进程上限需重启。数值应按目标机器压测结果设置，并为换代时的新连接预留容量。
-- JSON 语法错误会在解析器提供位置时显示文件、行、列。字段错误按字段或服务名提示。服务加载、预算和停机细节见[资源策略](docs/设计.md#b1-资源策略)。
+- HTTP 和 app 可在服务上设置 `header_timeout`、`body_timeout`、`send_timeout`，单位毫秒，默认 0 关闭。请求头和请求体分别从第一次发现数据不完整时计时，持续补发少量数据不会续期。发送队列有积压且实际写出字节数不变才计发送停滞时间。超时会中止传输。空闲 keep-alive 不计入请求头时间，接管后由应用负责。
+- 示例脚本的 `/reload-*` 等路径用于本地验证，生产应用请使用自己的入口。`/reload-status/<id>` 返回结果和 `message` 提示。启动日志不输出 Custom 内容。JSON 语法错误在解析器提供位置时显示文件、行、列，字段错误按字段或服务名提示。
+
+进程级配置写在根对象 `engine` 中。上限跨服务和新旧代生效，修改需重启。
+
+| 字段 | 含义 | 未配置或填 0 |
+|---|---|---|
+| `stream_limit` | HTTP、app、TCP、WS 及其 TLS 连接总数 | 不额外限制 |
+| `stream_buffer_limit` | 上述连接接入时按 TCP 接收上限与发送队列上限之和预留的字节数 | 不额外限制 |
+| `http_body_limit` | HTTP、app 及 HTTPS 正在接收或处理的请求体总字节数，含分块编码开销 | 不额外限制 |
+| `idle_trim_bytes` | Linux glibc 2.33+ 空闲回收所需的最少堆空闲字节数 | 不主动回收 |
+| `ws_memory_limit` | WS 消息累积缓冲总字节数 | 不额外限制 |
+| `retired_limit` | 允许同时等待回收的服务代数，含本次将替换或删除的服务 | 使用构建默认值，通常为 128 |
+
+例如，默认收发上限各 1 MiB，设置 `stream_buffer_limit` 为 1073741824 最多允许 512 条此类连接。预留只做准入记账，不会立即分配这部分内存。脚本、TLS、协议记录、VFS 等还会占用内存。按压测结果设置总量，并为新代接入预留空间。单代限制仍有效，详见[资源策略](docs/设计.md#b1-资源策略)。
+
+上传业务可同时设置 `engine.http_body_limit` 和服务的 `body_timeout`。例如 `http_body_limit` 为 67108864 时，最多同时预留 64 条声明为 1 MiB 的定长正文。分块请求逐次记账，包含分块格式和尾部字段。总量不足时尝试回 503 并关闭连接，无正文请求仍可处理。持续发送数据的客户端可能先看到连接重置。单请求超过服务限制仍回 413。该预算和收发预算分别校验，有重叠，不能相加估算 RSS。
+
+仅当突发流量后长期空闲、需要归还堆页时，再考虑 `idle_trim_bytes`。主线程采样到受管流和退役代持续归零 30 秒，且没有正在执行的重载，才检查 glibc 空闲量。每段空闲最多尝试一次，间隔至少 60 秒。回收可能带来短暂停顿与后续缺页，无法清空 XRT 对象池。在其他平台配置非零值会报错。
+
+可用下列命令在本机临时端口复测。混合负载同时运行 HTTP、TCP、UDP 和 WS。长稳测试会保留旧代连接并连续重载，输出进程内存、句柄数及最终回收结果。
+
+```sh
+python tools/test_http_limits.py --exe release/xs.exe
+python tools/pressure_test.py 30 --mixed --threads 2 --exe release/xs.exe
+python tools/soak_streams.py --connections 1000 --seconds 21600 --exe release/xs.exe
+```
 
 ## 单文件发布（站点 VFS）
 

@@ -297,6 +297,28 @@ static void XS_PrintVersion(void)
 	}
 }
 
+#ifdef XS_HAS_IDLE_TRIM
+/* 主线程在流量退去后至多尝试一次。采样只用于调度，不给接入加锁。 */
+static void XS_TrimIdleHeap(uint64 threshold)
+{
+	static uint64 lastBusy, next;
+	uint64 now = XS_IdleNow();
+	if ( xrtAtomic64Load(&g_XS_StreamBudget.Used, XMEMORY_RELAXED) ||
+	     xrtAtomic32Load(&g_XS_RetiredGenerations, XMEMORY_RELAXED) ) {
+		lastBusy = now;
+		return;
+	}
+	if ( !lastBusy || now < next || now - lastBusy < 30000 ) return;
+	xrtMutexLock(g_XS_Reload.pLock);
+	bool busy = g_XS_Reload.pActive != NULL;
+	xrtMutexUnlock(g_XS_Reload.pLock);
+	lastBusy = busy ? now : 0;
+	if ( busy ) return;
+	next = now + 60000;
+	if ( mallinfo2().fordblks >= threshold ) (void)malloc_trim(0);
+}
+#endif
+
 int main(int argc, char** argv)
 {
 	int iExit = 1;
@@ -473,7 +495,10 @@ int main(int argc, char** argv)
 	}
 	if ( tApp.RetiredLimit ) g_XS_RetiredLimit = (uint32)tApp.RetiredLimit;
 	XS_ByteBudgetInit(&g_XS_StreamBuffers, (uint64)tApp.StreamBufferLimit);
-	XS_ByteBudgetInit(&g_XS_StreamBudget, (uint64)tApp.StreamLimit);
+	/* 只开空闲回收时也需要流计数，UINT64_MAX 不限制实际接入数量。 */
+	XS_ByteBudgetInit(&g_XS_StreamBudget, !tApp.StreamLimit && tApp.IdleTrimBytes ?
+		UINT64_MAX : (uint64)tApp.StreamLimit);
+	XS_ByteBudgetInit(&g_XS_HttpBodies, (uint64)tApp.HttpBodyLimit);
 	XS_ByteBudgetInit(&g_XS_WsBudget, (uint64)tApp.WsMemoryLimit);
 	g_XS_RegistryLock = xrtMutexCreate();
 	if ( g_XS_RegistryLock == NULL || !XS_ReloadRuntimeInit(&tApp, sConfigPath) ) {
@@ -505,6 +530,9 @@ int main(int argc, char** argv)
 
 	printf("[xs] running, press Ctrl+C to stop\n");
 	while ( !g_XS_Stop ) {
+#ifdef XS_HAS_IDLE_TRIM
+		if ( tApp.IdleTrimBytes ) XS_TrimIdleHeap((uint64)tApp.IdleTrimBytes);
+#endif
 		xrtSleep(XS_RegistryPoll(XS_SWEEP_IDLE));
 	}
 

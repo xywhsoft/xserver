@@ -90,6 +90,112 @@ def recover(port):
         time.sleep(.04)
 
 
+LIMIT = 32768
+POST = b"POST /echo HTTP/1.1\r\nHost: localhost\r\n"
+CHUNKED = POST + b"Transfer-Encoding: chunked\r\n\r\n"
+
+
+def fixed(n):
+    return POST + b"Content-Length: %d\r\n\r\n" % n
+
+
+def response(reader, status=200, expected=None):
+    line = reader.readline()
+    assert line.startswith(b"HTTP/1.1 %d " % status), line
+    headers = http.client.parse_headers(reader)
+    data = reader.read(int(headers["Content-Length"]))
+    if expected is not None:
+        assert data == expected, (len(data), data[:80])
+    if status == 503:
+        assert headers["Connection"] == "close" and not data
+
+
+def body_budget(port, secure, cfg, config):
+    def request(data, status=200, expected=None):
+        with connect(port) as sock, sock.makefile("rb") as reader:
+            sock.sendall(data)
+            response(reader, status, expected)
+
+    full = b"x" * LIMIT
+    request(fixed(LIMIT + 1), 503)
+    request(fixed(1 << 21), 413)
+    request(fixed(LIMIT) + full, 200, full)  # previous timeouts released their reservations
+    config["services"][0]["body_timeout"] = 4000
+    cfg.write_text(json.dumps(config), encoding="utf8")
+    assert wait_reload(port, submit_reload(port, "/reload-all"))["status"] == "succeeded"
+    with connect(secure, True) as old, old.makefile("rb") as reader:
+        old.sendall(REQUEST + fixed(LIMIT))
+        response(reader, 200, BODY)
+        assert wait_reload(port, submit_reload(port, "/reload-all"))["status"] == "succeeded"
+        request(fixed(1) + b"x", 503)
+        request(REQUEST, 200, BODY)
+        old.sendall(full)
+        response(reader, 200, full)
+        request(fixed(LIMIT) + full, 200, full)
+
+    for target, tls in ((port, False), (secure, True)):
+        with connect(target, tls) as held, held.makefile("rb") as reader:
+            prefix = b"2\r\nab\r\n0\r\nX-Sum: "
+            held.sendall(REQUEST + CHUNKED + prefix)
+            response(reader, 200, BODY)
+            time.sleep(.05)
+            free = LIMIT - len(prefix)
+            request(fixed(free) + full[:free], 200, full[:free])
+            request(fixed(free + 1), 503)  # includes the incomplete trailer
+            held.sendall(b"yes\r\n\r\n" + REQUEST)
+            response(reader, 200, b"ab")
+            response(reader, 200, BODY)
+            # Exactly one budget per message, even if both arrive in one read.
+            data = b"z" * (LIMIT - 13)
+            wire = b"%x\r\n" % len(data) + data + b"\r\n0\r\n\r\n"
+            assert len(wire) == LIMIT
+            held.sendall(CHUNKED + wire + fixed(LIMIT) + full)
+            response(reader, 200, data)
+            response(reader, 200, full)
+            # A split trailer crossing the probe window and an ignored body before a pipeline.
+            padding = b"X-Pad: " + b"z" * 6000 + b"\r\n"
+            ignored = REQUEST[:-2] + padding * 7 + b"Transfer-Encoding: chunked\r\n\r\n"
+            held.sendall(ignored + b"3ff0\r\n" + b"c" * 16368 + b"\r\n0\r\nX-End: test\r\n\r\n" + REQUEST)
+            response(reader, 200, BODY)
+            response(reader, 200, BODY)
+            held.sendall(CHUNKED + b"8000\r\n" + full[:100])
+            time.sleep(.05)
+            held.sendall(full[100:])
+            response(reader, 503)
+        if tls:
+            # A rejected upload spans multiple TLS records. Even a trailing record
+            # must leave transport reads unblocked so EOF releases the second slot.
+            with connect(secure, True) as rejected, rejected.makefile("rb") as reader:
+                rejected.sendall(fixed(LIMIT + 1) + full)
+                response(reader, 503)
+            with connect(port) as probe:
+                check_pipeline(probe, 1)
+                recover(port)
+        request(fixed(LIMIT) + full, 200, full)
+        with connect(target, tls) as held:
+            held.sendall(fixed(LIMIT) + b"x")
+            time.sleep(.05)
+            request(fixed(1), 503)
+        # The peer closed first. Wait for its worker to receive the terminal event.
+        start = time.monotonic()
+        while True:
+            client = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            try:
+                client.request("POST", "/echo", full)
+                reply = client.getresponse()
+                if reply.status == 200:
+                    assert reply.read() == full
+                    break
+                assert reply.status == 503, reply.status
+            except (ConnectionError, http.client.RemoteDisconnected):
+                pass
+            finally:
+                client.close()
+            assert time.monotonic() - start < 2, "body admission did not recover"
+            time.sleep(.03)
+    print("PASS HTTP/TLS body budget, split trailer, pipelining, disconnect and cross-generation recovery")
+
+
 def exercise(port, secure, cfg, config):
     for tls, target in [(False, port), (True, secure)]:
         for prefix in (b"GET /text HTTP/1.1\r\nHost: ",
@@ -126,7 +232,7 @@ def exercise(port, secure, cfg, config):
     time.sleep(.3)
     result = wait_reload(port, submit_reload(port, "/reload-all"))
     assert result["status"] == "succeeded", result
-    for key in ("stream_buffer_limit", "retired_limit"):
+    for key in ("stream_buffer_limit", "http_body_limit", "retired_limit"):
         config["engine"][key] += 1
         cfg.write_text(json.dumps(config), encoding="utf8")
         result = wait_reload(port, submit_reload(port, "/reload-all"))
@@ -152,7 +258,8 @@ def main():
             big.truncate(32 << 20)
         write_config(cfg, port, marker=1)
         config = json.loads(cfg.read_text(encoding="utf8"))
-        config["engine"].update(workers=1, stream_limit=3, stream_buffer_limit=4 << 20, retired_limit=1)
+        config["engine"].update(workers=4, stream_limit=3, stream_buffer_limit=4 << 20,
+                                http_body_limit=LIMIT, retired_limit=1)
         service = config["services"][0]
         service.update(tls=True, ip_tls="127.0.0.1", port_tls=secure, header_timeout=350,
                        body_timeout=350, send_timeout=500, sample_private="XS_DO_NOT_LOG_CUSTOM")
@@ -166,6 +273,7 @@ def main():
             try:
                 wait_port(port)
                 exercise(port, secure, cfg, config)
+                body_budget(port, secure, cfg, config)
             finally:
                 if proc.poll() is None:
                     proc.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGTERM)

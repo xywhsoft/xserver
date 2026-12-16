@@ -41,7 +41,7 @@ typedef struct XS_ConnRegistry {
 } XS_ConnRegistry;
 
 static XS_ByteBudget g_XS_StreamBudget, g_XS_StreamBuffers;
-static XS_ByteBudget g_XS_WsBudget;
+static XS_ByteBudget g_XS_HttpBodies, g_XS_WsBudget;
 static xmutex* g_XS_RegistryLock;
 static XS_ConnRegistry* g_XS_Registries;
 static XS_ConnRegistry* g_XS_Scan;	/* 主线程游标，Unit 在管理锁内修正 */

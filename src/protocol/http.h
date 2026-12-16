@@ -30,7 +30,7 @@
 #define XS_HTTP_MAX_EXTRA_FIELDS	8
 #define XS_HTTP_SENDFILE_CHUNK		(512 * 1024)
 #define XS_HTTP_TLS_FILE_CHUNK		(64 * 1024)
-#define XS_HTTP_HEAD_RETAIN_LIMIT	(64 * 1024)
+#define XS_HTTP_HEAD_RETAIN_LIMIT	(8 * 1024)
 #define XS_HTTP_BODY_WINDOW	16384
 
 typedef struct XS_HttpRuntime {
@@ -43,7 +43,7 @@ typedef struct XS_HttpRuntime {
 	XS_ServerGeneration*	pGeneration;
 	xhttp1limits		tLimits;
 	uint64			iHeaderMs, iBodyMs, iSendMs;
-	uint64			iBodyLimit;	/* 0 = recv_limit（整体 body 回调模型的有界默认） */
+	xhttp1bodylimits	tBodyLimits;
 	size_t			iReceiveLimit;	/* 完整请求回调模型的线路硬边界 */
 	uint64			iPathLimit;	/* 0 = 默认 2048 */
 	/* static.headers 装配期预渲染缓存（每 host 一条；请求路径零字符串处理） */
@@ -69,20 +69,16 @@ typedef struct XS_HttpRecord {
 	uint32			iSite;
 	xstrview		tPath;
 	xhttp1head		tHead;
-	xhttpfield		arrFields[XS_HTTP_MAX_FIELDS];
-	xhttp1body		tBody;
-	xhttp1body		tProbeBody;	/* 增量完整性探针，不消费 transport buffer */
+	xhttp1body		tBody;		/* 探测 chunked 边界后重置，交给回调 */
 	xhttp1bodyplan		tPlan;
 	xhttpfield		arrTrailers[XS_HTTP_MAX_TRAILERS];
-	xhttpfield		arrProbeTrailers[XS_HTTP_MAX_TRAILERS];
-	xhttp1bodylimits	tBodyLimits;
-	size_t			iProbeOffset;
+	size_t			iBodyReserved;
 	unsigned char*		pHeadData;	/* pin 住 Head 借用的原始字节，覆盖 body 等待期 */
 	size_t			iHeadCapacity;
-	int			iPhase;		/* 0=HEAD 1=BODY_DRAIN 2=BODY_WAIT 3=FILE_SEND */
+	enum { XS_HTTP_HEAD, XS_HTTP_BODY, XS_HTTP_FILE, XS_HTTP_CLOSING } iPhase;
 	xatomic64		tReadDeadline;	/* worker 写，扫描线程只读 */
 	uint64			iSent, iBlockedSince; /* 只由扫描线程访问 */
-	bool			bQueued, bClosed, bEnd, bPaused;
+	bool			bQueued, bClosed, bEnd, bPaused, bDriving, bReadAgain;
 	bool			bWriteFailed;	/* 响应开始后任一写失败：禁止复用连接 */
 	/* 静态文件发送状态。TCP 持有文件和偏移；TLS 额外持有一个小的
 	 * 可重用明文块。状态随连接记录存活，Close 终态可统一回收。 */
@@ -96,7 +92,6 @@ typedef struct XS_HttpRecord {
 	bool			bSendPumping;
 	bool			bSendWake;
 	bool			bSendQueuedAll;
-	bool			bSendFinishPending;
 	bool			bSendClose;
 } XS_HttpRecord;
 
@@ -121,7 +116,6 @@ static void XS_HttpFileStateReset(XS_HttpRecord* pRec)
 	pRec->bSendPumping = false;
 	pRec->bSendWake = false;
 	pRec->bSendQueuedAll = false;
-	pRec->bSendFinishPending = false;
 	pRec->bSendClose = false;
 }
 
@@ -130,10 +124,18 @@ static bool XS_HttpRecordRetain(XS_HttpRecord* pRec)
 	return pRec != NULL && xrtRefRetain(&pRec->tReg.iReferences) > 0;
 }
 
+static void XS_HttpReleaseBody(XS_HttpRecord* r)
+{
+	if ( !r->iBodyReserved ) return;
+	(void)XS_ByteBudgetRelease(&g_XS_HttpBodies, r->iBodyReserved);
+	r->iBodyReserved = 0;
+}
+
 static void XS_HttpRecordRelease(XS_HttpRecord* pRec)
 {
 	if ( !pRec || xrtRefRelease(&pRec->tReg.iReferences) != 0 ) return;
 	XS_HttpFileStateReset(pRec);
+	XS_HttpReleaseBody(pRec);
 	xrtFree(pRec->pHeadData);
 	XS_StreamFree(&pRec->tReg);
 }
@@ -153,16 +155,12 @@ static xnetresult XS_HttpSend(XS_ConnRecord* pReg, const void* pData, size_t iSi
 	return xrtNetStreamSend(pReg->pTcp, pData, iSize);
 }
 
-static void XS_HttpConsume(XS_HttpRecord* pRec, size_t iSize)
+static bool XS_HttpConsume(XS_HttpRecord* r, size_t size)
 {
-	if ( pRec->tReg.pTls != NULL ) {
-		(void)xrtTlsStreamConsume(pRec->tReg.pTls, iSize);
-	} else if ( pRec->bPaused ) {
-		/* 续处理在 Read 回调外，需同步刷新 ReadBlocked 和可用字节快照。 */
-		(void)xrtNetStreamConsume(pRec->tReg.pTcp, iSize);
-	} else {
-		(void)xrtNetBufConsume((xnetbuf*)xrtNetStreamBuffer(pRec->tReg.pTcp), iSize);
-	}
+	if ( r->tReg.pTls ) return xrtTlsStreamConsume(r->tReg.pTls, size);
+	/* 续处理在 Read 回调外，需同步刷新 ReadBlocked 和可用字节快照。 */
+	if ( r->bPaused ) return xrtNetStreamConsume(r->tReg.pTcp, size) == size;
+	return xrtNetBufConsume((xnetbuf*)xrtNetStreamBuffer(r->tReg.pTcp), size) == size;
 }
 
 static const xnetbuf* XS_HttpBuffer(XS_HttpRecord* pRec)
@@ -212,37 +210,39 @@ static bool XS_HttpPinView(xstrview* v, const unsigned char* src, const char* ds
 
 static bool XS_HttpPinHead(XS_HttpRecord* pRec, xhttp1errorinfo* pErr)
 {
-	unsigned char* pData;
-	xbytesview tInput;
-	size_t iBytes = pRec->tHead.Bytes;
-
-	if ( iBytes == 0 ) return false;
-	if ( pRec->iHeadCapacity < iBytes ) {
-		pData = (unsigned char*)xrtRealloc(pRec->pHeadData, iBytes);
-		if ( pData == NULL ) return false;
-		pRec->pHeadData = pData;
-		pRec->iHeadCapacity = iBytes;
-	}
+	xhttp1head* h = &pRec->tHead;
+	size_t iBytes = h->Bytes, count = h->FieldCount;
+	size_t fields = count * sizeof(xhttpfield);
 	const xnetbuf* pBuf = XS_HttpBuffer(pRec);
 	xnetspan span;
-	if ( !pBuf ) return false;
+
+	/* 解析时用栈上字段表。只把实际字段与头部字节一起保留，供跨回调使用。 */
+	if ( !pBuf || !iBytes || count > XS_HTTP_MAX_FIELDS || iBytes > SIZE_MAX - fields ) return false;
+	if ( pRec->iHeadCapacity < fields + iBytes ) {
+		unsigned char* data = xrtRealloc(pRec->pHeadData, fields + iBytes);
+		if ( !data ) return false;
+		pRec->pHeadData = data;
+		pRec->iHeadCapacity = fields + iBytes;
+	}
+	unsigned char* data = pRec->pHeadData + fields;
+	xhttpfield* saved = (xhttpfield*)pRec->pHeadData;
 	if ( xrtNetBufFront(pBuf, &span) && span.Size >= iBytes ) {
-		xhttp1head* h = &pRec->tHead;
-		const char* dst = (const char*)pRec->pHeadData;
-		memcpy(pRec->pHeadData, span.Data, iBytes);
+		const char* dst = (const char*)data;
+		memcpy(data, span.Data, iBytes);
+		memcpy(saved, h->Fields, fields);
+		h->Fields = saved;
+		h->FieldCapacity = count;
 		bool ok = XS_HttpPinView(&h->Method, span.Data, dst, iBytes) &&
 			XS_HttpPinView(&h->Target, span.Data, dst, iBytes) &&
 			XS_HttpPinView(&h->Reason, span.Data, dst, iBytes);
-		for ( size_t i = 0; ok && i < h->FieldCount; i++ ) {
-			ok = XS_HttpPinView(&h->Fields[i].Name, span.Data, dst, iBytes) &&
-				XS_HttpPinView(&h->Fields[i].Value, span.Data, dst, iBytes);
+		for ( size_t i = 0; ok && i < count; i++ ) {
+			ok = XS_HttpPinView(&saved[i].Name, span.Data, dst, iBytes) &&
+				XS_HttpPinView(&saved[i].Value, span.Data, dst, iBytes);
 		}
 		if ( ok ) return true;
-	} else if ( xrtNetBufPeek(pBuf, 0, pRec->pHeadData, iBytes) != iBytes ) return false;
-	xrtHttp1HeadInit(&pRec->tHead, pRec->arrFields, XS_HTTP_MAX_FIELDS);
-	tInput.Data = pRec->pHeadData;
-	tInput.Size = iBytes;
-	return xrtHttp1RequestParse(tInput, &pRec->tHead, &pRec->pRuntime->tLimits, pErr) ==
+	} else if ( xrtNetBufPeek(pBuf, 0, data, iBytes) != iBytes ) return false;
+	xrtHttp1HeadInit(h, saved, count);
+	return xrtHttp1RequestParse((xbytesview){data, iBytes}, h, &pRec->pRuntime->tLimits, pErr) ==
 		XHTTP1_READY;
 }
 
@@ -376,7 +376,7 @@ static int XS_HttpPumpFileData(XS_HttpRecord* pRec)
 {
 	int iResult = 0;
 
-	if ( pRec == NULL || pRec->iPhase != 3 ) return -1;
+	if ( pRec == NULL || pRec->iPhase != XS_HTTP_FILE ) return -1;
 	if ( pRec->bSendPumping ) {
 		pRec->bSendWake = true;
 		return 0;
@@ -483,24 +483,24 @@ static void XS_HttpPause(XS_HttpRecord* r)
 
 static void XS_HttpResume(XS_HttpRecord* r)
 {
-	if ( r->bPaused && !r->bQueued && !r->bClosed && r->iPhase != 3 ) {
+	if ( r->bPaused && !r->bQueued && !r->bClosed && r->iPhase != XS_HTTP_FILE ) {
 		r->bPaused = false;
 		(void)xrtNetStreamResume(r->tReg.pTcp);
 	}
 }
 
-/* 接管磁盘句柄，内存视图仍归 VFS。两类发送源共用 phase 3 和终态。 */
+/* 接管磁盘句柄，内存视图仍归 VFS。两类发送源共用发送状态 和终态。 */
 static bool XS_HttpSendFileData(XS_HttpRecord* pRec, xfile hFile, const unsigned char* pMem, uint64 iSize)
 {
 	int iPreviousPhase = pRec->iPhase;
-	if ( iPreviousPhase == 3 || !iSize || (!hFile && !pMem) ) {
+	if ( iPreviousPhase == XS_HTTP_FILE || !iSize || (!hFile && !pMem) ) {
 		if ( hFile ) xrtClose(hFile);
 		return false;
 	}
 	pRec->hSendFile = hFile;
 	pRec->pSendMem = pMem;
 	pRec->iSendRemaining = iSize;
-	pRec->iPhase = 3;
+	pRec->iPhase = XS_HTTP_FILE;
 	int iPump = XS_HttpPumpFileData(pRec);
 	if ( iPump != 0 ) {
 		XS_HttpFileStateReset(pRec);
@@ -873,67 +873,82 @@ cleanup:
  * body 排空与 keep-alive 循环
  * ============================================================ */
 
-/* body 完整性增量探针：1=完整，0=等待，-1=协议/状态错误，-2=线路上限。
- * 探针只推进独立 Reader 与偏移，transport buffer 留给脚本使用。 */
-static int XS_HttpBodyReady(XS_HttpRecord* pRec)
+/* 探针只推进 Reader。限制读取窗口，未完成的 trailer 从原偏移重试。
+ * 返回 1=完整，0=待续，其他值为应答状态。 */
+static int XS_HttpProbeChunked(XS_HttpRecord* r, size_t avail)
 {
-	size_t iAvail = XS_HttpAvail(pRec);
-	unsigned char arrChunk[XS_HTTP_BODY_WINDOW];
+	unsigned char chunk[XS_HTTP_BODY_WINDOW];
+	xhttp1body* body = &r->tBody;
+	size_t limit = r->pRuntime->iReceiveLimit;
+	if ( avail > limit ) avail = limit;
+	if ( body->WireBytes > avail ) return 400;
+	while ( body->WireBytes < avail ) {
+		size_t start = (size_t)body->WireBytes, n = avail - start;
+		if ( n > sizeof(chunk) ) n = sizeof(chunk);
+		if ( xrtNetBufPeek(XS_HttpBuffer(r), start, chunk, n) != n ) return 500;
+		size_t pos = 0;
+		while ( pos < n ) {
+			xbytesview input = {chunk + pos, n - pos}, data;
+			xhttp1errorinfo err;
+			size_t used = 0;
+			xhttp1bodystatus status = xrtHttp1BodyRead(body, input, false, &used, &data, &err);
+			if ( used > input.Size ) return 400;
+			if ( status == XHTTP1_BODY_DONE ) return 1;
+			if ( status == XHTTP1_BODY_ERROR )
+				return err.Code == XHTTP1_ERROR_BODY_TOO_LARGE ? 413 : 400;
+			if ( status == XHTTP1_BODY_FIELDS ) return 400;
+			if ( !used ) {
+				if ( status != XHTTP1_BODY_MORE || input.Size == sizeof(chunk) ) return 400;
+				if ( start + n == avail ) return avail == limit ? 413 : 0;
+				break;	/* 本窗口在 trailer 中间结束，下一窗口补齐 */
+			}
+			pos += used;
+		}
+	}
+	return avail == limit ? 413 : 0;
+}
 
-	if ( pRec->tPlan.Mode == XHTTP1_BODY_NONE ) {
+/* 只给当前请求记账。定长在头部完成时全额预留，分块等待时含未闭合的
+ * trailer，完成时严格截到首条消息末尾，不能计入同批到达的下一条请求。 */
+static int XS_HttpBodyReady(XS_HttpRecord* r, size_t* wire)
+{
+	if ( r->tPlan.Mode == XHTTP1_BODY_NONE ) {
+		*wire = 0;
 		return 1;
 	}
-	if ( pRec->tPlan.Mode == XHTTP1_BODY_FIXED ) {
-		if ( pRec->tPlan.Length > (uint64)SIZE_MAX ) return -1;
-		if ( iAvail >= (size_t)pRec->tPlan.Length ) return 1;
-		return iAvail >= pRec->pRuntime->iReceiveLimit ? -2 : 0;
+	size_t avail = XS_HttpAvail(r);
+	int ready;
+	if ( r->tPlan.Mode == XHTTP1_BODY_FIXED ) {
+		*wire = (size_t)r->tPlan.Length;
+		ready = avail >= *wire;
+	} else {
+		ready = XS_HttpProbeChunked(r, avail);
+		if ( ready > 1 ) return ready;
+		*wire = ready ? (size_t)r->tBody.WireBytes : avail;
+		if ( ready && !xrtHttp1BodyInit(&r->tBody, &r->tPlan, r->arrTrailers,
+			XS_HTTP_MAX_TRAILERS, &r->pRuntime->tBodyLimits) ) return 500;
 	}
-	if ( pRec->tPlan.Mode != XHTTP1_BODY_CHUNKED || pRec->iProbeOffset > iAvail ) {
-		return -1;
+	if ( g_XS_HttpBodies.Limit && *wire > r->iBodyReserved ) {
+		if ( !XS_ByteBudgetReserve(&g_XS_HttpBodies, *wire - r->iBodyReserved) ) return 503;
+		r->iBodyReserved = *wire;
 	}
-	while ( pRec->iProbeOffset < iAvail ) {
-		size_t iGot = iAvail - pRec->iProbeOffset;
-		size_t iLocal = 0;
+	return ready;
+}
 
-		if ( iGot > sizeof(arrChunk) ) iGot = sizeof(arrChunk);
-		if ( xrtNetBufPeek(XS_HttpBuffer(pRec), pRec->iProbeOffset, arrChunk, iGot) != iGot ) {
-			return 0;
-		}
-		while ( iLocal < iGot ) {
-			xbytesview tInput;
-			xbytesview tData;
-			xhttp1errorinfo tErr;
-			xhttp1bodystatus iStatus;
-			size_t iConsumed = 0;
-
-			tInput.Data = arrChunk + iLocal;
-			tInput.Size = iGot - iLocal;
-			iStatus = xrtHttp1BodyRead(&pRec->tProbeBody, tInput, false,
-				&iConsumed, &tData, &tErr);
-			if ( iConsumed > tInput.Size ) return -1;
-			iLocal += iConsumed;
-			pRec->iProbeOffset += iConsumed;
-			if ( iStatus == XHTTP1_BODY_DONE ) return 1;
-			if ( iStatus == XHTTP1_BODY_ERROR ) {
-				return tErr.Code == XHTTP1_ERROR_BODY_TOO_LARGE ? -2 : -1;
-			}
-			if ( iStatus == XHTTP1_BODY_FIELDS ) return -1;
-			if ( iConsumed == 0 ) {
-				if ( iStatus != XHTTP1_BODY_MORE ) return -1;
-				return iAvail >= pRec->pRuntime->iReceiveLimit ? -2 : 0;
-			}
-		}
-	}
-	if ( xrtHttp1BodyDone(&pRec->tProbeBody) ) return 1;
-	return iAvail >= pRec->pRuntime->iReceiveLimit ? -2 : 0;
+/* 关闭时不再复用连接。若保留已发布明文，TLS 会暂停底层读取，
+ * 后续 close_notify 或 EOF 只能等到关闭定时器才有机会收尾。 */
+static void XS_HttpDiscardTlsInput(XS_HttpRecord* r)
+{
+	size_t n = XS_HttpAvail(r);
+	if ( n && !XS_HttpConsume(r, n) ) (void)xrtTlsStreamAbort(r->tReg.pTls);
 }
 
 static void XS_HttpFinishRequestNow(XS_HttpRecord* pRec, bool bClose)
 {
-	xrtHttp1HeadInit(&pRec->tHead, pRec->arrFields, XS_HTTP_MAX_FIELDS);
+	xrtHttp1HeadInit(&pRec->tHead, NULL, 0);
 	pRec->pHost = NULL;
 	pRec->tReg.pHost = NULL;
-	pRec->iPhase = 0;
+	pRec->iPhase = bClose ? XS_HTTP_CLOSING : XS_HTTP_HEAD;
 	pRec->bWriteFailed = false;
 	/* 普通请求复用小 header 缓冲；偶发的大 Header 不保留到长连接终态。 */
 	if ( pRec->iHeadCapacity > XS_HTTP_HEAD_RETAIN_LIMIT ) {
@@ -944,6 +959,7 @@ static void XS_HttpFinishRequestNow(XS_HttpRecord* pRec, bool bClose)
 	if ( bClose ) {
 		if ( pRec->tReg.pTls != NULL ) {
 			(void)xrtTlsStreamClose(pRec->tReg.pTls);
+			XS_HttpDiscardTlsInput(pRec);
 		} else {
 			(void)xrtNetStreamClose(pRec->tReg.pTcp);
 		}
@@ -954,51 +970,11 @@ static void XS_HttpFinishRequest(XS_HttpRecord* pRec, bool bClose)
 {
 	/* 自定义大错误页可在任意解析错误路径上启动异步发送。此时
 	 * 只记录请求终态，待声明的 Content-Length 全部排空后再真正 Close。 */
-	if ( pRec != NULL && pRec->iPhase == 3 ) {
-		pRec->bSendFinishPending = true;
+	if ( pRec->iPhase == XS_HTTP_FILE ) {
 		pRec->bSendClose = pRec->bSendClose || bClose;
 		return;
 	}
 	XS_HttpFinishRequestNow(pRec, bClose);
-}
-
-/* 用当前缓冲推进 body 解码；返回 1=完成 0=需要更多 -1=错误 */
-static int XS_HttpDrainBody(XS_HttpRecord* pRec)
-{
-	unsigned char arrChunk[XS_HTTP_BODY_WINDOW];
-	xhttp1errorinfo tErr;
-
-	if ( xrtHttp1BodyDone(&pRec->tBody) ) return 1;
-	for ( ; ; ) {
-		size_t iAvail = XS_HttpAvail(pRec);
-		size_t iGot;
-		size_t iConsumed = 0;
-		xbytesview tData;
-		xhttp1bodystatus eBody;
-
-		iGot = iAvail > sizeof(arrChunk) ? sizeof(arrChunk) : iAvail;
-		if ( iGot > 0 && xrtNetBufPeek(XS_HttpBuffer(pRec), 0, arrChunk, iGot) != iGot ) {
-			return 0;
-		}
-		tData.Data = arrChunk;
-		tData.Size = iGot;
-		eBody = xrtHttp1BodyRead(&pRec->tBody, tData, false, &iConsumed, &tData, &tErr);
-		if ( iConsumed > 0 ) {
-			XS_HttpConsume(pRec, iConsumed);
-		}
-		if ( eBody == XHTTP1_BODY_ERROR ) {
-			return -1;
-		}
-		if ( eBody == XHTTP1_BODY_DONE ) {
-			return 1;
-		}
-		if ( eBody == XHTTP1_BODY_FIELDS ) {
-			return -1;
-		}
-		if ( iConsumed == 0 ) {
-			return 0;		/* 需要更多网络数据 */
-		}
-	}
 }
 
 /* TAKEOVER 后仍保留框架终态事件：应用负责最终 Close，框架在 Close 中 Destroy。
@@ -1048,16 +1024,13 @@ static const xtlsstreamevents g_XS_HttpTlsTakenEvents = {
 };
 
 /* 回调与收尾（三态处理）。返回 true 继续下一请求，false 停止驱动 */
-static bool XS_HttpDispatch(XS_HttpRecord* pRec)
+static bool XS_HttpDispatch(XS_HttpRecord* pRec, size_t wire)
 {
 	XS_HttpRuntime* pRuntime = pRec->pRuntime;
 	bool bScript = pRuntime->arrHdrCache[pRec->iSite]->bScript;
 	XS_ScriptRuntime* pScript = bScript ? XS_ScriptAcquireHost(pRec->pHost) : NULL;
 	XS_HttpReq tReq;
 	XS_RequestResult eResult = XS_FALLBACK;
-	uint64 iWireBefore = pRec->tBody.WireBytes;
-	uint64 iWireUsed;
-	int iDrain;
 	bool bClose;
 
 	tReq.tcp = pRec->tReg.pTcp;
@@ -1077,20 +1050,14 @@ static bool XS_HttpDispatch(XS_HttpRecord* pRec)
 		eResult = pScript->procRequest(&tReq);
 		XS_ScriptLeave(pPrevious);
 	}
-	/* 脚本通过公开 Body Reader 推进了解码状态，但网络 buffer 的消费权仍在驱动。
-	 * WireBytes 是本 reader 已消费的线路字节数，精确同步其增量后再排空余量。 */
-	if ( pRec->tBody.WireBytes < iWireBefore ) {
+	/* 边界已验证，不再复制、解码脚本未读的余量。接管时把未读字节留给应用。 */
+	size_t used = eResult == XS_TAKEOVER ? (size_t)pRec->tBody.WireBytes : wire;
+	if ( pRec->tBody.WireBytes > wire || (used && !XS_HttpConsume(pRec, used)) ) {
 		XS_ScriptRelease(pScript);
 		XS_HttpFinishRequest(pRec, true);
 		return false;
 	}
-	iWireUsed = pRec->tBody.WireBytes - iWireBefore;
-	if ( iWireUsed > (uint64)XS_HttpAvail(pRec) ) {
-		XS_ScriptRelease(pScript);
-		XS_HttpFinishRequest(pRec, true);
-		return false;
-	}
-	if ( iWireUsed > 0 ) XS_HttpConsume(pRec, (size_t)iWireUsed);
+	XS_HttpReleaseBody(pRec);
 	if ( eResult == XS_TAKEOVER ) {
 		bool bInstalled;
 
@@ -1120,29 +1087,10 @@ static bool XS_HttpDispatch(XS_HttpRecord* pRec)
 		XS_HttpFinishRequest(pRec, true);
 		return false;
 	}
-	if ( eResult == XS_FALLBACK ) {
-		XS_HttpStatic(pRec);
-		if ( pRec->bWriteFailed ) {
-			XS_HttpFinishRequest(pRec, true);
-			return false;
-		}
-		if ( pRec->iPhase == 3 ) {
-			return false;	/* LowWater/Writable/Drain 中续传并恢复 body 收尾 */
-		}
-	}
-	/* 排空 body 余量后进入下一请求 */
-	iDrain = XS_HttpDrainBody(pRec);
-	if ( iDrain < 0 ) {
-		XS_HttpFinishRequest(pRec, true);
-		return false;
-	}
-	if ( iDrain == 0 ) {
-		pRec->iPhase = 1;
-		return false;
-	}
-	bClose = (pRec->tHead.Flags & XHTTP1_CONNECTION_CLOSE) != 0;
+	if ( eResult == XS_FALLBACK ) XS_HttpStatic(pRec);
+	bClose = pRec->bWriteFailed || (pRec->tHead.Flags & XHTTP1_CONNECTION_CLOSE) != 0;
 	XS_HttpFinishRequest(pRec, bClose);
-	return !bClose;
+	return !bClose && pRec->iPhase != XS_HTTP_FILE;
 }
 
 /* TLS publishes retained plaintext once until consumed or explicitly grown.
@@ -1226,200 +1174,125 @@ static bool XS_HttpYield(XS_HttpRecord* r)
 	return false;
 }
 
-static void XS_HttpDrive(XS_HttpRecord* pRec)
+/* 返回值与 XS_HttpBodyReady 相同。临时字段表只在解析和固定头部时使用。 */
+static int XS_HttpBegin(XS_HttpRecord* r)
+{
+	XS_HttpRuntime* rt = r->pRuntime;
+	xhttpfield fields[XS_HTTP_MAX_FIELDS];
+	xhttp1errorinfo err;
+
+	r->iSite = 0;
+	r->tReg.pHost = r->pHost = rt->pDefaultHost;
+	xrtHttp1HeadInit(&r->tHead, fields, XS_HTTP_MAX_FIELDS);
+	xhttp1status status = XS_HttpParseHead(r, &err);
+	if ( status != XHTTP1_READY || !XS_HttpPinHead(r, &err) ) {
+		r->tHead.Fields = NULL;
+		r->tHead.FieldCount = r->tHead.FieldCapacity = 0;
+		if ( status == XHTTP1_MORE ) return XS_HttpAvail(r) >= rt->iReceiveLimit ? 431 : 0;
+		if ( status == XHTTP1_ERROR ) return XS_HttpHeadErrorStatus(err.Code);
+		return status == XHTTP1_FIELDS ? 431 : 500;
+	}
+	XS_VHostResult route = XS_VHostRouteHead(&rt->pGeneration->tVHosts, &r->tHead,
+		r->tHead.Version == XHTTP_VERSION_1_1, &r->pHost, &r->iSite, &r->tPath);
+	if ( route != XS_VHOST_FOUND ) {
+		r->pHost = rt->pDefaultHost;
+		r->iSite = 0;
+		return route == XS_VHOST_BAD_REQUEST ? 400 : 404;
+	}
+	r->tReg.pHost = r->pHost;
+	if ( !xrtHttp1RequestBodyPlan(&r->tHead, &r->tPlan) ) return 400;
+	if ( r->tPlan.Mode == XHTTP1_BODY_FIXED && r->tPlan.Length > rt->tBodyLimits.MaxBody ) return 413;
+	if ( !xrtHttp1BodyInit(&r->tBody, &r->tPlan, r->arrTrailers, XS_HTTP_MAX_TRAILERS,
+		&rt->tBodyLimits) ) return 400;
+	return XS_HttpConsume(r, r->tHead.Bytes) ? 1 : 500;
+}
+
+static void XS_HttpProcess(XS_HttpRecord* pRec)
 {
 	XS_HttpRuntime* pRuntime = pRec->pRuntime;
-	xhttp1errorinfo tErr;
-	int iDrain;
 	unsigned requests = 0;
 
-	if ( pRec->bQueued ) return;
 	uint64 deadline = xrtAtomic64Load(&pRec->tReadDeadline, XMEMORY_RELAXED);
 	if ( deadline && XS_IdleNow() >= deadline ) {
 		if ( pRec->tReg.pTcp ) (void)xrtNetStreamAbort(pRec->tReg.pTcp);
 		else (void)xrtTlsStreamAbort(pRec->tReg.pTls);
 		return;
 	}
-	while ( !pRec->bClosed ) {
-		if ( pRec->iPhase == 3 ) {
-			return;	/* 静态响应未排空前不解析下一条 pipeline 请求 */
+	while ( !pRec->bClosed && pRec->iPhase <= XS_HTTP_BODY ) {
+		size_t wire = 0;
+		int status = 1;
+		if ( pRec->iPhase == XS_HTTP_HEAD ) {
+			if ( requests == 32 ) {
+				if ( !XS_HttpAvail(pRec) || XS_HttpYield(pRec) ) return;
+				requests = 0;
+			}
+			++requests;
+			status = XS_HttpBegin(pRec);
+			if ( status == 1 ) {
+				pRec->iPhase = XS_HTTP_BODY;
+				if ( deadline ) xrtAtomic64Store(&pRec->tReadDeadline, 0, XMEMORY_RELEASE);
+				deadline = 0;
+			}
 		}
-		if ( pRec->iPhase == 2 ) {
-			int iReady;
-
-			/* body 等待期：数据到达后重新判定就绪 */
-			iReady = XS_HttpBodyReady(pRec);
-			if ( iReady < 0 ) {
-				XS_HttpErrorPage(pRec, iReady == -2 ? 413 : 400);
-				XS_HttpFinishRequest(pRec, true);
-				return;
-			}
-			if ( iReady == 0 ) {
-				XS_HttpWantMore(pRec);
-				return;
-			}
-			if ( deadline ) xrtAtomic64Store(&pRec->tReadDeadline, 0, XMEMORY_RELEASE);
-			deadline = 0;
-			if ( !XS_HttpDispatch(pRec) ) {
-				return;
-			}
-			continue;
-		}
-		if ( pRec->iPhase == 1 ) {
-			bool bClose;
-
-			iDrain = XS_HttpDrainBody(pRec);
-			if ( iDrain < 0 ) {
-				XS_HttpErrorPage(pRec, 400);
-				XS_HttpFinishRequest(pRec, true);
-				return;
-			}
-			if ( iDrain == 0 ) {
-				XS_HttpWantMore(pRec);
-				return;
-			}
-			bClose = (pRec->tHead.Flags & XHTTP1_CONNECTION_CLOSE) != 0;
-			XS_HttpFinishRequest(pRec, bClose);
-			if ( bClose ) return;
-		}
-		/* phase == HEAD */
-		if ( requests == 32 ) {
-			if ( !XS_HttpAvail(pRec) || XS_HttpYield(pRec) ) return;
-			requests = 0;
-		}
-		++requests;
-		pRec->iSite = 0;
-		pRec->pHost = pRuntime->pDefaultHost;
-		pRec->tReg.pHost = pRec->pHost;
-		xrtHttp1HeadInit(&pRec->tHead, pRec->arrFields, XS_HTTP_MAX_FIELDS);
-		switch ( XS_HttpParseHead(pRec, &tErr) ) {
-		case XHTTP1_MORE:
-			if ( !deadline && pRuntime->iHeaderMs && XS_HttpAvail(pRec) )
-				xrtAtomic64Store(&pRec->tReadDeadline, XS_IdleNow() + pRuntime->iHeaderMs, XMEMORY_RELEASE);
-			if ( XS_HttpAvail(pRec) >= pRuntime->iReceiveLimit ) {
-				XS_HttpErrorPage(pRec, 431);
-				XS_HttpFinishRequest(pRec, true);
-			} else XS_HttpWantMore(pRec);
+		if ( status == 1 ) status = XS_HttpBodyReady(pRec, &wire);
+		if ( !status ) {
+			bool body = pRec->iPhase == XS_HTTP_BODY;
+			uint64 ms = body ? pRuntime->iBodyMs : pRuntime->iHeaderMs;
+			if ( !deadline && ms && (body || XS_HttpAvail(pRec)) )
+				xrtAtomic64Store(&pRec->tReadDeadline, XS_IdleNow() + ms, XMEMORY_RELEASE);
+			XS_HttpWantMore(pRec);
 			return;
-		case XHTTP1_ERROR:
-			XS_HttpErrorPage(pRec, XS_HttpHeadErrorStatus(tErr.Code));
-			XS_HttpFinishRequest(pRec, true);
-			return;
-		default:
-			break;
 		}
 		if ( deadline ) xrtAtomic64Store(&pRec->tReadDeadline, 0, XMEMORY_RELEASE);
 		deadline = 0;
-		if ( !XS_HttpPinHead(pRec, &tErr) ) {
-			pRec->pHost = pRuntime->pDefaultHost;
-			XS_HttpErrorPage(pRec, 500);
-			XS_HttpFinishRequest(pRec, true);
-			return;
-		}
-		{
-			XS_VHostResult eRoute = XS_VHostRouteHead(&pRuntime->pGeneration->tVHosts,
-				&pRec->tHead, pRec->tHead.Version == XHTTP_VERSION_1_1,
-				&pRec->pHost, &pRec->iSite, &pRec->tPath);
-
-			if ( eRoute != XS_VHOST_FOUND ) {
-				pRec->pHost = pRuntime->pDefaultHost;
-				pRec->tReg.pHost = pRec->pHost;
-				XS_HttpErrorPage(pRec,
-					eRoute == XS_VHOST_BAD_REQUEST ? 400 : 404);
-				XS_HttpFinishRequest(pRec, true);
-				return;
+		if ( status != 1 ) {
+			if ( pRec->iPhase == XS_HTTP_BODY ) {
+				/* 失败后一定关闭，丢弃缓冲并立即还账，不等 TLS 双向关闭。 */
+				size_t n = XS_HttpAvail(pRec);
+				if ( !n || XS_HttpConsume(pRec, n) ) XS_HttpReleaseBody(pRec);
 			}
-			pRec->tReg.pHost = pRec->pHost;
-		}
-
-		/* body 预备 */
-		if ( !xrtHttp1RequestBodyPlan(&pRec->tHead, &pRec->tPlan) ) {
-			XS_HttpErrorPage(pRec, 400);
+			if ( status == 503 ) {
+				/* 预算不足时避免加载自定义大错误页。 */
+				XS_HttpResp busy = {0};
+				busy.iStatus = 503;
+				busy.arrExtra[0] = (xhttpfield){XRT_STR_LITERAL("Connection"), XRT_STR_LITERAL("close")};
+				busy.iExtraCount = 1;
+				(void)XS_HttpRespond(pRec, &busy);
+			} else XS_HttpErrorPage(pRec, (uint16)status);
 			XS_HttpFinishRequest(pRec, true);
 			return;
 		}
-		xrtHttp1BodyLimitsInit(&pRec->tBodyLimits);
-		pRec->tBodyLimits.MaxBody = pRuntime->iBodyLimit > 0 ?
-			pRuntime->iBodyLimit : (uint64)pRuntime->iReceiveLimit;
-		pRec->tBodyLimits.MaxTrailers = XS_HTTP_MAX_TRAILERS;
-		/* Reader 的 trailer 解析要求完整连续区；窗口上限防止分块探针零推进。 */
-		if ( pRec->tBodyLimits.MaxTrailer > XS_HTTP_BODY_WINDOW ) {
-			pRec->tBodyLimits.MaxTrailer = XS_HTTP_BODY_WINDOW;
-		}
-		if ( pRec->tBodyLimits.MaxTrailerLine > pRec->tBodyLimits.MaxTrailer ) {
-			pRec->tBodyLimits.MaxTrailerLine = pRec->tBodyLimits.MaxTrailer;
-		}
-		if ( pRec->tPlan.Mode == XHTTP1_BODY_FIXED &&
-		     (pRec->tPlan.Length > pRec->tBodyLimits.MaxBody ||
-		      pRec->tPlan.Length > (uint64)pRuntime->iReceiveLimit) ) {
-			XS_HttpErrorPage(pRec, 413);
-			XS_HttpFinishRequest(pRec, true);
-			return;
-		}
-		if ( !xrtHttp1BodyInit(&pRec->tBody, &pRec->tPlan,
-			pRec->arrTrailers, XS_HTTP_MAX_TRAILERS, &pRec->tBodyLimits) ) {
-			XS_HttpErrorPage(pRec, 400);
-			XS_HttpFinishRequest(pRec, true);
-			return;
-		}
-		pRec->iProbeOffset = 0;
-		if ( pRec->tPlan.Mode == XHTTP1_BODY_CHUNKED &&
-		     !xrtHttp1BodyInit(&pRec->tProbeBody, &pRec->tPlan,
-			pRec->arrProbeTrailers, XS_HTTP_MAX_TRAILERS, &pRec->tBodyLimits) ) {
-			XS_HttpErrorPage(pRec, 400);
-			XS_HttpFinishRequest(pRec, true);
-			return;
-		}
-		XS_HttpConsume(pRec, pRec->tHead.Bytes);
-
-		/* body 就绪检查：回调时保证请求体完整（分段到达时等待）。
-		 * FIXED 按字节数判断；CHUNKED 用独立增量 reader 探测且不消费网络数据。
-		 * recv_limit 是等待完整请求期间的线路硬边界，填满仍未完成则拒绝。 */
-		{
-			int iReady = XS_HttpBodyReady(pRec);
-
-			if ( iReady < 0 ) {
-				XS_HttpErrorPage(pRec, iReady == -2 ? 413 : 400);
-				XS_HttpFinishRequest(pRec, true);
-				return;
-			}
-			if ( iReady == 0 ) {
-				pRec->iPhase = 2;
-				if ( pRuntime->iBodyMs )
-					xrtAtomic64Store(&pRec->tReadDeadline, XS_IdleNow() + pRuntime->iBodyMs, XMEMORY_RELEASE);
-				XS_HttpWantMore(pRec);
-				return;
-			}
-		}
-		if ( !XS_HttpDispatch(pRec) ) {
-			return;
-		}
+		if ( !XS_HttpDispatch(pRec, wire) ) return;
 	}
 }
 
-/* 写水位回落后继续文件发送。文件全部接受且队列排空后，才排空
- * 当前请求 body 并进入下一条 keep-alive 请求。 */
+/* 投递的续处理在 TLS Read 回调外运行。Consume/ReadMore 可能同步递交下一批
+ * 明文，先完成当前请求，再处理新数据，不能重入同一个 Reader。 */
+static void XS_HttpDrive(XS_HttpRecord* r)
+{
+	if ( r->bDriving ) {
+		r->bReadAgain = true;
+		return;
+	}
+	r->bDriving = true;
+	do {
+		r->bReadAgain = false;
+		if ( !r->bQueued && !r->bClosed && !r->tReg.pScript ) XS_HttpProcess(r);
+	} while ( r->bReadAgain );
+	r->bDriving = false;
+}
+
+/* 异步文件与自定义错误页的正文已处理，发送完成后再继续流水线。 */
 static void XS_HttpResumeFile(XS_HttpRecord* pRec)
 {
 	int iPump;
-	bool bFinish;
-	bool bClose;
-
-	if ( pRec == NULL || pRec->iPhase != 3 ) return;
+	if ( pRec == NULL || pRec->iPhase != XS_HTTP_FILE ) return;
 	iPump = XS_HttpPumpFileData(pRec);
 	if ( iPump == 0 ) return;
-	bFinish = pRec->bSendFinishPending;
-	bClose = pRec->bSendClose;
+	bool bClose = iPump < 0 || pRec->bSendClose;
 	XS_HttpFileStateReset(pRec);
-	if ( iPump < 0 ) {
-		pRec->bWriteFailed = true;
-		XS_HttpFinishRequestNow(pRec, true);
-		return;
-	}
-	if ( bFinish ) {
-		XS_HttpFinishRequestNow(pRec, bClose);
-		if ( bClose ) return;
-	} else pRec->iPhase = 1;
+	XS_HttpFinishRequestNow(pRec, bClose);
+	if ( bClose ) return;
 	XS_HttpDrive(pRec);
 	XS_HttpResume(pRec);
 }
@@ -1481,7 +1354,6 @@ static bool XS_HttpAccept(XS_ListenerSlot* pSlot, xnetstream* pTcp, xtlsstream* 
 	r->pRuntime = pRuntime;
 	xrtAtomic64Init(&r->tReadDeadline, 0);
 	r->pHost = r->tReg.pHost = pRuntime->pDefaultHost;
-	xrtHttp1HeadInit(&r->tHead, r->arrFields, XS_HTTP_MAX_FIELDS);
 	if ( !XS_StreamBind(&pRuntime->tRegistry, &r->tReg, &g_XS_HttpTlsStreamEvents) ) {
 		XS_HttpRecordRelease(r);
 		return false;
@@ -1512,7 +1384,8 @@ static void XS_HttpTlsOnRead(xtlsstream* pStream, const xnetbuf* pBuffer, ptr pD
 		return;
 	}
 	XS_RegistryTouch(&pRec->tReg);
-	XS_HttpDrive(pRec);
+	if ( pRec->iPhase == XS_HTTP_CLOSING ) XS_HttpDiscardTlsInput(pRec);
+	else XS_HttpDrive(pRec);
 	xrtTlsStreamDestroy(pStream);
 	XS_HttpRecordRelease(pRec);
 }
@@ -1910,13 +1783,18 @@ static bool XS_HttpStartEx(
 	pRuntime->iPathLimit = iVal > 0 ? iVal : 2048;
 	if ( !XS_CustomReadUInt(pServer->Custom, "body_limit", &iVal,
 		sErr, iErrCap) ) return false;
-	pRuntime->iBodyLimit = iVal;
+	xhttp1bodylimits* limits = &pRuntime->tBodyLimits;
+	xrtHttp1BodyLimitsInit(limits);
+	limits->MaxBody = iVal ? iVal : (uint64)pRuntime->iReceiveLimit;
+	limits->MaxTrailers = XS_HTTP_MAX_TRAILERS;
+	if ( limits->MaxTrailer > XS_HTTP_BODY_WINDOW ) limits->MaxTrailer = XS_HTTP_BODY_WINDOW;
+	if ( limits->MaxTrailerLine > limits->MaxTrailer ) limits->MaxTrailerLine = limits->MaxTrailer;
 	if ( pRuntime->tLimits.MaxHead > pRuntime->iReceiveLimit ) {
 		snprintf(sErr, iErrCap,
 			"http server '%s' header_limit exceeds recv_limit", pServer->Name);
 		return false;
 	}
-	if ( pRuntime->iBodyLimit > (uint64)pRuntime->iReceiveLimit ) {
+	if ( limits->MaxBody > (uint64)pRuntime->iReceiveLimit ) {
 		snprintf(sErr, iErrCap,
 			"http server '%s' body_limit exceeds recv_limit", pServer->Name);
 		return false;

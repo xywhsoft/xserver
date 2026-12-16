@@ -51,6 +51,8 @@ def config_matrix():
         ('custom-int-negative', '{"services":[{"class":"http","name":"x","port":1,'
                                 '"idle_timeout":-1}]}', "idle_timeout' expect non-negative"),
         ('process-stream-limit', '{"engine":{"stream_limit":-1},"services":[]}', 'engine.stream_limit'),
+        ('process-http-body-limit', '{"engine":{"http_body_limit":-1},"services":[]}', 'engine.http_body_limit'),
+        ('idle-trim-negative', '{"engine":{"idle_trim_bytes":-1},"services":[]}', 'engine.idle_trim_bytes'),
         ('process-ws-limit', '{"engine":{"ws_memory_limit":-1},"services":[]}', 'engine.ws_memory_limit'),
         ('static-type', '{"services":[{"class":"http","name":"x","port":1,'
                         '"host_default":{"static":[]}}]}', "field 'static' expect object"),
