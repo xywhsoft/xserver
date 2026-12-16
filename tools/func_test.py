@@ -262,8 +262,8 @@ def tls_static_large_matrix():
             [str(EXE), str(config_path)], cwd=str(RELEASE),
             stdout=log, stderr=subprocess.STDOUT)
         try:
-            if not wait_port(tls_port):
-                fail('tls/static-large', 'TLS port not up')
+            if not wait_running(proc, log):
+                fail('tls/static-large', f'XS not ready, exit={proc.poll()}')
                 return
             context = ssl._create_unverified_context()
             conn = http.client.HTTPSConnection(
@@ -297,14 +297,13 @@ def tls_static_large_matrix():
 # B. 行为矩阵（独立实例，短 idle 配置）
 # ============================================================
 
-def wait_port(port, timeout=10.0):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            socket.create_connection(('127.0.0.1', port), timeout=0.5).close()
+def wait_running(proc, log, timeout=10.0):
+    # 端口可先于其他服务和脚本就绪，等 XS 完成启动后再发首个请求。
+    deadline = time.monotonic() + timeout
+    while proc.poll() is None and time.monotonic() < deadline:
+        if b'[xs] running,' in Path(log.name).read_bytes():
             return True
-        except OSError:
-            time.sleep(0.2)
+        time.sleep(0.05)
     return False
 
 
@@ -541,10 +540,9 @@ XS_RequestResult RequestProc(XS_HttpReq* pReq)
         [str(EXE), str(cfg_path)],
         cwd=str(RELEASE), stdout=log, stderr=subprocess.STDOUT)
     try:
-        if not wait_port(http_port):
-            fail('behavior/startup', 'http port not up')
+        if not wait_running(proc, log):
+            fail('behavior/startup', f'XS not ready, exit={proc.poll()}')
             return
-        time.sleep(1.5)
 
         # B1 虚拟主机路由：Host 同时选择静态根和脚本。
         s1, admin_static = local_http('/', host_header='admin.example.com')
