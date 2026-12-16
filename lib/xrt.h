@@ -23,6 +23,11 @@
  */
 
 /* 此文件由 tools/amalgamate.py 生成，请勿直接修改。 */
+#if defined(XRT_IMPLEMENTATION) && defined(__MINGW32__) && !defined(_WIN64)
+#if !defined(_WIN32_WINNT) && !defined(WINVER)
+#define _WIN32_WINNT 0x0601
+#endif
+#endif
 #if defined(XRT_IMPLEMENTATION) && defined(_MSC_VER) && \
 	!defined(_CRT_SECURE_NO_WARNINGS)
 	#define _CRT_SECURE_NO_WARNINGS
@@ -774,11 +779,24 @@
 #ifndef XRT_FEATURE_XLONL_READ
 #define XRT_FEATURE_XLONL_READ
 #endif
-#ifndef XRT_MODULE_XLONL_CORE
-#define XRT_MODULE_XLONL_CORE
+#ifndef XRT_MODULE_XLONL_SCAN
+#define XRT_MODULE_XLONL_SCAN
 #endif
 #ifndef XRT_MODULE_XLON_READ
 #define XRT_MODULE_XLON_READ
+#endif
+#endif
+
+/* xlonl_scan 及其直接依赖。 */
+#if defined(XRT_MODULE_ALL) || defined(XRT_MODULE_XLONL_SCAN)
+#ifndef XRT_FEATURE_XLONL_SCAN
+#define XRT_FEATURE_XLONL_SCAN
+#endif
+#ifndef XRT_MODULE_XLONL_CORE
+#define XRT_MODULE_XLONL_CORE
+#endif
+#ifndef XRT_MODULE_XLON_SCAN
+#define XRT_MODULE_XLON_SCAN
 #endif
 #endif
 
@@ -833,11 +851,24 @@
 #ifndef XRT_FEATURE_JSONL_READ
 #define XRT_FEATURE_JSONL_READ
 #endif
-#ifndef XRT_MODULE_JSONL_CORE
-#define XRT_MODULE_JSONL_CORE
+#ifndef XRT_MODULE_JSONL_SCAN
+#define XRT_MODULE_JSONL_SCAN
 #endif
 #ifndef XRT_MODULE_JSON_READ
 #define XRT_MODULE_JSON_READ
+#endif
+#endif
+
+/* jsonl_scan 及其直接依赖。 */
+#if defined(XRT_MODULE_ALL) || defined(XRT_MODULE_JSONL_SCAN)
+#ifndef XRT_FEATURE_JSONL_SCAN
+#define XRT_FEATURE_JSONL_SCAN
+#endif
+#ifndef XRT_MODULE_JSONL_CORE
+#define XRT_MODULE_JSONL_CORE
+#endif
+#ifndef XRT_MODULE_JSON_SCAN
+#define XRT_MODULE_JSON_SCAN
 #endif
 #endif
 
@@ -919,6 +950,19 @@
 #ifndef XRT_FEATURE_XLON_READ
 #define XRT_FEATURE_XLON_READ
 #endif
+#ifndef XRT_MODULE_XLON_SCAN
+#define XRT_MODULE_XLON_SCAN
+#endif
+#ifndef XRT_MODULE_VALUE_CONTAINER
+#define XRT_MODULE_VALUE_CONTAINER
+#endif
+#endif
+
+/* xlon_scan 及其直接依赖。 */
+#if defined(XRT_MODULE_ALL) || defined(XRT_MODULE_XLON_SCAN)
+#ifndef XRT_FEATURE_XLON_SCAN
+#define XRT_FEATURE_XLON_SCAN
+#endif
 #ifndef XRT_MODULE_XLON_CORE
 #define XRT_MODULE_XLON_CORE
 #endif
@@ -945,9 +989,6 @@
 #endif
 #ifndef XRT_MODULE_UNICODE
 #define XRT_MODULE_UNICODE
-#endif
-#ifndef XRT_MODULE_VALUE_CONTAINER
-#define XRT_MODULE_VALUE_CONTAINER
 #endif
 #endif
 
@@ -1014,6 +1055,19 @@
 #ifndef XRT_FEATURE_JSON_READ
 #define XRT_FEATURE_JSON_READ
 #endif
+#ifndef XRT_MODULE_JSON_SCAN
+#define XRT_MODULE_JSON_SCAN
+#endif
+#ifndef XRT_MODULE_VALUE_CONTAINER
+#define XRT_MODULE_VALUE_CONTAINER
+#endif
+#endif
+
+/* json_scan 及其直接依赖。 */
+#if defined(XRT_MODULE_ALL) || defined(XRT_MODULE_JSON_SCAN)
+#ifndef XRT_FEATURE_JSON_SCAN
+#define XRT_FEATURE_JSON_SCAN
+#endif
 #ifndef XRT_MODULE_JSON_CORE
 #define XRT_MODULE_JSON_CORE
 #endif
@@ -1028,9 +1082,6 @@
 #endif
 #ifndef XRT_MODULE_UNICODE
 #define XRT_MODULE_UNICODE
-#endif
-#ifndef XRT_MODULE_VALUE_CONTAINER
-#define XRT_MODULE_VALUE_CONTAINER
 #endif
 #endif
 
@@ -4242,11 +4293,31 @@
 #ifndef XRT_FEATURE_NUMBER_FORMAT
 #define XRT_FEATURE_NUMBER_FORMAT
 #endif
-#ifndef XRT_MODULE_NUMBER_INTEGER
-#define XRT_MODULE_NUMBER_INTEGER
+#ifndef XRT_MODULE_NUMBER_FORMAT_INTEGER
+#define XRT_MODULE_NUMBER_FORMAT_INTEGER
+#endif
+#ifndef XRT_MODULE_NUMBER_FORMAT_FLOAT
+#define XRT_MODULE_NUMBER_FORMAT_FLOAT
+#endif
+#endif
+
+/* number_format_float 及其直接依赖。 */
+#if defined(XRT_MODULE_ALL) || defined(XRT_MODULE_NUMBER_FORMAT_FLOAT)
+#ifndef XRT_FEATURE_NUMBER_FORMAT_FLOAT
+#define XRT_FEATURE_NUMBER_FORMAT_FLOAT
 #endif
 #ifndef XRT_MODULE_NUMBER_FLOAT
 #define XRT_MODULE_NUMBER_FLOAT
+#endif
+#endif
+
+/* number_format_integer 及其直接依赖。 */
+#if defined(XRT_MODULE_ALL) || defined(XRT_MODULE_NUMBER_FORMAT_INTEGER)
+#ifndef XRT_FEATURE_NUMBER_FORMAT_INTEGER
+#define XRT_FEATURE_NUMBER_FORMAT_INTEGER
+#endif
+#ifndef XRT_MODULE_NUMBER_INTEGER
+#define XRT_MODULE_NUMBER_INTEGER
 #endif
 #ifndef XRT_MODULE_UNICODE
 #define XRT_MODULE_UNICODE
@@ -5136,7 +5207,7 @@
 #define XRT_VERSION_MAJOR	2
 #define XRT_VERSION_MINOR	0
 #define XRT_VERSION_PATCH	0
-#define XRT_VERSION_TEXT		"2.0.0-dev"
+#define XRT_VERSION_TEXT		"2.0.0"
 
 
 
@@ -8083,7 +8154,8 @@ XRT_API bool xrtFutureResult(const xfuture* pFuture, xfutureresult* pResult);
 
 
 
-/* 返回成功值；非成功终态会把对应错误设置到当前执行上下文。 */
+/* 借用成功值，允许 NULL；成功保留当前错误，其他状态设置相应错误。
+ * 如需区分成功空值与失败，使用 xrtFutureResult 并检查 State。 */
 XRT_API ptr xrtFutureValue(const xfuture* pFuture);
 
 
@@ -8193,7 +8265,7 @@ XRT_API xwaitresult xrtFutureWaitForCancel(
 
 
 
-/* 以借用方式完成成功结果，值的生命周期由调用方保证。 */
+/* 以借用方式完成成功结果，pValue 可为 NULL，值的生命周期由调用方保证。 */
 XRT_API bool xrtPromiseResolve(xpromise* pPromise, ptr pValue);
 
 
@@ -10802,6 +10874,13 @@ XRT_API xnetretireresult xrtNetEngineTryDestroy(xnetengine* pEngine);
 
 
 
+/* Kernel socket buffer defaults for future TCP connects and listeners.
+ * Zero leaves the OS default for that direction. Existing listeners keep
+ * their original settings for all accepted connections. */
+XRT_API bool xrtNetEngineSetTcpSocketBuffersV1(
+    xnetengine* pEngine, uint32 iSendBytes, uint32 iReceiveBytes
+);
+
 /* 建立全部 Worker、端口和线程；已经运行时幂等成功。 */
 XRT_API bool xrtNetEngineStart(xnetengine* pEngine);
 
@@ -10924,7 +11003,7 @@ XRT_API uint64 __xrtNetEngineSchedule(xnetengine* pEngine,
 	xnettimerproc pProc, ptr pData);
 #endif
 
-/* 按单调时钟截止时间调度 Timer；成功返回非零 ID。 */
+/* 按相对毫秒数调度一次定时器，与 xrtNetEngineAfter 等价。成功返回非零 ID。 */
 XRT_API uint64 xrtNetEngineSchedule(xnetengine* pEngine,
 	uint64 iAffinity, int64 iTimeout,
 	xnettimerproc pProc, ptr pData);
@@ -13675,6 +13754,8 @@ XRT_EXTERN_C_END
 
 #define XRT_VALUE_DEPTH_MAX 256u
 
+/* Opaque in declarations even when the Value implementation is omitted. */
+typedef struct xvalue xvalue;
 
 
 #if defined(XRT_FEATURE_VALUE)
@@ -13705,9 +13786,6 @@ typedef enum xvaluetype {
 } xvaluetype;
 
 
-
-/* 动态值结构保持不透明，所有权通过 Retain、Release 和 Take 系列表达。 */
-typedef struct xvalue xvalue;
 
 /* Physical shell/backing identities for quiescent ownership inspection.
  * Returning a reference does not retain the value. A shell owns one backing
@@ -13880,8 +13958,9 @@ typedef struct xvalueviewv1 {
 XRT_API bool xrtValueViewBeginV1(const xvalue* pValue, xvalueviewv1* pView);
 XRT_API bool xrtValueViewEndV1(xvalueviewv1* pView);
 XRT_API size_t xrtValueViewCountV1(const xvalueviewv1* pView);
-/* At is checked, zero-based; Object keys retain insertion order. Find is
- * Object-only, with exact byte keys. Missing Find returns NULL without error. */
+/* At is checked and zero-based. Array access is constant-time. Object access
+ * walks from the nearer end in insertion order; use ViewObjectIter for a pass.
+ * Find is Object-only, with exact byte keys. Missing Find returns NULL without error. */
 XRT_API const xvalue* xrtValueViewAtV1(const xvalueviewv1* pView, size_t iIndex, xstrview* pKey);
 XRT_API const xvalue* xrtValueViewFindV1(const xvalueviewv1* pView, xstrview Key);
 #endif
@@ -13970,6 +14049,10 @@ XRT_API xvalue* xrtValueFloat(double fValue);
 
 /* 复制字节并创建带末尾零但允许内嵌零的字符串值。 */
 XRT_API xvalue* xrtValueString(xstrview Text);
+
+/* 将两个只读字节视图直接复制到同一个带末尾零的字符串值中。
+ * 支持内嵌零和空视图；输入在调用期间须保持可读。 */
+XRT_API xvalue* xrtValueStringConcat(xstrview Left, xstrview Right);
 
 
 
@@ -14216,12 +14299,7 @@ XRT_EXTERN_C_END
 
 
 
-#if defined(XRT_FEATURE_VALUE_CONTAINER)
-
-
-
-
-/* 通用迭代键区分数组索引、稀疏整数键、对象字符串键和无键集合。 */
+/* 事件与迭代共享键的表示；类型本身不要求启用 Value 容器。 */
 typedef enum xvaluekeytype {
 	XVALUE_KEY_NONE = 0,
 	XVALUE_KEY_INDEX,
@@ -14231,7 +14309,7 @@ typedef enum xvaluekeytype {
 
 
 
-/* 迭代键只在下一次推进或迭代结束前有效。 */
+/* 字符串键的借用范围由提供键的 API 定义。 */
 typedef struct xvaluekey {
 	xvaluekeytype Type;
 	union {
@@ -14240,6 +14318,11 @@ typedef struct xvaluekey {
 		xstrview String;
 	};
 } xvaluekey;
+
+
+
+#if defined(XRT_FEATURE_VALUE_CONTAINER)
+
 
 
 
@@ -14273,6 +14356,15 @@ typedef enum xvalueiterresult {
 	XVALUE_ITER_ITEM = 1
 } xvalueiterresult;
 
+/* Sequential insertion-order traversal within a live Object read view. The
+ * iterator owns nothing and needs no End. Start it again when a view is reopened.
+ * Keep both structs at their original addresses until iteration finishes. */
+typedef struct xvalueviewobjectiterv1 {
+	const struct xvalueviewobjectiterv1* Self;
+	const xvalueviewv1* View;
+	xmapiter Map;
+} xvalueviewobjectiterv1;
+
 /* Opaque, reference-owned snapshot cursor. Unlike the stack-compatible
  * xvalueiter, its storage and physical references can be pinned independently
  * by an ownership plan. The inline iteration state is not a second owner. */
@@ -14282,6 +14374,12 @@ typedef struct xvaluecursor xvaluecursor;
 
 XRT_EXTERN_C_BEGIN
 
+XRT_API bool xrtValueViewObjectIterBeginV1(const xvalueviewv1* pView,
+	xvalueviewobjectiterv1* pIterator);
+/* Both outputs borrow from the view. pValue is required, pKey is optional;
+ * both are cleared on END and ERROR. Advancing after END stays at END. */
+XRT_API xvalueiterresult xrtValueViewObjectIterNextV1(xvalueviewobjectiterv1* pIterator,
+	const xvalue** pValue, xstrview* pKey);
 
 
 /* 创建空的稠密动态值数组。 */
@@ -14556,7 +14654,8 @@ XRT_API xvalue* xrtValueObjectGet(const xvalue* pObject, xstrview Key);
 
 
 
-/* 按首次插入顺序返回借用的键和值；替换已有键不会改变顺序。 */
+/* 按首次插入顺序从较近一端查找借用的键和值。替换已有键不改变顺序。
+ * 单次最坏 O(n)，完整遍历请使用 xrtValueIterBegin/Next/End。 */
 XRT_API xvalue* xrtValueObjectAt(
 	const xvalue* pObject,
 	size_t iIndex,
@@ -20405,17 +20504,28 @@ XRT_EXTERN_C_END
 
 
 
-#if defined(XRT_FEATURE_NUMBER_FORMAT) && \
-	(!defined(XRT_FEATURE_NUMBER_INTEGER) || \
-	 !defined(XRT_FEATURE_NUMBER_FLOAT) || \
-	 !defined(XRT_FEATURE_UNICODE))
-	#error "XRT number format requires integer, floating-point and Unicode features"
+#if defined(XRT_FEATURE_NUMBER_FORMAT)
+	#ifndef XRT_FEATURE_NUMBER_FORMAT_INTEGER
+		#define XRT_FEATURE_NUMBER_FORMAT_INTEGER
+	#endif
+	#ifndef XRT_FEATURE_NUMBER_FORMAT_FLOAT
+		#define XRT_FEATURE_NUMBER_FORMAT_FLOAT
+	#endif
+#endif
+
+#if defined(XRT_FEATURE_NUMBER_FORMAT_INTEGER) && \
+	(!defined(XRT_FEATURE_NUMBER_INTEGER) || !defined(XRT_FEATURE_UNICODE))
+	#error "XRT integer format requires integer and Unicode features"
+#endif
+
+#if defined(XRT_FEATURE_NUMBER_FORMAT_FLOAT) && !defined(XRT_FEATURE_NUMBER_FLOAT)
+	#error "XRT floating-point format requires the floating-point feature"
 #endif
 
 
 
 #if defined(XRT_FEATURE_NUMBER_INTEGER) || \
-	defined(XRT_FEATURE_NUMBER_FLOAT) || defined(XRT_FEATURE_NUMBER_FORMAT)
+	defined(XRT_FEATURE_NUMBER_FLOAT)
 
 /*
 	数值文本解析标志。
@@ -20580,7 +20690,7 @@ XRT_API bool xrtNumParse(
 
 
 
-#if defined(XRT_FEATURE_NUMBER_FORMAT)
+#if defined(XRT_FEATURE_NUMBER_FORMAT_INTEGER)
 
 /*
 	格式语法固定为：
@@ -20604,12 +20714,6 @@ XRT_API bool xrtUIntFormatTo(uint64 iValue, xstrview Format,
 
 
 
-/* 按照展示格式写出 double，固定支持正确舍入、负零和特殊值。 */
-XRT_API bool xrtNumFormatTo(double fValue, xstrview Format,
-	char* sOutput, size_t iCapacity, size_t* pOutputSize);
-
-
-
 /* 格式化有符号整数并返回由 xrtFree 释放的零结尾字符串。 */
 XRT_API str xrtIntFormat(int64 iValue, xstrview Format);
 
@@ -20620,15 +20724,32 @@ XRT_API str xrtUIntFormat(uint64 iValue, xstrview Format);
 
 
 
-/* 格式化 double 并返回由 xrtFree 释放的零结尾字符串。 */
-XRT_API str xrtNumFormat(double fValue, xstrview Format);
-
 /* Exact-size owned results, including U+0000 for integer character format.
  * pOutputSize is required and must not overlap Format. Ordinary failure sets
  * it to zero; invalid output-slot aliasing leaves the input unchanged.
  * Successful Data is zero-terminated but Size excludes that terminator. */
 XRT_API str xrtIntFormatSized(int64 iValue, xstrview Format, size_t* pOutputSize);
 XRT_API str xrtUIntFormatSized(uint64 iValue, xstrview Format, size_t* pOutputSize);
+
+#endif
+
+
+
+#if defined(XRT_FEATURE_NUMBER_FORMAT_FLOAT)
+
+/* 按照展示格式写出 double，固定支持正确舍入、负零和特殊值。 */
+XRT_API bool xrtNumFormatTo(double fValue, xstrview Format,
+	char* sOutput, size_t iCapacity, size_t* pOutputSize);
+
+
+
+/* 格式化 double 并返回由 xrtFree 释放的零结尾字符串。 */
+XRT_API str xrtNumFormat(double fValue, xstrview Format);
+
+/* Exact-size owned floating-point result.
+ * pOutputSize is required and must not overlap Format. Ordinary failure sets
+ * it to zero; invalid output-slot aliasing leaves the input unchanged.
+ * Successful Data is zero-terminated but Size excludes that terminator. */
 XRT_API str xrtNumFormatSized(double fValue, xstrview Format, size_t* pOutputSize);
 
 #endif
@@ -20636,7 +20757,7 @@ XRT_API str xrtNumFormatSized(double fValue, xstrview Format, size_t* pOutputSiz
 
 
 #if defined(XRT_FEATURE_NUMBER_INTEGER) || \
-	defined(XRT_FEATURE_NUMBER_FLOAT) || defined(XRT_FEATURE_NUMBER_FORMAT)
+	defined(XRT_FEATURE_NUMBER_FLOAT)
 
 XRT_EXTERN_C_END
 
@@ -25905,6 +26026,10 @@ XRT_EXTERN_C_END
 
 #if defined(XRT_FEATURE_NET_TCP) && !defined(XRT_FEATURE_NET_ENGINE)
 	#error "XRT TCP support requires network engine support"
+#endif
+
+#if defined(XRT_FEATURE_NET_TCP_WRITE_PROGRESS) && !defined(XRT_FEATURE_NET_TCP)
+	#error "XRT_DEPENDENCY:XRT_FEATURE_NET_TCP_WRITE_PROGRESS:XRT_FEATURE_NET_TCP"
 #endif
 
 #if defined(XRT_FEATURE_NET_TCP_RETIRE) && \
@@ -32119,7 +32244,8 @@ XRT_API void xrtTlsResumeRelease(xtlsresume* pResume);
 
 
 
-/* 发布恢复对象的只读信息快照；输出视图不得超过对象引用生命周期。 */
+/* 发布恢复对象的只读信息快照；输出视图不得超过对象引用生命周期。
+ * 绑定客户端身份的票据仅可在进程内复用，快照不导出 Secret。 */
 XRT_API bool xrtTlsResumeInfo(
 	const xtlsresume* pResume,
 	xtlsresumeinfo* pInfo
@@ -32853,6 +32979,10 @@ XRT_EXTERN_C_END
 #endif
 
 
+
+#if defined(XRT_FEATURE_TLS_STREAM_RETIRE) && !defined(XRT_FEATURE_TLS_STREAM)
+	#error "XRT_DEPENDENCY:XRT_FEATURE_TLS_STREAM_RETIRE:XRT_FEATURE_TLS_STREAM"
+#endif
 
 #if defined(XRT_FEATURE_TLS_STREAM_EVENT_EXCHANGE) && !defined(XRT_FEATURE_TLS_STREAM)
 	#error "TLS event exchange requires TLS Stream"
@@ -33816,6 +33946,10 @@ XRT_EXTERN_C_END
 #ifndef XRT_WEBSOCKET_STREAM_H
 #define XRT_WEBSOCKET_STREAM_H
 
+
+#if defined(XRT_FEATURE_WEBSOCKET_STREAM_WRITE_PROGRESS) && !defined(XRT_FEATURE_WEBSOCKET_STREAM)
+	#error "XRT_DEPENDENCY:XRT_FEATURE_WEBSOCKET_STREAM_WRITE_PROGRESS:XRT_FEATURE_WEBSOCKET_STREAM"
+#endif
 
 #if defined(XRT_FEATURE_WEBSOCKET_STREAM_TLS)
 #endif
@@ -37110,8 +37244,7 @@ XRT_EXTERN_C_BEGIN
 XRT_API void xrtTlsClientAuthConfigInitV1(xtlsclientauthconfigv1* pConfig);
 
 /* Full TLS 1.2/1.3 certificate handshakes. The old client config ABI is unchanged.
- * This first auth contract rejects Resume/ResumeOnly and disables ticket
- * retention until local-identity binding of resumed credentials is available.
+ * V1 rejects Resume/ResumeOnly and disables ticket retention.
  * Signers run synchronously on the session owner and must not reenter/destroy
  * that session. A NULL session config has the existing client defaults. */
 XRT_API xtlssession* xrtTlsClientCreateAuthV1(
@@ -37119,6 +37252,26 @@ XRT_API xtlssession* xrtTlsClientCreateAuthV1(
 	const xtlsclientauthconfigv1* pAuth,
 	xnetbufpool* pPool
 );
+
+#define XTLS_CLIENT_AUTH_RESUME 0x01u
+#define XTLS_CLIENT_AUTH_POST_HANDSHAKE 0x02u
+#define XTLS_CLIENT_AUTH_POST_MAX 16u
+
+/* V2 with zero flags is equivalent to V1. RESUME requires tls_client_resume.
+ * Only a ticket obtained with the same retained Identity object can be used.
+ * A resumed handshake can satisfy RequireCertificate without a new signature.
+ * Tickets never retain the signer. Keep Identity alive across connections.
+ * POST_HANDSHAKE advertises TLS 1.3 post-handshake authentication. Set
+ * RequireCertificate=false if the first request may arrive after READY. */
+XRT_API xtlssession* xrtTlsClientCreateAuthV2(
+	const xtlsclientconfig* pSession,
+	const xtlsclientauthconfigv1* pAuth,
+	uint32 iFlags,
+	xnetbufpool* pPool
+);
+
+/* Number of queued post-handshake responses, including empty certificates. */
+XRT_API size_t xrtTlsClientPostAuthCountV2(const xtlssession* pSession);
 
 /* True after a nonempty local Certificate/proof flight is queued. This is not
  * transport delivery or proof of the server's authentication decision. */
@@ -39671,7 +39824,7 @@ XRT_EXTERN_C_END
 	#error "XRT_FEATURE_JSON requires XRT_FEATURE_JSON_FILE"
 #endif
 
-#if (defined(XRT_FEATURE_JSON_READ) || defined(XRT_FEATURE_JSON_WRITE)) && \
+#if (defined(XRT_FEATURE_JSON_SCAN) || defined(XRT_FEATURE_JSON_WRITE)) && \
 	!defined(XRT_FEATURE_JSON_CORE)
 	#error "JSON read and write features require XRT_FEATURE_JSON_CORE"
 #endif
@@ -39685,24 +39838,25 @@ XRT_EXTERN_C_END
 	#error "XRT_FEATURE_JSON_WRITE requires XRT_FEATURE_JSON_ESCAPE"
 #endif
 
-#if defined(XRT_FEATURE_JSON_READ) && !defined(XRT_FEATURE_VALUE_CONTAINER)
-	#error "XRT_FEATURE_JSON_READ requires XRT_FEATURE_VALUE_CONTAINER"
+#if defined(XRT_FEATURE_JSON_READ) && \
+	(!defined(XRT_FEATURE_JSON_SCAN) || !defined(XRT_FEATURE_VALUE_CONTAINER))
+	#error "XRT_FEATURE_JSON_READ requires JSON_SCAN and VALUE_CONTAINER"
 #endif
 
-#if defined(XRT_FEATURE_JSON_READ) && !defined(XRT_FEATURE_BUFFER)
-	#error "XRT_FEATURE_JSON_READ requires XRT_FEATURE_BUFFER"
+#if defined(XRT_FEATURE_JSON_SCAN) && !defined(XRT_FEATURE_BUFFER)
+	#error "XRT_FEATURE_JSON_SCAN requires XRT_FEATURE_BUFFER"
 #endif
 
-#if defined(XRT_FEATURE_JSON_READ) && !defined(XRT_FEATURE_NUMBER_INTEGER)
-	#error "XRT_FEATURE_JSON_READ requires XRT_FEATURE_NUMBER_INTEGER"
+#if defined(XRT_FEATURE_JSON_SCAN) && !defined(XRT_FEATURE_NUMBER_INTEGER)
+	#error "XRT_FEATURE_JSON_SCAN requires XRT_FEATURE_NUMBER_INTEGER"
 #endif
 
-#if defined(XRT_FEATURE_JSON_READ) && !defined(XRT_FEATURE_NUMBER_FLOAT)
-	#error "XRT_FEATURE_JSON_READ requires XRT_FEATURE_NUMBER_FLOAT"
+#if defined(XRT_FEATURE_JSON_SCAN) && !defined(XRT_FEATURE_NUMBER_FLOAT)
+	#error "XRT_FEATURE_JSON_SCAN requires XRT_FEATURE_NUMBER_FLOAT"
 #endif
 
-#if defined(XRT_FEATURE_JSON_READ) && !defined(XRT_FEATURE_UNICODE)
-	#error "XRT_FEATURE_JSON_READ requires XRT_FEATURE_UNICODE"
+#if defined(XRT_FEATURE_JSON_SCAN) && !defined(XRT_FEATURE_UNICODE)
+	#error "XRT_FEATURE_JSON_SCAN requires XRT_FEATURE_UNICODE"
 #endif
 
 #if defined(XRT_FEATURE_JSON_WRITE) && !defined(XRT_FEATURE_VALUE_CONTAINER)
@@ -39736,7 +39890,7 @@ XRT_EXTERN_C_END
 
 
 
-#if defined(XRT_FEATURE_JSON_READ) || \
+#if defined(XRT_FEATURE_JSON_SCAN) || \
 	defined(XRT_FEATURE_JSON_WRITE) || \
 	defined(XRT_FEATURE_JSON_ESCAPE)
 
@@ -39790,7 +39944,7 @@ XRT_EXTERN_C_END
 
 
 
-#if defined(XRT_FEATURE_JSON_READ)
+#if defined(XRT_FEATURE_JSON_SCAN)
 
 /* 非标准读取能力默认全部关闭，只能由调用方逐项开启。 */
 typedef enum xjsonreadflag {
@@ -39936,6 +40090,7 @@ XRT_API void xrtJsonReadConfigInit(xjsonreadconfig* pConfig);
 
 
 
+#if defined(XRT_FEATURE_JSON_READ)
 /* 使用默认严格配置解析一个完整 JSON 文本。 */
 XRT_API xvalue* xrtJsonParse(xstrview Text);
 
@@ -39946,6 +40101,7 @@ XRT_API xvalue* xrtJsonRead(
 	xstrview Text,
 	const xjsonreadconfig* pConfig
 );
+#endif
 
 
 
@@ -40254,47 +40410,48 @@ XRT_EXTERN_C_END
 	#error "XRT_FEATURE_XLON requires XRT_FEATURE_XLON_FILE"
 #endif
 
-#if (defined(XRT_FEATURE_XLON_READ) || defined(XRT_FEATURE_XLON_WRITE)) && \
+#if (defined(XRT_FEATURE_XLON_SCAN) || defined(XRT_FEATURE_XLON_WRITE)) && \
 	!defined(XRT_FEATURE_XLON_CORE)
 	#error "XLON read and write features require XRT_FEATURE_XLON_CORE"
 #endif
 
-#if (defined(XRT_FEATURE_XLON_READ) || defined(XRT_FEATURE_XLON_WRITE)) && \
+#if (defined(XRT_FEATURE_XLON_SCAN) || defined(XRT_FEATURE_XLON_WRITE)) && \
 	!defined(XRT_FEATURE_CURRENCY)
 	#error "XLON read and write features require XRT_FEATURE_CURRENCY"
 #endif
 
-#if (defined(XRT_FEATURE_XLON_READ) || defined(XRT_FEATURE_XLON_WRITE)) && \
+#if (defined(XRT_FEATURE_XLON_SCAN) || defined(XRT_FEATURE_XLON_WRITE)) && \
 	!defined(XRT_FEATURE_LONG_CURRENCY)
 	#error "XLON read and write features require XRT_FEATURE_LONG_CURRENCY"
 #endif
 
-#if defined(XRT_FEATURE_XLON_READ) && !defined(XRT_FEATURE_VALUE_CONTAINER)
-	#error "XRT_FEATURE_XLON_READ requires XRT_FEATURE_VALUE_CONTAINER"
+#if defined(XRT_FEATURE_XLON_READ) && \
+	(!defined(XRT_FEATURE_XLON_SCAN) || !defined(XRT_FEATURE_VALUE_CONTAINER))
+	#error "XRT_FEATURE_XLON_READ requires XLON_SCAN and VALUE_CONTAINER"
 #endif
 
-#if defined(XRT_FEATURE_XLON_READ) && !defined(XRT_FEATURE_BUFFER)
-	#error "XRT_FEATURE_XLON_READ requires XRT_FEATURE_BUFFER"
+#if defined(XRT_FEATURE_XLON_SCAN) && !defined(XRT_FEATURE_BUFFER)
+	#error "XRT_FEATURE_XLON_SCAN requires XRT_FEATURE_BUFFER"
 #endif
 
-#if defined(XRT_FEATURE_XLON_READ) && !defined(XRT_FEATURE_CODEC_BASE64)
-	#error "XRT_FEATURE_XLON_READ requires XRT_FEATURE_CODEC_BASE64"
+#if defined(XRT_FEATURE_XLON_SCAN) && !defined(XRT_FEATURE_CODEC_BASE64)
+	#error "XRT_FEATURE_XLON_SCAN requires XRT_FEATURE_CODEC_BASE64"
 #endif
 
-#if defined(XRT_FEATURE_XLON_READ) && !defined(XRT_FEATURE_TIME_TEXT)
-	#error "XRT_FEATURE_XLON_READ requires XRT_FEATURE_TIME_TEXT"
+#if defined(XRT_FEATURE_XLON_SCAN) && !defined(XRT_FEATURE_TIME_TEXT)
+	#error "XRT_FEATURE_XLON_SCAN requires XRT_FEATURE_TIME_TEXT"
 #endif
 
-#if defined(XRT_FEATURE_XLON_READ) && !defined(XRT_FEATURE_NUMBER_INTEGER)
-	#error "XRT_FEATURE_XLON_READ requires XRT_FEATURE_NUMBER_INTEGER"
+#if defined(XRT_FEATURE_XLON_SCAN) && !defined(XRT_FEATURE_NUMBER_INTEGER)
+	#error "XRT_FEATURE_XLON_SCAN requires XRT_FEATURE_NUMBER_INTEGER"
 #endif
 
-#if defined(XRT_FEATURE_XLON_READ) && !defined(XRT_FEATURE_NUMBER_FLOAT)
-	#error "XRT_FEATURE_XLON_READ requires XRT_FEATURE_NUMBER_FLOAT"
+#if defined(XRT_FEATURE_XLON_SCAN) && !defined(XRT_FEATURE_NUMBER_FLOAT)
+	#error "XRT_FEATURE_XLON_SCAN requires XRT_FEATURE_NUMBER_FLOAT"
 #endif
 
-#if defined(XRT_FEATURE_XLON_READ) && !defined(XRT_FEATURE_UNICODE)
-	#error "XRT_FEATURE_XLON_READ requires XRT_FEATURE_UNICODE"
+#if defined(XRT_FEATURE_XLON_SCAN) && !defined(XRT_FEATURE_UNICODE)
+	#error "XRT_FEATURE_XLON_SCAN requires XRT_FEATURE_UNICODE"
 #endif
 
 #if defined(XRT_FEATURE_XLON_WRITE) && !defined(XRT_FEATURE_VALUE_CONTAINER)
@@ -40340,7 +40497,7 @@ XRT_EXTERN_C_END
 
 
 
-#if defined(XRT_FEATURE_XLON_READ) || defined(XRT_FEATURE_XLON_WRITE)
+#if defined(XRT_FEATURE_XLON_SCAN) || defined(XRT_FEATURE_XLON_WRITE)
 
 #define XXLON_DEPTH_DEFAULT 256u
 #define XXLON_INPUT_DEFAULT (64u * 1024u * 1024u)
@@ -40394,7 +40551,7 @@ XRT_EXTERN_C_END
 
 
 
-#if defined(XRT_FEATURE_XLON_READ)
+#if defined(XRT_FEATURE_XLON_SCAN)
 
 /* 非标准空白扩展和自定义标签默认全部关闭。 */
 typedef enum xxlonreadflag {
@@ -40547,6 +40704,7 @@ XRT_API void xrtXlonReadConfigInit(xxlonreadconfig* pConfig);
 
 
 
+#if defined(XRT_FEATURE_XLON_READ)
 /* 使用默认严格配置解析一个完整 XLON 文本。 */
 XRT_API xvalue* xrtXlonParse(xstrview Text);
 
@@ -40557,6 +40715,7 @@ XRT_API xvalue* xrtXlonRead(
 	xstrview Text,
 	const xxlonreadconfig* pConfig
 );
+#endif
 
 
 
@@ -40872,8 +41031,9 @@ XRT_EXTERN_C_END
 	#error "XRT_FEATURE_JSONL requires JSONL_FILE"
 #endif
 
-#if defined(XRT_FEATURE_JSONL_READ) && (!defined(XRT_FEATURE_JSONL_CORE))
-	#error "XRT_FEATURE_JSONL_READ requires JSONL_CORE"
+#if defined(XRT_FEATURE_JSONL_SCAN) && \
+	(!defined(XRT_FEATURE_JSONL_CORE) || !defined(XRT_FEATURE_JSON_SCAN))
+	#error "XRT_FEATURE_JSONL_SCAN requires JSONL_CORE and JSON_SCAN"
 #endif
 
 #if defined(XRT_FEATURE_JSONL_WRITE) && (!defined(XRT_FEATURE_JSONL_CORE))
@@ -40884,8 +41044,9 @@ XRT_EXTERN_C_END
 	#error "XRT_FEATURE_JSONL_FILE requires JSONL_READ and JSONL_WRITE"
 #endif
 
-#if defined(XRT_FEATURE_JSONL_READ) && !defined(XRT_FEATURE_JSON_READ)
-	#error "JSONL read requires JSON read"
+#if defined(XRT_FEATURE_JSONL_READ) && \
+	(!defined(XRT_FEATURE_JSONL_SCAN) || !defined(XRT_FEATURE_JSON_READ))
+	#error "XRT_FEATURE_JSONL_READ requires JSONL_SCAN and JSON_READ"
 #endif
 #if defined(XRT_FEATURE_JSONL_WRITE) && !defined(XRT_FEATURE_JSON_WRITE)
 	#error "JSONL write requires JSON write"
@@ -40927,7 +41088,7 @@ XRT_API bool xrtJsonlErrorLocation(
 XRT_EXTERN_C_END
 #endif
 
-#if defined(XRT_FEATURE_JSONL_READ)
+#if defined(XRT_FEATURE_JSONL_SCAN)
 
 /* 默认跳过空白行；此标志使空白行报告语法错误。 */
 typedef enum xjsonlreadflag {
@@ -40952,6 +41113,7 @@ XRT_API void xrtJsonlReadConfigInit(
 );
 
 
+#if defined(XRT_FEATURE_JSONL_READ)
 /* 使用默认配置解析记录序列；成功返回拥有的 Array，空输入返回空 Array。 */
 XRT_API xvalue* xrtJsonlParse(
 	xstrview Text
@@ -40963,6 +41125,7 @@ XRT_API xvalue* xrtJsonlRead(
 	xstrview Text,
 	const xjsonlreadconfig* pConfig
 );
+#endif
 
 
 /* 默认忽略空白行，验证逐行语法和累计预算，不构造 Value DOM；重复键策略不参与验证。 */
@@ -41057,8 +41220,9 @@ XRT_EXTERN_C_END
 	#error "XRT_FEATURE_XLONL requires XLONL_FILE"
 #endif
 
-#if defined(XRT_FEATURE_XLONL_READ) && (!defined(XRT_FEATURE_XLONL_CORE))
-	#error "XRT_FEATURE_XLONL_READ requires XLONL_CORE"
+#if defined(XRT_FEATURE_XLONL_SCAN) && \
+	(!defined(XRT_FEATURE_XLONL_CORE) || !defined(XRT_FEATURE_XLON_SCAN))
+	#error "XRT_FEATURE_XLONL_SCAN requires XLONL_CORE and XLON_SCAN"
 #endif
 
 #if defined(XRT_FEATURE_XLONL_WRITE) && (!defined(XRT_FEATURE_XLONL_CORE))
@@ -41069,8 +41233,9 @@ XRT_EXTERN_C_END
 	#error "XRT_FEATURE_XLONL_FILE requires XLONL_READ and XLONL_WRITE"
 #endif
 
-#if defined(XRT_FEATURE_XLONL_READ) && !defined(XRT_FEATURE_XLON_READ)
-	#error "XLONL read requires XLON read"
+#if defined(XRT_FEATURE_XLONL_READ) && \
+	(!defined(XRT_FEATURE_XLONL_SCAN) || !defined(XRT_FEATURE_XLON_READ))
+	#error "XRT_FEATURE_XLONL_READ requires XLONL_SCAN and XLON_READ"
 #endif
 #if defined(XRT_FEATURE_XLONL_WRITE) && !defined(XRT_FEATURE_XLON_WRITE)
 	#error "XLONL write requires XLON write"
@@ -41112,7 +41277,7 @@ XRT_API bool xrtXlonlErrorLocation(
 XRT_EXTERN_C_END
 #endif
 
-#if defined(XRT_FEATURE_XLONL_READ)
+#if defined(XRT_FEATURE_XLONL_SCAN)
 
 /* 默认跳过空白行；此标志使空白行报告语法错误。 */
 typedef enum xxlonlreadflag {
@@ -41138,6 +41303,7 @@ XRT_API void xrtXlonlReadConfigInit(
 );
 
 
+#if defined(XRT_FEATURE_XLONL_READ)
 /* 使用默认配置解析记录序列；成功返回拥有的 Array，空输入返回空 Array。 */
 XRT_API xvalue* xrtXlonlParse(
 	xstrview Text
@@ -41149,6 +41315,7 @@ XRT_API xvalue* xrtXlonlRead(
 	xstrview Text,
 	const xxlonlreadconfig* pConfig
 );
+#endif
 
 
 /* 默认忽略空白行，验证逐行语法和累计预算，不构造 Value DOM；重复键策略不参与验证。 */
@@ -43817,7 +43984,9 @@ typedef bool (*xprocessoutputproc)(
 
 /*
 	Run 选项把等待控制、输入、捕获边界和流式观察集中在一个稳定结构中。
-	Timeout 为 XRT_WAIT_FOREVER 时不超时；Cancel 只借用到 Run 返回。
+	Timeout 为非负毫秒数或 XRT_WAIT_FOREVER；StopGrace 必须非负。
+	同一个截止时间和 Cancel 覆盖子进程等待、输入和输出排空。Cancel 只借用到 Run 返回。
+	StopGrace 的分级停止以及已经开始的用户回调可能延后返回。
 */
 typedef struct xprocessrunoptions {
 	xbytesview Input;
@@ -43925,7 +44094,8 @@ typedef bool (*xprocesspipelineoutputproc)(
 
 
 
-/* Pipeline 选项独立表达首段输入、共享等待控制和逐流捕获边界。 */
+/* Pipeline 选项独立表达首段输入、共享等待控制和逐流捕获边界。
+ * Timeout 与 StopGrace 的取值和等待范围与 Run 相同。 */
 typedef struct xprocesspipelineoptions {
 	xbytesview Input;
 	int64 Timeout;
@@ -45886,6 +46056,9 @@ XRT_EXTERN_C_END
 			BOOL WINAPI CancelIoEx(HANDLE hFile, LPOVERLAPPED pOverlapped);
 		#endif
 	#else
+		#if (defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0600) || (defined(WINVER) && WINVER < 0x0600)
+			#error "XRT needs SRWLock and FLS. Set _WIN32_WINNT >= 0x0600 before system headers."
+		#endif
 		#if defined(XRT_FEATURE_NET)
 			#include <winsock2.h>
 			#include <ws2tcpip.h>
@@ -46224,7 +46397,10 @@ static inline void __xrtSpinUnlock(xrt_spinlock* pLock)
 /* 原子读取 32 位引用计数。 */
 static inline int32 __xrtAtomicRefLoad(const volatile int32* pValue)
 {
-	#if defined(_MSC_VER)
+	#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+		/* 保留顺序一致性，无需通过 CAS 写回相同值。 */
+		return __atomic_load_n(pValue, __ATOMIC_SEQ_CST);
+	#elif defined(_MSC_VER)
 		return (int32)_InterlockedCompareExchange((volatile long*)pValue, 0, 0);
 	#elif defined(__TINYC__) && (defined(_WIN32) || defined(_WIN64))
 		return (int32)InterlockedCompareExchange((volatile LONG*)pValue, 0, 0);
@@ -46406,6 +46582,49 @@ xrt_error_context* __xrtErrorContextSwap(xrt_error_context* pContext);
 #ifndef XRT_INTERNAL_MEMORY_H
 #define XRT_INTERNAL_MEMORY_H
 
+
+
+
+#if !defined(__TINYC__) || defined(_WIN32) || defined(_WIN64)
+/* 私有对齐状态字。热路径只读，发布前的写入对观察者可见。 */
+static inline int32 __xrtMemoryLoad(const volatile int32* pState)
+{
+	#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+		return __atomic_load_n(pState, __ATOMIC_ACQUIRE);
+	#elif defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64)) && !defined(_M_ARM64EC)
+		int32 iState = *pState;
+		_ReadWriteBarrier();
+		return iState;
+	#else
+		return __xrtAtomicRefLoad(pState);
+	#endif
+}
+
+static inline void __xrtMemoryPublish(volatile int32* pState, int32 iState)
+{
+	#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+		__atomic_store_n(pState, iState, __ATOMIC_RELEASE);
+	#else
+		(void)InterlockedExchange((volatile LONG*)pState, (LONG)iState);
+	#endif
+}
+
+/* 仅初始化者得到 0，其他线程等待成功 (2) 或终止失败 (3)。 */
+static inline int32 __xrtMemoryInitBegin(volatile int32* pState)
+{
+	int32 iState = __xrtMemoryLoad(pState);
+	if ( iState == 0 ) iState = __xrtAtomicRefCompareExchange(pState, 1, 0);
+	while ( iState == 1 ) {
+		#if defined(_WIN32) || defined(_WIN64)
+			(void)SwitchToThread();
+		#else
+			(void)sched_yield();
+		#endif
+		iState = __xrtMemoryLoad(pState);
+	}
+	return iState;
+}
+#endif
 
 
 
@@ -46789,6 +47008,7 @@ bool __xrtNetEnsure(void);
 /* 对象只包装句柄及其稳定属性，不在原语层增加隐藏锁或缓冲。 */
 struct xnetsocket_impl {
 	uintptr_t Native;
+	uint64 TcpListenerBuffers;
 	xnetfamily Family;
 	xnetsockettype Type;
 	uint32 Flags;
@@ -46805,6 +47025,8 @@ struct xnetsocket_impl {
 
 
 /* 包装并接管一个新建平台句柄；失败时句柄也由本函数关闭。 */
+bool __xrtNetSocketApplyTcpBuffers(xnetsocket Socket, uint64 iBuffers);
+
 xnetsocket __xrtNetSocketAdopt(uintptr_t iNative,
 	xnetfamily Family, xnetsockettype Type, uint32 iFlags);
 
@@ -48037,6 +48259,55 @@ static inline uint32 __xrtWaitMilliseconds(int64 Milliseconds)
     if ( Milliseconds < 0 ) { return 0; }
     return Milliseconds >= UINT32_MAX ? UINT32_MAX - 1u : (uint32)Milliseconds;
 }
+
+#if !defined(_WIN32) && !defined(_WIN64)
+#include <errno.h>
+#include <time.h>
+
+/* 加到零基准或 CLOCK_REALTIME 样本上。向外取整，只在可表示时写回。 */
+static inline xwaitresult __xrtWaitAddSeconds(struct timespec* pTime, double Seconds)
+{
+    double Whole = floor(Seconds);
+    if ( !(Seconds >= 0 && Whole < 0x1p63) ) {
+        __xrtErrorSetInvalidArgument();
+        return XWAIT_ERROR;
+    }
+    long Nanos = pTime->tv_nsec + (long)ceil((Seconds - Whole) * 1e9);
+    int64 Delta = (int64)Whole + Nanos / 1000000000L;
+    if ( (int64)pTime->tv_sec > INT64_MAX - Delta ) {
+        __xrtErrorSetInvalidArgument();
+        return XWAIT_ERROR;
+    }
+    int64 Limit = (int64)pTime->tv_sec + Delta;
+    time_t Native = (time_t)Limit;
+    if ( (int64)Native != Limit ) {
+        __xrtErrorSetInvalidArgument();
+        return XWAIT_ERROR;
+    }
+    pTime->tv_sec = Native;
+    pTime->tv_nsec = Nanos % 1000000000L;
+    return XWAIT_OK;
+}
+
+/* xrtTimer 和单调条件变量使用同一时钟。每个原生等待最多一天。 */
+static inline xwaitresult __xrtWaitPosixDeadline(double Deadline, bool Monotonic,
+    struct timespec* pTime, void (*Report)(cstr, int, cstr))
+{
+    double Now = xrtTimer();
+    if ( !isfinite(Now) ) return XWAIT_ERROR;
+    if ( Now >= Deadline ) return XWAIT_TIMEOUT;
+    if ( Monotonic ) {
+        pTime->tv_sec = 0;
+        pTime->tv_nsec = 0;
+        return __xrtWaitAddSeconds(pTime, fmin(Deadline, Now + 86400.0));
+    }
+    if ( clock_gettime(CLOCK_REALTIME, pTime) != 0 ) {
+        Report("timer", errno, "condition clock is unavailable");
+        return XWAIT_ERROR;
+    }
+    return __xrtWaitAddSeconds(pTime, fmin(Deadline - Now, 86400.0));
+}
+#endif
 #endif
 #endif
 #endif
@@ -48252,16 +48523,6 @@ static inline xrt_event_impl* __xrtEventImpl(xevent* pEvent)
 /* 设置同步原语的平台错误。 */
 void __xrtSyncSetSystemError(cstr sOperation, int iCode, cstr sMessage);
 
-
-
-#if !defined(_WIN32) && !defined(_WIN64) && defined(XRT_FEATURE_WAIT)
-/* 把 XRT 截止时间转换为条件变量实际使用的绝对时钟。 */
-bool __xrtSyncDeadlineTime(
-	double iDeadline,
-	bool bMonotonic,
-	struct timespec* pTime
-);
-#endif
 
 #endif
 
@@ -49315,6 +49576,7 @@ struct xnetengine {
 	xatomic32 LiveObjects;
 	xatomic64 NextTimer;
 	xatomic64 NextOperation;
+	xatomic64 TcpSocketBuffers;
 	__xrt_net_engine_runtime* RuntimeOwners;
 	size_t RuntimeOwnerCount;
 };
@@ -49838,6 +50100,11 @@ void __xrtValueCallbackUnprotect(
 
 #if defined(XRT_FEATURE_VALUE_CONTAINER)
 
+#if defined(XRT_FEATURE_JSON_READ)
+/* 仅新键消费解析器的引用。返回 0 表示已插入，1 表示重复，-1 表示失败。 */
+int __xrtValueObjectInsertParsed(xvalue* pObject, xstrview Key, xvalue* pItem);
+#endif
+
 xrtownershipref __xrtValueBackingOwnership(const xvalue* pValue);
 const xrtownershipadapterv1* __xrtValueBackingOwnershipAdapterV1(xrtownershipref Reference);
 bool __xrtValueObjectClaimReceiver(xvalue* pValue, const void* pToken);
@@ -50081,6 +50348,10 @@ void __xrtPoolSetVisiting(xpool* pPool, bool bVisiting);
 		size_t iSize,
 		ptr pOutput
 	);
+
+	#if defined(XRT_FEATURE_VALUE_CONTAINER)
+		ptr __xrtAVLTreeTakeStoredPtr(xavltree* pTree, const void* pKey, size_t iOffset);
+	#endif
 #endif
 
 #endif
@@ -50156,6 +50427,11 @@ bool __xrtMapValid(const xmap* pMap);
 /* 检查字节键映射当前是否允许查询和推进迭代器。 */
 bool __xrtMapCanRead(const xmap* pMap);
 
+#if defined(XRT_FEATURE_VALUE_CONTAINER)
+/* 只读按序访问，从较近的一端查找；失败时保留调用方的键。 */
+const void* __xrtMapOrderedAt(const xmap* pMap, size_t iIndex, xbytesview* pKey);
+#endif
+
 
 
 /* 检查字节键映射当前是否允许修改结构和生命周期。 */
@@ -50206,6 +50482,12 @@ ptr __xrtMapSetOrInit(
 	ptr pInitData,
 	bool* pNew
 );
+
+
+
+#if defined(XRT_FEATURE_VALUE_CONTAINER)
+ptr __xrtMapTakeStoredPtr(xmap* pMap, xbytesview Key);
+#endif
 
 
 
@@ -50278,6 +50560,12 @@ bool __xrtSetOwnsRange(
 /* 在用户回调期间拒绝当前集合的全部 API 重入。 */
 bool __xrtSetCallbackBegin(const xset* pSet);
 void __xrtSetCallbackEnd(const xset* pSet);
+
+
+
+#if defined(XRT_FEATURE_VALUE_CONTAINER)
+ptr __xrtSetTakeStoredPtr(xset* pSet, const void* pItem);
+#endif
 
 
 
@@ -51733,6 +52021,8 @@ bool __xrtCoSchedWake(xcoro* pCo);
 #if defined(XRT_FEATURE_NUMBER_INTEGER) || \
 	defined(XRT_FEATURE_CURRENCY) || \
 	defined(XRT_FEATURE_NUMBER_FLOAT) || \
+	defined(XRT_FEATURE_NUMBER_FORMAT_INTEGER) || \
+	defined(XRT_FEATURE_NUMBER_FORMAT_FLOAT) || \
 	defined(XRT_FEATURE_NUMBER_FORMAT)
 #ifndef XRT_INTERNAL_NUMBER_H
 #define XRT_INTERNAL_NUMBER_H
@@ -52696,14 +52986,16 @@ static const uint64 __xrtNumberPower10Table[] = {
 /* internal: src/internal/xrt_number_format.h */
 /* ========================================================================== */
 
-#if defined(XRT_FEATURE_NUMBER_FORMAT)
+#if defined(XRT_FEATURE_NUMBER_FORMAT_INTEGER) || \
+	defined(XRT_FEATURE_NUMBER_FORMAT_FLOAT) || \
+	defined(XRT_FEATURE_NUMBER_FORMAT)
 #ifndef XRT_INTERNAL_NUMBER_FORMAT_H
 #define XRT_INTERNAL_NUMBER_FORMAT_H
 
 
 
 
-#if defined(XRT_FEATURE_NUMBER_FORMAT)
+#if defined(XRT_FEATURE_NUMBER_FORMAT_INTEGER) || defined(XRT_FEATURE_NUMBER_FORMAT_FLOAT)
 
 #define XRT_NUMBER_FORMAT_PRECISION_MAX 1000u
 #define XRT_NUMBER_FORMAT_CORE_CAPACITY 1408u
@@ -52724,6 +53016,12 @@ typedef struct xrt_number_format_options {
 } xrt_number_format_options;
 
 
+
+#endif
+
+
+
+#if defined(XRT_FEATURE_NUMBER_FORMAT_FLOAT)
 
 /*
 	构造不带符号的浮点核心文本。
@@ -54564,6 +54862,7 @@ struct xnetlistener {
 	xnetworker* Worker;
 	xnetsocket Socket;
 	xnetlistenconfig Config;
+	uint64 TcpSocketBuffers;
 	xnetlistenerevents Events;
 	xnetstreamevents StreamEvents;
 	xatomicptr Data;
@@ -54994,6 +55293,14 @@ xwsstream* __xrtWsStreamCreate(xnetworker* pWorker,__xrt_ws_transport Kind,
 
 
 #if defined(XRT_FEATURE_TLS)
+
+#if defined(XRT_FEATURE_TLS_RESUME)
+bool __xrtTlsResumeInfo(const xtlsresume* pResume, xtlsresumeinfo* pInfo);
+#endif
+#if defined(XRT_FEATURE_TLS_CLIENT_RESUME) && defined(XRT_FEATURE_TLS_CLIENT_AUTH)
+uint64 __xrtTlsResumeLocalId(const xtlsresume* pResume);
+void __xrtTlsResumeBindLocal(xtlsresume* pResume, uint64 iLocalId);
+#endif
 
 /* Optional peer ownership is private to client resumption. Keeping the owner
  * opaque here lets the base credential implementation remain independent of
@@ -56109,6 +56416,9 @@ typedef struct xtlsclientauthstate xtlsclientauthstate;
 
 #define XTLS_CLIENT_SECRET_MAX_SIZE 48u
 
+xtlssession* __xrtTlsClientCreate(const xtlsclientconfig* pConfig, xnetbufpool* pPool,
+	uint64 iLocalId, bool bPostAuth);
+
 /* 客户端内部步骤不进入公开 ABI。 */
 typedef enum xtlsclientstep {
 	XTLS_CLIENT_WAIT_SERVER_HELLO = 1,
@@ -56216,6 +56526,9 @@ typedef struct xtlsclientstate {
 	#if defined(XRT_FEATURE_TLS_CLIENT_VERIFY)
 		/* Use existing alignment padding before the shared-object pointers. */
 		bool CertificateRequested;
+		#if defined(XRT_FEATURE_TLS_CLIENT_AUTH)
+			bool PostHandshakeAuth;
+		#endif
 		xtlsverifier* Verifier;
 		xtlsclientpeer* Peer;
 	#endif
@@ -56945,6 +57258,9 @@ typedef bool (*__xrttlsidentitysignproc)(
 /* 身份使用一块紧凑存储保存对象、证书视图、证书 DER 和可选私钥。 */
 struct xtlsidentity {
 	volatile int32 RefCount;
+	#if defined(XRT_FEATURE_TLS_CLIENT_AUTH) && defined(XRT_FEATURE_TLS_CLIENT_RESUME)
+		uint64 LocalId;
+	#endif
 	size_t AllocationSize;
 	size_t CertificateCount;
 	size_t ExtraOffset;
@@ -61737,19 +62053,6 @@ static inline void __xrtWsUpgradeFieldRead(
 
 
 
-/* 按大小写敏感规则比较协议文本。 */
-static inline bool __xrtWsUpgradeTextEqual(
-	xstrview Left,
-	xstrview Right
-)
-{
-	return (Left.Size == Right.Size) &&
-		((Left.Size == 0) ||
-		 (memcmp(Left.Data, Right.Data, Left.Size) == 0));
-}
-
-
-
 #if defined(XRT_FEATURE_WEBSOCKET_UPGRADE_DEFLATE)
 
 /* 服务端从重复扩展字段中协商唯一的 permessage-deflate。 */
@@ -62079,7 +62382,16 @@ typedef struct xtlsclientauthcertificate {
 	bool Anchor;
 } xtlsclientauthcertificate;
 
+/* Only appended to the allocation of an opted-in TLS 1.3 client. */
+typedef struct xtlsclientpostauth {
+	size_t Count;
+	size_t PendingConsumed;
+	bool Proof;
+	uint8 Contexts[XTLS_CLIENT_AUTH_POST_MAX][32];
+} xtlsclientpostauth;
+
 struct xtlsclientauthstate {
+	xtlsclientpostauth* Post;
 	xtlsidentity* Identity;
 	xtlscertificateentry* Entries;
 	xtlsclientauthcertificate* Certificates;
@@ -62114,7 +62426,7 @@ bool __xrtTlsClientAuthTranscriptReserve12(xtlsclientauthstate* pAuth, size_t iS
 void __xrtTlsClientAuthTranscriptClear(xtlsclientauthstate* pAuth);
 size_t __xrtTlsClientAuthCertificateSize(const xtlsclientstate* pState);
 bool __xrtTlsClientAuthCertificateEncode(
-	const xtlsclientstate* pState, void* pOutput, size_t iCapacity
+	const xtlsclientstate* pState, xbytesview Context, void* pOutput, size_t iCapacity
 );
 bool __xrtTlsClientAuthVerifyEncode(
 	const xtlsclientstate* pState, xbytesview Content,
@@ -64391,11 +64703,11 @@ typedef struct xslotentry {
 /* ========================================================================== */
 
 #if defined(XRT_FEATURE_JSON_CORE) || \
-	defined(XRT_FEATURE_JSON_READ) || \
+	defined(XRT_FEATURE_JSON_SCAN) || \
 	defined(XRT_FEATURE_JSON_WRITE) || \
 	defined(XRT_FEATURE_JSON_FILE) || \
 	defined(XRT_FEATURE_XLON_CORE) || \
-	defined(XRT_FEATURE_XLON_READ) || \
+	defined(XRT_FEATURE_XLON_SCAN) || \
 	defined(XRT_FEATURE_XLON_WRITE) || \
 	defined(XRT_FEATURE_XLON_FILE)
 #ifndef XRT_INTERNAL_TEXT_VALUE_H
@@ -64463,6 +64775,55 @@ bool __xrtTextValueFileWriteAll(
 
 
 #if defined(XRT_FEATURE_JSON_READ) || defined(XRT_FEATURE_XLON_READ)
+
+/* 共享解析器在发出容器开始事件前检查深度上限。只有 [0, Depth) 已初始化。
+ * 分开保存指针与标志，避免每层的对齐填充。只有 KEEP 丢弃的子树独立持有引用。 */
+typedef struct xtextdomstack {
+	size_t Depth;
+	xvalue* Values[XRT_VALUE_DEPTH_MAX];
+	bool Owned[XRT_VALUE_DEPTH_MAX];
+} xtextdomstack;
+
+static inline xvalue* __xrtTextDomParent(const xtextdomstack* pStack, size_t iDepth)
+{
+	return iDepth && iDepth == pStack->Depth ? pStack->Values[iDepth - 1u] : NULL;
+}
+
+static inline void __xrtTextDomPush(xtextdomstack* pStack, xvalue* pValue, bool bOwned)
+{
+	pStack->Values[pStack->Depth] = pValue;
+	pStack->Owned[pStack->Depth] = bOwned;
+	++pStack->Depth;
+}
+
+static inline bool __xrtTextDomPop(xtextdomstack* pStack, size_t iDepth)
+{
+	if ( !pStack->Depth || iDepth != pStack->Depth - 1u ) {
+		return false;
+	}
+	--pStack->Depth;
+	if ( pStack->Owned[iDepth] ) {
+		xrtValueRelease(pStack->Values[iDepth]);
+	}
+	return true;
+}
+
+/* 失败时保持从外到内释放独立子树、最后释放根的顺序。 */
+static inline void __xrtTextDomCleanup(const xtextdomstack* pStack, xvalue* pRoot)
+{
+	for ( size_t i = 0; i < pStack->Depth; ++i ) {
+		if ( pStack->Owned[i] ) {
+			xrtValueRelease(pStack->Values[i]);
+		}
+	}
+	xrtValueRelease(pRoot);
+}
+
+#endif
+
+
+
+#if defined(XRT_FEATURE_JSON_SCAN) || defined(XRT_FEATURE_XLON_SCAN)
 
 /* 文本值读取器支持严格 JSON，以及由 XLON 显式开启的类型标签。 */
 typedef enum xtextvaluedialect {
@@ -64676,25 +65037,36 @@ typedef bool (*xtextvaluewriteproc)(xbytesview Data, ptr pUserData);
 typedef void (*xtextvaluewriteerrorproc)(
 	xerrkind Kind,
 	xtextvaluewriteerror Code,
-	cstr sMessage,
-	ptr pUserData
+	cstr sMessage
 );
 
 
 
-/* 共享增量写入器不暴露布局。 */
-typedef struct xtextvaluewriter xtextvaluewriter;
+/* 共享 writer 保存输出、帧栈、资源预算和回调重入状态。 */
+typedef struct xtextvaluewriter {
+	xtextvaluewriteconfig Config;
+	xtextvaluewriteproc Write;
+	ptr WriteData;
+	xtextvaluewriteerrorproc Error;
+	xbuffer Output;
+	xbuffer Frames;
+	size_t Written;
+	bool RootWritten;
+	bool Finished;
+	bool Failed;
+	bool Busy;
+	bool Taken;
+} xtextvaluewriter;
 
 
 
-/* 创建内存或同步 sink 写入器。 */
-xtextvaluewriter* __xrtTextValueWriterCreate(
-	const xtextvaluewriteconfig* pConfig,
+/* 由格式层提供存储和已验证的配置。 */
+void __xrtTextValueWriterInit(
+	xtextvaluewriter* pWriter,
+	xtextvaluewriteconfig Config,
 	xtextvaluewriteproc pWrite,
 	ptr pWriteData,
-	bool bMemory,
-	xtextvaluewriteerrorproc pError,
-	ptr pErrorData
+	xtextvaluewriteerrorproc pError
 );
 
 
@@ -64784,7 +65156,7 @@ void __xrtTextValueWriterPoison(xtextvaluewriter* pWriter);
 /* 完成、移交内存结果和销毁 writer。 */
 bool __xrtTextValueWriterFinish(xtextvaluewriter* pWriter);
 str __xrtTextValueWriterTake(xtextvaluewriter* pWriter, size_t* pSize);
-bool __xrtTextValueWriterFree(xtextvaluewriter* pWriter);
+bool __xrtTextValueWriterUnit(xtextvaluewriter* pWriter);
 
 #endif
 
@@ -64818,17 +65190,25 @@ void __xrtJsonError(
 
 
 
-#if defined(XRT_FEATURE_JSON_READ)
+#if defined(XRT_FEATURE_JSON_SCAN)
 
 /* 验证读取配置已初始化且字段值完整有效。 */
 bool __xrtJsonReadConfigValid(const xjsonreadconfig* pConfig);
+#endif
 
-/* 逐行适配器共享 DOM/验证路径；验证成功返回可释放的 null 单例。 */
+#if defined(XRT_FEATURE_JSONL_SCAN)
+/* pConfig 已验证或由默认初始化生成；可共享跨记录预算。 */
+bool __xrtJsonValidateBudget(
+	xstrview Text, const xjsonreadconfig* pConfig, xtextvaluebudget* pBudget
+);
+#endif
+
+#if defined(XRT_FEATURE_JSON_READ)
+/* 逐行读取共享 DOM 构造与跨记录预算。 */
 xvalue* __xrtJsonReadBudget(
 	xstrview Text,
 	const xjsonreadconfig* pConfig,
-	xtextvaluebudget* pBudget,
-	bool bValidate
+	xtextvaluebudget* pBudget
 );
 
 #endif
@@ -64915,17 +65295,23 @@ void __xrtXlonError(
 
 
 
-#if defined(XRT_FEATURE_XLON_READ)
+#if defined(XRT_FEATURE_XLON_SCAN)
 
 /* 验证读取配置已初始化且所有保留字段为零。 */
 bool __xrtXlonReadConfigValid(const xxlonreadconfig* pConfig);
 
-/* 逐行适配器共享 DOM/验证路径；验证成功返回可释放的 null 单例。 */
+/* 校验内建标签并消耗可选的跨记录预算。 */
+bool __xrtXlonValidateBudget(
+	xstrview Text, const xxlonreadconfig* pConfig, xtextvaluebudget* pBudget
+);
+#endif
+
+#if defined(XRT_FEATURE_XLON_READ)
+/* 逐行读取共享 DOM 构造与跨记录预算。 */
 xvalue* __xrtXlonReadBudget(
 	xstrview Text,
 	const xxlonreadconfig* pConfig,
-	xtextvaluebudget* pBudget,
-	bool bValidate
+	xtextvaluebudget* pBudget
 );
 
 #endif
@@ -64990,11 +65376,16 @@ bool __xrtTextLinesErrorLocation(
 );
 #endif
 
-#if defined(XRT_FEATURE_JSONL_READ) || defined(XRT_FEATURE_XLONL_READ)
+#if defined(XRT_FEATURE_JSONL_SCAN) || defined(XRT_FEATURE_XLONL_SCAN)
 
-/* 验证路径成功返回 null 单例；读取路径返回拥有的单条值。 */
-typedef xvalue* (*xtextlinesreadproc)(
-	xstrview Text, const void* pConfig, xtextvaluebudget* pBudget, bool bValidate
+typedef enum xtextlinesrecordresult {
+	XTEXT_LINES_RECORD_OK,
+	XTEXT_LINES_RECORD_INVALID,
+	XTEXT_LINES_RECORD_APPEND_FAILED
+} xtextlinesrecordresult;
+
+typedef xtextlinesrecordresult (*xtextlinesrecordproc)(
+	xstrview Text, const void* pConfig, xtextvaluebudget* pBudget, ptr pState
 );
 typedef struct xtextlinesreadconfig {
 	bool RejectEmpty;
@@ -65004,12 +65395,34 @@ typedef struct xtextlinesreadconfig {
 	size_t MaxTotalValues;
 	size_t MaxTotalDecodedBytes;
 	const void* Record;
-	xtextlinesreadproc Read;
 } xtextlinesreadconfig;
+
+bool __xrtTextLinesValidate(
+	xstrview Text, const xtextlinesreadconfig* pConfig,
+	const xtextlinesformat* pFormat, xtextlinesrecordproc Visit
+);
+#endif
+
+#if defined(XRT_FEATURE_JSONL_READ) || defined(XRT_FEATURE_XLONL_READ)
+typedef struct xtextlinesdom {
+	xvalue* Array;
+	xvalue* Item;
+} xtextlinesdom;
+
+/* 追加失败时保留未交出的项，外层在建立错误原因链后释放。 */
+static inline xtextlinesrecordresult __xrtTextLinesAppend(xtextlinesdom* pDom, xvalue* pItem)
+{
+	pDom->Item = pItem;
+	if ( pItem == NULL ) {
+		return XTEXT_LINES_RECORD_INVALID;
+	}
+	return xrtValueArrayAppendTake(pDom->Array, &pDom->Item)
+		? XTEXT_LINES_RECORD_OK : XTEXT_LINES_RECORD_APPEND_FAILED;
+}
 
 xvalue* __xrtTextLinesRead(
 	xstrview Text, const xtextlinesreadconfig* pConfig,
-	const xtextlinesformat* pFormat, bool bValidate
+	const xtextlinesformat* pFormat, xtextlinesrecordproc Visit
 );
 #endif
 
@@ -65969,6 +66382,8 @@ bool __xrtSignalPlatformRaise(uint32 iSlot, int* pSystemCode);
 #define XRT_INTERNAL_PROCESS_H
 
 
+#if defined(XRT_FEATURE_PROCESS_RUN)
+#endif
 
 #if !defined(_WIN32) && !defined(_WIN64)
 	#include <sys/types.h>
@@ -65994,6 +66409,7 @@ struct xprocess {
 	xerror* Error;
 	bool NewGroup;
 	bool Terminal;
+	bool CaptureIo; /* Private Run/Pipeline parent endpoints; never exposed to callers. */
 	#if defined(XRT_FEATURE_PROCESS_FUTURE)
 		xfuture* WaitFuture;
 		xpromise* WaitPromise;
@@ -66029,6 +66445,87 @@ void __xrtProcessErrorSet(
 );
 
 
+
+#if defined(XRT_FEATURE_PROCESS_RUN)
+/* One level-triggered cancellation source for all pumps of a collector. It
+ * remains live until every transfer and the cancel registration have retired. */
+#define XRT_PROCESS_IO_TOKEN_CHECK_MS 100
+typedef struct xprocessruniowake {
+	xcancel* Cancel;
+	xcancelwatch* Watch;
+	#if defined(_WIN32) || defined(_WIN64)
+		HANDLE Event;
+	#else
+		int Fds[2];
+	#endif
+} xprocessruniowake;
+
+xprocess* __xrtProcessSpawnCapture(const xprocessconfig* pConfig);
+#if (defined(_WIN32) || defined(_WIN64)) && defined(XRT_FEATURE_PROCESS_TERMINAL)
+	void __xrtProcessCaptureTerminalRetire(xprocess* pProcess);
+#endif
+bool __xrtProcessRunIoWakeInit(xprocessruniowake* pWake);
+void __xrtProcessRunIoWakeSignal(xprocessruniowake* pWake);
+void __xrtProcessRunIoWakeUnit(xprocessruniowake* pWake);
+
+/* Both backends check the absolute deadline and cancel source while waiting.
+ * XWAIT_OK with zero count is EOF; stdin peer closure is XWAIT_CLOSED.
+ * Count can also report bytes completed concurrently with timeout/cancel. */
+xwaitresult __xrtProcessRunTransfer(xprocess* pProcess, xprocessstream Stream,
+	void* pRead, const void* pWrite, size_t iSize, size_t* pCount,
+	xprocessruniowake* pWake, double Deadline);
+
+static inline xwaitresult __xrtProcessRunIoBudget(xprocessruniowake* pWake,
+	double Deadline, int64* pRemaining)
+{
+	if ( xrtCancelRequested(pWake->Cancel) ) return XWAIT_CANCELLED;
+	*pRemaining = __xrtWaitRemaining(Deadline);
+	if ( *pRemaining < XRT_WAIT_FOREVER ) return XWAIT_ERROR;
+	return *pRemaining == 0 ? XWAIT_TIMEOUT : XWAIT_OK;
+}
+
+/* Validate before consulting cancellation or acquiring any resources. */
+static inline bool __xrtProcessRunValidateWait(int64 iTimeout, int64 iGrace, cstr sOp)
+{
+	if ( iTimeout < XRT_WAIT_FOREVER ) {
+		__xrtWaitInvalid();
+		return false;
+	}
+	if ( iGrace < 0 ) {
+		__xrtProcessErrorSet(XERR_ARGUMENT, XPROCESS_ERROR_CONFIG, sOp,
+			"process stop grace must be nonnegative", 0);
+		return false;
+	}
+	return true;
+}
+
+/* Use one monotonic sample for both the deadline and the reported duration. */
+static inline bool __xrtProcessRunDeadline(int64 iTimeout, double* pStart, double* pLimit)
+{
+	*pStart = xrtTimer();
+	if ( !isfinite(*pStart) ) {
+		return false; /* Preserve xrtTimer's error. */
+	}
+	if ( iTimeout == XRT_WAIT_FOREVER ) {
+		*pLimit = INFINITY;
+	} else if ( iTimeout == 0 ) {
+		*pLimit = *pStart;
+	} else {
+		double iSeconds = (double)(iTimeout / 1000) + (double)(iTimeout % 1000) * 0.001;
+		*pLimit = nextafter(*pStart + iSeconds, INFINITY);
+	}
+	return true;
+}
+#endif
+
+
+
+#if (defined(_WIN32) || defined(_WIN64)) && \
+	(defined(XRT_FEATURE_PROCESS_RUN) || defined(XRT_FEATURE_PROCESS_PIPE))
+/* Parent end is overlapped; child/ConPTY end is synchronous. No inheritance
+ * until the spawn path explicitly opts the child end in. */
+bool __xrtProcessWinPipePair(bool bParentReads, HANDLE* pRead, HANDLE* pWrite);
+#endif
 
 /* 平台启动只在全部子进程资源就绪后把句柄提交给对象。 */
 bool __xrtProcessPlatformSpawn(
@@ -66140,6 +66637,15 @@ bool __xrtProcessCaptureAppend(
 );
 
 
+
+/* Arm the collector's level-triggered I/O wake source. Unwatch before
+ * destroying it, after all pumps have retired. */
+bool __xrtProcessRunIoInit(xprocessruniowake* pWake, xcancel* pCancel);
+void __xrtProcessRunIoUnit(xprocessruniowake* pWake);
+void __xrtProcessRunIoStopped(xmutex* pLock, xwaitresult* pFirst,
+	xcancel* pCancel, xwaitresult Result);
+bool __xrtProcessRunWaitThread(xthread* pThread);
+bool __xrtProcessRunJoinPump(xthread** ppThread);
 
 /* 对单个仍在运行的进程执行 Interrupt、Terminate、KillTree 分级停止。 */
 bool __xrtProcessRunStop(
@@ -67489,10 +67995,9 @@ static int32 __xrtRefRetainUnfenced(volatile int32* pCount)
 				return -1;
 			}
 			iNext = iOld + 1;
-			if ( __xrtAtomicRefCompareExchange(pCount, iNext, iOld) == iOld ) {
-				return iNext;
-			}
-			iOld = __xrtAtomicRefLoad(pCount);
+			int32 iActual = __xrtAtomicRefCompareExchange(pCount, iNext, iOld);
+			if ( iActual == iOld ) return iNext;
+			iOld = iActual;
 		}
 	#endif
 }
@@ -67526,10 +68031,9 @@ static int32 __xrtRefReleaseUnfenced(volatile int32* pCount)
 				return -1;
 			}
 			iNext = iOld - 1;
-			if ( __xrtAtomicRefCompareExchange(pCount, iNext, iOld) == iOld ) {
-				return iNext;
-			}
-			iOld = __xrtAtomicRefLoad(pCount);
+			int32 iActual = __xrtAtomicRefCompareExchange(pCount, iNext, iOld);
+			if ( iActual == iOld ) return iNext;
+			iOld = iActual;
 		}
 	#endif
 }
@@ -68086,7 +68590,7 @@ static xallocator __xrtAllocator = {
 	__xrtSystemRealloc,
 	__xrtSystemFree
 };
-static bool __xrtAllocatorLocked = false;
+static volatile int32 __xrtAllocatorLocked;
 #if defined(__TINYC__) && !defined(_WIN32) && !defined(_WIN64)
 static xrt_spinlock __xrtAllocatorLock = { PTHREAD_MUTEX_INITIALIZER };
 #else
@@ -68119,6 +68623,29 @@ XRT_API bool xrtSetAllocator(const xallocator* pAllocator)
 
 
 
+/* 首次申请前与 Set 串行，发布后表及上下文指针不再改变。回调始终在锁外。 */
+static inline xallocator __xrtAllocatorSnapshot(bool bFreeze)
+{
+	xallocator Allocator;
+
+	#if !defined(__TINYC__) || defined(_WIN32) || defined(_WIN64)
+		if ( __xrtMemoryLoad(&__xrtAllocatorLocked) ) return __xrtAllocator;
+	#endif
+	__xrtSpinLock(&__xrtAllocatorLock);
+	if ( bFreeze ) {
+		#if defined(__TINYC__) && !defined(_WIN32) && !defined(_WIN64)
+			__xrtAllocatorLocked = 1;
+		#else
+			__xrtMemoryPublish(&__xrtAllocatorLocked, 1);
+		#endif
+	}
+	Allocator = __xrtAllocator;
+	__xrtSpinUnlock(&__xrtAllocatorLock);
+	return Allocator;
+}
+
+
+
 /* 复制当前进程级底层分配器。 */
 XRT_API void xrtGetAllocator(xallocator* pAllocator)
 {
@@ -68127,9 +68654,7 @@ XRT_API void xrtGetAllocator(xallocator* pAllocator)
 		return;
 	}
 
-	__xrtSpinLock(&__xrtAllocatorLock);
-	*pAllocator = __xrtAllocator;
-	__xrtSpinUnlock(&__xrtAllocatorLock);
+	*pAllocator = __xrtAllocatorSnapshot(false);
 }
 
 
@@ -68140,10 +68665,7 @@ ptr __xrtBackingAlloc(size_t iSize)
 	xallocator Allocator;
 	ptr pMemory;
 
-	__xrtSpinLock(&__xrtAllocatorLock);
-	__xrtAllocatorLocked = true;
-	Allocator = __xrtAllocator;
-	__xrtSpinUnlock(&__xrtAllocatorLock);
+	Allocator = __xrtAllocatorSnapshot(true);
 	pMemory = Allocator.Alloc(Allocator.Context, iSize);
 	__xrtMemStatsRecord(XRT_MEM_STATS_OP_BACKING_ALLOC, iSize);
 	return pMemory;
@@ -68157,10 +68679,7 @@ ptr __xrtBackingRealloc(ptr pMemory, size_t iSize)
 	xallocator Allocator;
 	ptr pResult;
 
-	__xrtSpinLock(&__xrtAllocatorLock);
-	__xrtAllocatorLocked = true;
-	Allocator = __xrtAllocator;
-	__xrtSpinUnlock(&__xrtAllocatorLock);
+	Allocator = __xrtAllocatorSnapshot(true);
 	pResult = Allocator.Realloc(Allocator.Context, pMemory, iSize);
 	__xrtMemStatsRecord(XRT_MEM_STATS_OP_BACKING_REALLOC, iSize);
 	return pResult;
@@ -68174,9 +68693,7 @@ void __xrtBackingFree(ptr pMemory)
 	xallocator Allocator;
 
 	if ( pMemory != NULL ) {
-		__xrtSpinLock(&__xrtAllocatorLock);
-		Allocator = __xrtAllocator;
-		__xrtSpinUnlock(&__xrtAllocatorLock);
+		Allocator = __xrtAllocatorSnapshot(false);
 		Allocator.Free(Allocator.Context, pMemory);
 		__xrtMemStatsRecord(XRT_MEM_STATS_OP_BACKING_FREE, 0);
 	}
@@ -68199,7 +68716,14 @@ void __xrtBackingFree(ptr pMemory)
 #define XRT_HEAP_SPAN_MAX_BLOCKS	128u
 #define XRT_HEAP_CLASS_BACKING	UINT16_MAX
 #define XRT_HEAP_CACHE_LIMIT		32u
-#define XRT_HEAP_CACHE_REFILL		16u
+#if defined(XRT_HEAP_CACHE_BYTES)
+	#if XRT_HEAP_CACHE_BYTES < 0
+		#error "XRT_HEAP_CACHE_BYTES must be nonnegative"
+	#endif
+	#define XRT_HEAP_CLASS_LIMIT(c) __xrtHeap.CacheLimit[c]
+#else
+	#define XRT_HEAP_CLASS_LIMIT(c) XRT_HEAP_CACHE_LIMIT
+#endif
 
 
 
@@ -68242,11 +68766,15 @@ typedef struct xrt_heap_cache {
 
 /* 全局堆状态不再暴露到公共运行时对象。 */
 typedef struct xrt_heap_state {
-	volatile int32 InitState;
+	#if defined(XRT_HEAP_CACHE_BYTES)
+		volatile int32 InitState;
+	#endif
 	xrt_spinlock SpanLock;
 	xrt_heap_span* Spans;
 	xrt_heap_class Classes[XRT_HEAP_CLASS_COUNT];
-	uint8 SizeClass[XRT_HEAP_CLASS_CUTOFF + 1];
+	#if defined(XRT_HEAP_CACHE_BYTES)
+		uint8 CacheLimit[XRT_HEAP_CLASS_COUNT];
+	#endif
 } xrt_heap_state;
 
 
@@ -68256,7 +68784,7 @@ static xrt_heap_state __xrtHeap;
 #if defined(_WIN32) || defined(_WIN64)
 static DWORD __xrtHeapCacheTls = FLS_OUT_OF_INDEXES;
 static DWORD __xrtHeapCacheGuardTls = FLS_OUT_OF_INDEXES;
-static volatile LONG __xrtHeapCacheTlsState = 0;
+static volatile int32 __xrtHeapCacheTlsState = 0;
 static xrt_local_slot __xrtHeapCacheSlot, __xrtHeapCacheGuardSlot;
 #else
 static pthread_key_t __xrtHeapCacheTls;
@@ -68274,7 +68802,7 @@ static void __xrtHeapEnsure(void);
  * or thread ends. Budget objects themselves outlive scopes through block refs. */
 struct xallocationbudget {
 	xrt_spinlock Lock;
-	size_t Refs;
+	size_t Refs; /* 持有者及作用域。每个活动块由 Info.LiveCount 保活。 */
 	xallocationbudgetinfo Info;
 };
 #if !defined(__TINYC__)
@@ -68314,31 +68842,63 @@ static uint64 __xrtBudgetOwner(void)
 	return __xrtNativeThreadId(pthread_self());
 #endif
 }
+/* 显式引用和块引用沿用原来的合计上限。以下检查均持有额度锁。 */
+static bool __xrtBudgetCanRetain(const xallocationbudget* p)
+{
+	return p->Refs < SIZE_MAX - p->Info.LiveCount;
+}
+
+/* 释放锁之后才调用分配器。未计入块的引用和活动块都能独立保活。 */
+static void __xrtBudgetUnlockAfterDrop(xallocationbudget* p)
+{
+	bool destroy = !p->Info.LiveCount && !p->Refs;
+	__xrtSpinUnlock(&p->Lock);
+	if ( destroy ) {
+		__xrtSpinUnit(&p->Lock);
+		__xrtBackingFree(p);
+	}
+}
+
 static void __xrtBudgetDrop(xallocationbudget* p)
 {
-	if(!p)return;
-	__xrtSpinLock(&p->Lock);bool destroy=--p->Refs==0;__xrtSpinUnlock(&p->Lock);
-	if(destroy){__xrtSpinUnit(&p->Lock);__xrtBackingFree(p);}
-}
-static bool __xrtBudgetCharge(xallocationbudget* p,size_t bytes)
-{
-	if(!p)return true;
-	if(!bytes)bytes=1;
+	if ( !p ) return;
 	__xrtSpinLock(&p->Lock);
-	bool ok=bytes<=p->Info.Limit-p->Info.LiveBytes&&p->Refs<SIZE_MAX&&p->Info.LiveCount<SIZE_MAX;
-	if(ok){p->Info.LiveBytes+=bytes;++p->Info.LiveCount;++p->Refs;if(p->Info.LiveBytes>p->Info.PeakBytes)p->Info.PeakBytes=p->Info.LiveBytes;}
-	else ++p->Info.Rejections;
+	--p->Refs;
+	__xrtBudgetUnlockAfterDrop(p);
+}
+
+static bool __xrtBudgetCharge(xallocationbudget* p, size_t bytes)
+{
+	if ( !p ) return true;
+	if ( !bytes ) bytes = 1;
+	__xrtSpinLock(&p->Lock);
+	bool ok = bytes <= p->Info.Limit - p->Info.LiveBytes && __xrtBudgetCanRetain(p);
+	if ( ok ) {
+		p->Info.LiveBytes += bytes;
+		++p->Info.LiveCount;
+		if ( p->Info.LiveBytes > p->Info.PeakBytes ) p->Info.PeakBytes = p->Info.LiveBytes;
+	} else {
+		++p->Info.Rejections;
+	}
 	__xrtSpinUnlock(&p->Lock);
-	if(!ok){xallocationscope* scope=__xrtBudgetTop();if(scope)++scope->Rejections;__xrtErrorSetOutOfMemory();}
+	if ( !ok ) {
+		xallocationscope* scope = __xrtBudgetTop();
+		if ( scope ) ++scope->Rejections;
+		__xrtErrorSetOutOfMemory();
+	}
 	return ok;
 }
-static void __xrtBudgetUncharge(xallocationbudget* p,size_t bytes)
+
+static void __xrtBudgetUncharge(xallocationbudget* p, size_t bytes)
 {
-	if(!p)return;
-	if(!bytes)bytes=1;
-	__xrtSpinLock(&p->Lock);p->Info.LiveBytes-=bytes;--p->Info.LiveCount;
-	bool destroy=--p->Refs==0;__xrtSpinUnlock(&p->Lock);if(destroy){__xrtSpinUnit(&p->Lock);__xrtBackingFree(p);}
+	if ( !p ) return;
+	if ( !bytes ) bytes = 1;
+	__xrtSpinLock(&p->Lock);
+	p->Info.LiveBytes -= bytes;
+	--p->Info.LiveCount;
+	__xrtBudgetUnlockAfterDrop(p);
 }
+
 XRT_API bool xrtAllocationBudgetCreate(size_t limit,xallocationbudget** out)
 {
 	if(!out){__xrtErrorSetInvalidArgument();return false;}*out=NULL;
@@ -68350,7 +68910,7 @@ XRT_API void xrtAllocationBudgetFree(xallocationbudget* p) {__xrtBudgetDrop(p);}
 XRT_API bool xrtAllocationBudgetAddRef(xallocationbudget* p)
 {
 	if(!p){__xrtErrorSetInvalidArgument();return false;}
-	__xrtSpinLock(&p->Lock);bool ok=p->Refs<SIZE_MAX;if(ok)++p->Refs;__xrtSpinUnlock(&p->Lock);
+	__xrtSpinLock(&p->Lock);bool ok=__xrtBudgetCanRetain(p);if(ok)++p->Refs;__xrtSpinUnlock(&p->Lock);
 	if(!ok)__xrtErrorSetOutOfMemory();
 	return ok;
 }
@@ -68369,7 +68929,7 @@ XRT_API bool xrtAllocationBudgetSetLimit(xallocationbudget* p,size_t limit)
 XRT_API bool xrtAllocationBudgetEnter(xallocationbudget* p,xallocationscope* scope)
 {
 	if(!p||!scope||scope->Owner||scope->Budget||scope->Previous||scope->Rejections){__xrtErrorSetInvalidArgument();return false;}
-	__xrtSpinLock(&p->Lock);bool ok=p->Refs<SIZE_MAX;if(ok)++p->Refs;__xrtSpinUnlock(&p->Lock);
+	__xrtSpinLock(&p->Lock);bool ok=__xrtBudgetCanRetain(p);if(ok)++p->Refs;__xrtSpinUnlock(&p->Lock);
 	if(!ok){__xrtErrorSetOutOfMemory();return false;}
 	scope->Previous=__xrtBudgetTop();scope->Budget=p;scope->Owner=__xrtBudgetOwner();
 	if(!__xrtBudgetSetTop(scope)){memset(scope,0,sizeof(*scope));__xrtBudgetDrop(p);__xrtErrorSetOutOfMemory();return false;}return true;
@@ -68519,16 +69079,20 @@ static void __xrtHeapWriteHeader(xrt_heap_header* pHeader, uint16 iClass, uint16
 
 
 
-/* 初始化尺寸类和查找表。 */
+#if defined(XRT_HEAP_CACHE_BYTES) || (defined(__TINYC__) && !defined(_WIN32) && !defined(_WIN64))
+/* 缓存预算需要计算槽数，TinyCC POSIX 的锁需要构造 pthread mutex。 */
 static void __xrtHeapInit(void)
 {
 	for ( uint32 i = 0; i < XRT_HEAP_CLASS_COUNT; i++ ) {
 		__xrtSpinInit(&__xrtHeap.Classes[i].Lock);
+		#if defined(XRT_HEAP_CACHE_BYTES)
+			/* 静态平分上限，无需在每次分配或跨线程释放时维护字节计数。 */
+			size_t stride = __xrtHeapAlign(__xrtHeapHeaderSize() + __xrtHeapClassCapacity((uint16)i));
+			uint64 slots = (uint64)XRT_HEAP_CACHE_BYTES / XRT_HEAP_CLASS_COUNT / stride;
+			__xrtHeap.CacheLimit[i] = (uint8)(slots < XRT_HEAP_CACHE_LIMIT ? slots : XRT_HEAP_CACHE_LIMIT);
+		#endif
 	}
 	__xrtSpinInit(&__xrtHeap.SpanLock);
-	for ( uint32 i = 1; i <= XRT_HEAP_CLASS_CUTOFF; i++ ) {
-		__xrtHeap.SizeClass[i] = (uint8)(((i + (XRT_HEAP_CLASS_STEP - 1)) / XRT_HEAP_CLASS_STEP) - 1);
-	}
 }
 
 
@@ -68539,38 +69103,16 @@ static void __xrtHeapEnsure(void)
 	#if defined(__TINYC__) && !defined(_WIN32) && !defined(_WIN64)
 		(void)pthread_once(&__xrtHeapOnce, __xrtHeapInit);
 	#else
-		int32 iState;
-
-		#if defined(_MSC_VER)
-			iState = (int32)_InterlockedCompareExchange((volatile long*)&__xrtHeap.InitState, 1, 0);
-		#elif defined(__TINYC__) && (defined(_WIN32) || defined(_WIN64))
-			iState = (int32)InterlockedCompareExchange((volatile LONG*)&__xrtHeap.InitState, 1, 0);
-		#else
-			iState = (int32)__sync_val_compare_and_swap(&__xrtHeap.InitState, 0, 1);
-		#endif
-
-		if ( iState == 0 ) {
+		if ( __xrtMemoryInitBegin(&__xrtHeap.InitState) == 0 ) {
 			__xrtHeapInit();
-			#if defined(_MSC_VER)
-				(void)_InterlockedExchange((volatile long*)&__xrtHeap.InitState, 2);
-			#elif defined(__TINYC__) && (defined(_WIN32) || defined(_WIN64))
-				(void)InterlockedExchange((volatile LONG*)&__xrtHeap.InitState, 2);
-			#else
-				/* Publish every initialized class/table entry to acquire readers. */
-				__atomic_store_n(&__xrtHeap.InitState, 2, __ATOMIC_RELEASE);
-			#endif
-			return;
-		}
-
-		while ( __xrtAtomicRefLoad(&__xrtHeap.InitState) != 2 ) {
-			#if defined(_WIN32) || defined(_WIN64)
-				(void)SwitchToThread();
-			#else
-				(void)sched_yield();
-			#endif
+			__xrtMemoryPublish(&__xrtHeap.InitState, 2);
 		}
 	#endif
 }
+#else
+/* 默认静态堆的短锁以零为未锁定状态，其他字段同样从零开始。 */
+static inline void __xrtHeapEnsure(void) {}
+#endif
 
 
 
@@ -68584,7 +69126,7 @@ static uint16 __xrtHeapClass(size_t iSize)
 		return XRT_HEAP_CLASS_BACKING;
 	}
 
-	return __xrtHeap.SizeClass[iSize];
+	return (uint16)((iSize - 1u) / XRT_HEAP_CLASS_STEP);
 }
 
 
@@ -68709,7 +69251,7 @@ static VOID WINAPI __xrtHeapCacheDestroy(PVOID pValue)
 /* 初始化缓存槽与无析构的退出保护槽。 */
 static bool __xrtHeapCacheTlsEnsure(void)
 {
-	LONG iState = InterlockedCompareExchange(&__xrtHeapCacheTlsState, 1, 0);
+	int32 iState = __xrtMemoryInitBegin(&__xrtHeapCacheTlsState);
 
 	if ( iState == 0 ) {
 		__xrtHeapCacheTls = __xrtLocalSlotAlloc(&__xrtHeapCacheSlot,
@@ -68726,16 +69268,12 @@ static bool __xrtHeapCacheTlsEnsure(void)
 			}
 			__xrtHeapCacheTls = FLS_OUT_OF_INDEXES;
 			__xrtHeapCacheGuardTls = FLS_OUT_OF_INDEXES;
-			(void)InterlockedExchange(&__xrtHeapCacheTlsState, 3);
+			__xrtMemoryPublish(&__xrtHeapCacheTlsState, 3);
 			return false;
 		}
-		(void)InterlockedExchange(&__xrtHeapCacheTlsState, 2);
+		__xrtMemoryPublish(&__xrtHeapCacheTlsState, 2);
 		return true;
 	}
-	while ( (iState = InterlockedCompareExchange(&__xrtHeapCacheTlsState, 0, 0)) == 1 ) {
-		(void)SwitchToThread();
-	}
-
 	return iState == 2;
 }
 
@@ -68824,7 +69362,8 @@ static xrt_heap_cache* __xrtHeapCacheGet(void)
 /* 优先从线程缓存取得小块，空缓存按批从中央链补给。 */
 static xrt_heap_free* __xrtHeapTake(uint16 iClass)
 {
-	xrt_heap_cache* pCache = __xrtHeapCacheGet();
+	uint32 limit = XRT_HEAP_CLASS_LIMIT(iClass);
+	xrt_heap_cache* pCache = limit ? __xrtHeapCacheGet() : NULL;
 	xrt_heap_free* pNode;
 
 	if ( pCache == NULL ) {
@@ -68835,7 +69374,7 @@ static xrt_heap_free* __xrtHeapTake(uint16 iClass)
 
 		pCache->Free[iClass] = __xrtHeapPopBatch(
 			iClass,
-			XRT_HEAP_CACHE_REFILL,
+			(limit + 1u) / 2u,
 			&iCount
 		);
 		pCache->Count[iClass] = (uint16)iCount;
@@ -68855,7 +69394,8 @@ static xrt_heap_free* __xrtHeapTake(uint16 iClass)
 /* 将小块放回线程缓存，超过上限时批量归还一半。 */
 static void __xrtHeapReturn(uint16 iClass, xrt_heap_free* pNode)
 {
-	xrt_heap_cache* pCache = __xrtHeapCacheGet();
+	uint32 limit = XRT_HEAP_CLASS_LIMIT(iClass);
+	xrt_heap_cache* pCache = limit ? __xrtHeapCacheGet() : NULL;
 
 	if ( pCache == NULL ) {
 		pNode->Next = NULL;
@@ -68865,11 +69405,11 @@ static void __xrtHeapReturn(uint16 iClass, xrt_heap_free* pNode)
 	pNode->Next = pCache->Free[iClass];
 	pCache->Free[iClass] = pNode;
 	pCache->Count[iClass]++;
-	if ( pCache->Count[iClass] > XRT_HEAP_CACHE_LIMIT ) {
+	if ( pCache->Count[iClass] > limit ) {
 		__xrtHeapCacheDrain(
 			pCache,
 			iClass,
-			XRT_HEAP_CACHE_LIMIT / 2u
+			(uint16)(limit / 2u)
 		);
 	}
 }
@@ -69555,31 +70095,97 @@ static void __xrtErrorHandlerGet(xerrorhandler* pHandler, ptr* pUserData)
 
 
 
+enum {
+	XRT_ERROR_TLS_COLD,
+	XRT_ERROR_TLS_INITIALIZING,
+	XRT_ERROR_TLS_FAILED,
+	XRT_ERROR_TLS_DEFAULT,
+	XRT_ERROR_TLS_CONTEXT
+};
+
 #if defined(_WIN32) || defined(_WIN64)
 
 /* Windows 默认错误使用 FLS 析构，显式执行上下文必须跨 Fiber 可见。 */
 static DWORD __xrtErrorTlsError = FLS_OUT_OF_INDEXES;
 static DWORD __xrtErrorTlsContext = TLS_OUT_OF_INDEXES;
 static DWORD __xrtErrorTlsHandler = FLS_OUT_OF_INDEXES;
-static volatile LONG __xrtErrorTlsState = 0;
+static volatile LONG __xrtErrorTlsState = XRT_ERROR_TLS_COLD;
 static xrt_local_slot __xrtErrorSlot, __xrtErrorContextSlot, __xrtErrorHandlerSlot;
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__) || defined(__TINYC__))
+	/* 只跟踪默认槽是否可能非空；错误内容仍由 OS 按 fiber 隔离。 */
+	#define XRT_ERROR_TRACK_DEFAULT_SLOTS 1
+	#define XRT_ERROR_SHARD_MASK 3u
+	_Static_assert(_Alignof(xerror) >= 4u, "default error slot tag requires alignment");
+	typedef struct xrt_default_error_shard {
+		volatile uint64 Count;
+		unsigned char Padding[64u - sizeof(uint64)];
+	} xrt_default_error_shard;
+	_Static_assert(sizeof(xrt_default_error_shard) == 64u, "default error slot counters are cache-line spaced");
+	static _Alignas(64) xrt_default_error_shard __xrtDefaultErrorSlots[4];
+	static volatile LONG __xrtDefaultErrorDestroying;
+	/* 任意尚有错误的调用方，其槽对应的计数在整个读取期间非零。
+	 * 其他 fiber 同时在不同分片增减，不需要全局一致快照。 */
+	#if defined(__TINYC__)
+		#define XRT_DEFAULT_ERROR_SLOTS() __extension__ ({ \
+			uint64 iSlots; \
+			__asm__ volatile ("movq (%1), %0\n\torq 64(%1), %0\n\torq 128(%1), %0\n\torq 192(%1), %0" \
+				: "=&r"(iSlots) : "r"(&__xrtDefaultErrorSlots) : "cc", "memory"); \
+			iSlots; \
+		})
+		#define XRT_DEFAULT_ERROR_DESTROYING() \
+			(InterlockedCompareExchange(&__xrtDefaultErrorDestroying, 0, 0) != 0)
+	#else
+		#define XRT_DEFAULT_ERROR_SLOTS() \
+			(__atomic_load_n(&__xrtDefaultErrorSlots[0].Count, __ATOMIC_ACQUIRE) | \
+			 __atomic_load_n(&__xrtDefaultErrorSlots[1].Count, __ATOMIC_ACQUIRE) | \
+			 __atomic_load_n(&__xrtDefaultErrorSlots[2].Count, __ATOMIC_ACQUIRE) | \
+			 __atomic_load_n(&__xrtDefaultErrorSlots[3].Count, __ATOMIC_ACQUIRE))
+		#define XRT_DEFAULT_ERROR_DESTROYING() \
+			(__atomic_load_n(&__xrtDefaultErrorDestroying, __ATOMIC_ACQUIRE) != 0)
+	#endif
+
+	static inline void __xrtDefaultErrorAdjustSlots(unsigned iShard, uint64 iChange)
+	{
+		volatile uint64* pCount = &__xrtDefaultErrorSlots[iShard].Count;
+
+		#if defined(__TINYC__)
+			__asm__ volatile ("lock; addq %1, (%0)" ::
+				"r"(pCount), "r"(iChange) : "cc", "memory");
+		#else
+			(void)__atomic_fetch_add(pCount, iChange, __ATOMIC_ACQ_REL);
+		#endif
+	}
+	#define XRT_THREAD_ERROR_VALUE(slot) ((xerror*)((uintptr_t)(slot) & ~(uintptr_t)XRT_ERROR_SHARD_MASK))
+#else
+	#define XRT_THREAD_ERROR_VALUE(slot) ((xerror*)(slot))
+#endif
 
 
 
 /* 释放线程退出时仍未取走或清除的错误对象。 */
 static VOID WINAPI __xrtErrorTlsDestroy(PVOID pValue)
 {
-	xrtErrorFree((xerror*)pValue);
+	#if defined(XRT_ERROR_TRACK_DEFAULT_SLOTS)
+		if ( pValue == NULL ) return;
+		(void)InterlockedIncrement(&__xrtDefaultErrorDestroying);
+	#endif
+	xrtErrorFree(XRT_THREAD_ERROR_VALUE(pValue));
+	#if defined(XRT_ERROR_TRACK_DEFAULT_SLOTS)
+		__xrtDefaultErrorAdjustSlots((unsigned)((uintptr_t)pValue & XRT_ERROR_SHARD_MASK), UINT64_MAX);
+		(void)InterlockedDecrement(&__xrtDefaultErrorDestroying);
+	#endif
 }
 
 
 
 /* 初始化两个 FLS 槽和一个 TLS 槽，失败时释放全部已取得资源。 */
-static bool __xrtErrorTlsEnsure(void)
+static int __xrtErrorTlsInitialize(void)
 {
-	LONG iState = InterlockedCompareExchange(&__xrtErrorTlsState, 1, 0);
+	LONG iState = InterlockedCompareExchange(&__xrtErrorTlsState,
+		XRT_ERROR_TLS_INITIALIZING, XRT_ERROR_TLS_COLD);
 
-	if ( iState == 0 ) {
+	if ( iState == XRT_ERROR_TLS_COLD ) {
 		__xrtErrorTlsError = __xrtLocalSlotAlloc(&__xrtErrorSlot,
 			__xrtErrorTlsDestroy, XRT_LOCAL_ERROR, true);
 		__xrtErrorTlsContext = __xrtLocalSlotAlloc(&__xrtErrorContextSlot,
@@ -69601,55 +70207,106 @@ static bool __xrtErrorTlsEnsure(void)
 			__xrtErrorTlsError = FLS_OUT_OF_INDEXES;
 			__xrtErrorTlsContext = TLS_OUT_OF_INDEXES;
 			__xrtErrorTlsHandler = FLS_OUT_OF_INDEXES;
-			(void)InterlockedExchange(&__xrtErrorTlsState, 3);
-			return false;
+			(void)InterlockedExchange(&__xrtErrorTlsState, XRT_ERROR_TLS_FAILED);
+			return XRT_ERROR_TLS_FAILED;
 		}
-		(void)InterlockedExchange(&__xrtErrorTlsState, 2);
-		return true;
+		(void)InterlockedExchange(&__xrtErrorTlsState, XRT_ERROR_TLS_DEFAULT);
+		return XRT_ERROR_TLS_DEFAULT;
 	}
-	while ( (iState = InterlockedCompareExchange(&__xrtErrorTlsState, 0, 0)) == 1 ) {
+	while ( (iState = InterlockedCompareExchange(&__xrtErrorTlsState,
+		XRT_ERROR_TLS_COLD, XRT_ERROR_TLS_COLD)) == XRT_ERROR_TLS_INITIALIZING ) {
 		(void)SwitchToThread();
 	}
 
-	return iState == 2;
+	return (int)iState;
 }
 
 
 
-/* 读取当前线程错误。 */
-static xerror* __xrtThreadErrorGet(void)
+/* 一次 acquire 读取同时确定键是否可用及是否需要查显式上下文。 */
+static inline int __xrtErrorTlsLoadState(void)
 {
-	return __xrtErrorTlsEnsure() ?
-		(xerror*)FlsGetValue(__xrtErrorTlsError) : NULL;
+	LONG iState;
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+	iState = __atomic_load_n(&__xrtErrorTlsState, __ATOMIC_ACQUIRE);
+#elif defined(__TINYC__) && (defined(__x86_64__) || defined(__i386__))
+	/* x86 自然对齐的 32 位读取具有 acquire 顺序。 */
+	__asm__ volatile ("movl (%1), %0"
+		: "=r"(iState) : "r"(&__xrtErrorTlsState) : "memory");
+#else
+	iState = InterlockedCompareExchange(&__xrtErrorTlsState, 0, 0);
+#endif
+	return (int)iState;
 }
 
+
+
+static inline int __xrtErrorTlsGetState(void)
+{
+	int iState = __xrtErrorTlsLoadState();
+	return iState >= XRT_ERROR_TLS_FAILED ? iState : __xrtErrorTlsInitialize();
+}
+
+
+
+/* 调用方已经确认键初始化成功。非零计数仍然查当前 fiber 的 OS 槽。 */
+#define XRT_THREAD_ERROR_SLOT() FlsGetValue(__xrtErrorTlsError)
+#if defined(XRT_ERROR_TRACK_DEFAULT_SLOTS)
+	#define XRT_THREAD_ERROR_GET() \
+		(XRT_DEFAULT_ERROR_SLOTS() ? XRT_THREAD_ERROR_SLOT() : NULL)
+#else
+	#define XRT_THREAD_ERROR_GET() XRT_THREAD_ERROR_SLOT()
+#endif
 
 
 /* 写入当前线程错误。 */
-static void __xrtThreadErrorSet(xerror* pError)
+static bool __xrtThreadErrorSet(ptr pPrevious, xerror* pError)
 {
-	if ( __xrtErrorTlsEnsure() ) {
-		(void)FlsSetValue(__xrtErrorTlsError, pError);
-	}
+	#if defined(XRT_ERROR_TRACK_DEFAULT_SLOTS)
+		/* 析构器可通过底层分配器回调重新进入。此时保守保留旧槽的
+		 * 计数，并为非空写入单独预留，避免把正在析构的槽扣两次。 */
+		bool bDestroying = pPrevious != NULL && XRT_DEFAULT_ERROR_DESTROYING();
+		bool bReserve = pError != NULL && (pPrevious == NULL || bDestroying);
+		/* 非空槽的标签随 fiber 保存。线程或 CPU 迁移后仍归还原分片。 */
+		unsigned iShard = pPrevious != NULL ? (unsigned)((uintptr_t)pPrevious & XRT_ERROR_SHARD_MASK) : 0u;
+		if ( bReserve ) {
+			if ( pPrevious == NULL ) iShard = GetCurrentProcessorNumber() & XRT_ERROR_SHARD_MASK;
+			__xrtDefaultErrorAdjustSlots(iShard, 1);
+		}
+		ptr pSlot = pError != NULL ? (ptr)((uintptr_t)pError | iShard) : NULL;
+		if ( !FlsSetValue(__xrtErrorTlsError, pSlot) ) {
+			if ( bReserve ) __xrtDefaultErrorAdjustSlots(iShard, UINT64_MAX);
+			return false;
+		}
+		if ( pPrevious != NULL && pError == NULL && !bDestroying ) {
+			__xrtDefaultErrorAdjustSlots(iShard, UINT64_MAX);
+		}
+		return true;
+	#else
+		(void)pPrevious;
+		return FlsSetValue(__xrtErrorTlsError, pError) != 0;
+	#endif
 }
 
 
 
 /* 读取当前错误执行上下文。 */
-static xrt_error_context* __xrtBoundErrorContextGet(void)
+static xrt_error_context* __xrtBoundErrorContextGet(int iState)
 {
-	return __xrtErrorTlsEnsure() ?
+	return iState == XRT_ERROR_TLS_CONTEXT ?
 		(xrt_error_context*)TlsGetValue(__xrtErrorTlsContext) : NULL;
 }
 
 
 
 /* 写入当前错误执行上下文。 */
-static void __xrtBoundErrorContextSet(xrt_error_context* pContext)
+static void __xrtBoundErrorContextSet(int iState, xrt_error_context* pContext)
 {
-	if ( __xrtErrorTlsEnsure() ) {
-		(void)TlsSetValue(__xrtErrorTlsContext, pContext);
+	/* 首次发布非空绑定之前启用 TLS 查询。解绑不撤销该状态。 */
+	if ( pContext != NULL && iState == XRT_ERROR_TLS_DEFAULT ) {
+		(void)InterlockedExchange(&__xrtErrorTlsState, XRT_ERROR_TLS_CONTEXT);
 	}
+	(void)TlsSetValue(__xrtErrorTlsContext, pContext);
 }
 
 
@@ -69657,7 +70314,7 @@ static void __xrtBoundErrorContextSet(xrt_error_context* pContext)
 /* 返回当前线程是否正在执行错误处理器。 */
 static bool __xrtErrorHandlerActive(void)
 {
-	return __xrtErrorTlsEnsure() &&
+	return __xrtErrorTlsGetState() >= XRT_ERROR_TLS_DEFAULT &&
 		(FlsGetValue(__xrtErrorTlsHandler) != NULL);
 }
 
@@ -69666,7 +70323,7 @@ static bool __xrtErrorHandlerActive(void)
 /* 设置当前线程的错误处理器递归保护。 */
 static void __xrtErrorHandlerSetActive(bool bActive)
 {
-	if ( __xrtErrorTlsEnsure() ) {
+	if ( __xrtErrorTlsGetState() >= XRT_ERROR_TLS_DEFAULT ) {
 		(void)FlsSetValue(
 			__xrtErrorTlsHandler,
 			bActive ? (ptr)(uintptr_t)1 : NULL
@@ -69716,46 +70373,44 @@ static void __xrtErrorTlsInit(void)
 
 
 /* 确保 POSIX TLS 已经初始化。 */
-static bool __xrtErrorTlsEnsure(void)
+static inline int __xrtErrorTlsGetState(void)
 {
 	(void)pthread_once(&__xrtErrorTlsOnce, __xrtErrorTlsInit);
-	return __xrtErrorTlsReady;
+	return __xrtErrorTlsReady ? XRT_ERROR_TLS_CONTEXT : XRT_ERROR_TLS_FAILED;
 }
 
 
 
-/* 读取当前线程错误。 */
-static xerror* __xrtThreadErrorGet(void)
-{
-	return __xrtErrorTlsEnsure() ? (xerror*)pthread_getspecific(__xrtErrorTlsError) : NULL;
-}
+/* 读写键的内部调用者已经确认初始化成功。 */
+#define XRT_THREAD_ERROR_SLOT() pthread_getspecific(__xrtErrorTlsError)
+#define XRT_THREAD_ERROR_GET() XRT_THREAD_ERROR_SLOT()
+#define XRT_THREAD_ERROR_VALUE(slot) ((xerror*)(slot))
 
 
 
 /* 写入当前线程错误。 */
-static void __xrtThreadErrorSet(xerror* pError)
+static bool __xrtThreadErrorSet(ptr pPrevious, xerror* pError)
 {
-	if ( __xrtErrorTlsEnsure() ) {
-		(void)pthread_setspecific(__xrtErrorTlsError, pError);
-	}
+	(void)pPrevious;
+	return pthread_setspecific(__xrtErrorTlsError, pError) == 0;
 }
 
 
 
 /* 读取当前错误执行上下文。 */
-static xrt_error_context* __xrtBoundErrorContextGet(void)
+static xrt_error_context* __xrtBoundErrorContextGet(int iState)
 {
-	return __xrtErrorTlsEnsure() ? (xrt_error_context*)pthread_getspecific(__xrtErrorTlsContext) : NULL;
+	(void)iState;
+	return (xrt_error_context*)pthread_getspecific(__xrtErrorTlsContext);
 }
 
 
 
 /* 写入当前错误执行上下文。 */
-static void __xrtBoundErrorContextSet(xrt_error_context* pContext)
+static void __xrtBoundErrorContextSet(int iState, xrt_error_context* pContext)
 {
-	if ( __xrtErrorTlsEnsure() ) {
-		(void)pthread_setspecific(__xrtErrorTlsContext, pContext);
-	}
+	(void)iState;
+	(void)pthread_setspecific(__xrtErrorTlsContext, pContext);
 }
 
 
@@ -69763,7 +70418,8 @@ static void __xrtBoundErrorContextSet(xrt_error_context* pContext)
 /* 返回当前线程是否正在执行错误处理器。 */
 static bool __xrtErrorHandlerActive(void)
 {
-	return __xrtErrorTlsEnsure() && (pthread_getspecific(__xrtErrorTlsHandler) != NULL);
+	return __xrtErrorTlsGetState() >= XRT_ERROR_TLS_DEFAULT &&
+		(pthread_getspecific(__xrtErrorTlsHandler) != NULL);
 }
 
 
@@ -69771,40 +70427,12 @@ static bool __xrtErrorHandlerActive(void)
 /* 设置当前线程的错误处理器递归保护。 */
 static void __xrtErrorHandlerSetActive(bool bActive)
 {
-	if ( __xrtErrorTlsEnsure() ) {
+	if ( __xrtErrorTlsGetState() >= XRT_ERROR_TLS_DEFAULT ) {
 		(void)pthread_setspecific(__xrtErrorTlsHandler, bActive ? (ptr)(uintptr_t)1 : NULL);
 	}
 }
 
 #endif
-
-
-
-/* 返回当前执行上下文借用的错误。 */
-static xerror* __xrtCurrentErrorGet(void)
-{
-	xrt_error_context* pContext = __xrtBoundErrorContextGet();
-
-	if ( pContext != NULL ) {
-		return pContext->Error;
-	}
-
-	return __xrtThreadErrorGet();
-}
-
-
-
-/* 写入当前执行上下文错误，不改变引用计数。 */
-static void __xrtCurrentErrorSet(xerror* pError)
-{
-	xrt_error_context* pContext = __xrtBoundErrorContextGet();
-
-	if ( pContext != NULL ) {
-		pContext->Error = pError;
-	} else {
-		__xrtThreadErrorSet(pError);
-	}
-}
 
 
 
@@ -69830,13 +70458,12 @@ static xstrview __xrtErrorCopyText(char** pWrite, xstrview Text)
 /* 将错误所有权转移到当前执行上下文。 */
 void __xrtErrorSetOwned(xerror* pError)
 {
-	xerror* pOldError = __xrtCurrentErrorGet();
+	xerror* pOldError = __xrtErrorSwapOwned(pError);
 	xerror* pObservedError;
 	xerror* pHandlerError;
 	xerrorhandler pHandler;
 	ptr pUserData;
 
-	__xrtCurrentErrorSet(pError);
 	__xrtErrorHandlerGet(&pHandler, &pUserData);
 	if ( (pHandler != NULL) && !__xrtErrorHandlerActive() && (pError != NULL) ) {
 		/* 处理器中的失败不能覆盖正在通知的主错误。 */
@@ -69857,9 +70484,18 @@ void __xrtErrorSetOwned(xerror* pError)
 /* 静默交换当前错误所有权，供受控的用户回调边界隔离旧错误。 */
 xerror* __xrtErrorSwapOwned(xerror* pError)
 {
-	xerror* pPrevious = __xrtCurrentErrorGet();
-
-	__xrtCurrentErrorSet(pError);
+	int iState = __xrtErrorTlsGetState();
+	if ( iState == XRT_ERROR_TLS_FAILED ) return NULL;
+	xrt_error_context* pContext = __xrtBoundErrorContextGet(iState);
+	xerror* pPrevious;
+	if ( pContext != NULL ) {
+		pPrevious = pContext->Error;
+		pContext->Error = pError;
+	} else {
+		ptr pSlot = XRT_THREAD_ERROR_SLOT();
+		pPrevious = XRT_THREAD_ERROR_VALUE(pSlot);
+		(void)__xrtThreadErrorSet(pSlot, pError);
+	}
 	return pPrevious;
 }
 
@@ -70064,9 +70700,11 @@ void __xrtErrorSetInternal(void)
 /* 为协程或任务切换错误执行上下文。 */
 xrt_error_context* __xrtErrorContextSwap(xrt_error_context* pContext)
 {
-	xrt_error_context* pPrevious = __xrtBoundErrorContextGet();
+	int iState = __xrtErrorTlsGetState();
+	if ( iState == XRT_ERROR_TLS_FAILED ) return NULL;
+	xrt_error_context* pPrevious = __xrtBoundErrorContextGet(iState);
 
-	__xrtBoundErrorContextSet(pContext);
+	__xrtBoundErrorContextSet(iState, pContext);
 	return pPrevious;
 }
 
@@ -70388,7 +71026,28 @@ XRT_API const xerror* xrtErrorFind(const xerror* pError, cstr sDomain, int32 iCo
 /* 返回当前执行上下文借用的错误对象。 */
 XRT_API const xerror* xrtGetError(void)
 {
-	return __xrtCurrentErrorGet();
+#if defined(_WIN32) || defined(_WIN64)
+	int iState = __xrtErrorTlsLoadState();
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+	if ( __builtin_expect(iState != XRT_ERROR_TLS_CONTEXT, 0) ) {
+#else
+	if ( iState != XRT_ERROR_TLS_CONTEXT ) {
+#endif
+		/* 观察到冷启动状态的线程尚未完成过显式绑定。 */
+		if ( iState == XRT_ERROR_TLS_DEFAULT ||
+			(iState < XRT_ERROR_TLS_FAILED && __xrtErrorTlsInitialize() >= XRT_ERROR_TLS_DEFAULT) ) {
+			return XRT_THREAD_ERROR_VALUE(XRT_THREAD_ERROR_GET());
+		}
+		return NULL;
+	}
+	xrt_error_context* pContext = __xrtBoundErrorContextGet(iState);
+	return pContext != NULL ? pContext->Error : XRT_THREAD_ERROR_VALUE(XRT_THREAD_ERROR_GET());
+#else
+	int iState = __xrtErrorTlsGetState();
+	if ( iState == XRT_ERROR_TLS_FAILED ) return NULL;
+	xrt_error_context* pContext = __xrtBoundErrorContextGet(iState);
+	return pContext != NULL ? pContext->Error : XRT_THREAD_ERROR_VALUE(XRT_THREAD_ERROR_GET());
+#endif
 }
 
 
@@ -70396,29 +71055,22 @@ XRT_API const xerror* xrtGetError(void)
 /* 取走当前执行上下文的错误对象。 */
 XRT_API xerror* xrtTakeError(void)
 {
-	xerror* pError = __xrtCurrentErrorGet();
-
-	__xrtCurrentErrorSet(NULL);
-	return pError;
+	return __xrtErrorSwapOwned(NULL);
 }
 
 XRT_API bool xrtTrySwapErrorTake(xerror* pError,xerror** pPrevious)
 {
 	if (pPrevious==NULL || !xrtMemRangeValid(pPrevious,sizeof(*pPrevious))) return false;
-	if (!__xrtErrorTlsEnsure()) return false;
-	xerror* pOld=__xrtCurrentErrorGet();
-	xrt_error_context* pContext=__xrtBoundErrorContextGet();
+	int iState=__xrtErrorTlsGetState();
+	if (iState==XRT_ERROR_TLS_FAILED) return false;
+	xrt_error_context* pContext=__xrtBoundErrorContextGet(iState);
+	ptr pSlot=pContext!=NULL ? NULL : XRT_THREAD_ERROR_SLOT();
+	xerror* pOld=pContext!=NULL ? pContext->Error : XRT_THREAD_ERROR_VALUE(pSlot);
 	if ((pError!=NULL && xrtMemRangesOverlap(pPrevious,sizeof(*pPrevious),pError,sizeof(*pError))) ||
 		(pOld!=NULL && xrtMemRangesOverlap(pPrevious,sizeof(*pPrevious),pOld,sizeof(*pOld))) ||
 		(pContext!=NULL && xrtMemRangesOverlap(pPrevious,sizeof(*pPrevious),pContext,sizeof(*pContext)))) return false;
 	if (pContext!=NULL) pContext->Error=pError;
-	else {
-#if defined(_WIN32) || defined(_WIN64)
-		if (!FlsSetValue(__xrtErrorTlsError,pError)) return false;
-#else
-		if (pthread_setspecific(__xrtErrorTlsError,pError)!=0) return false;
-#endif
-	}
+	else if (!__xrtThreadErrorSet(pSlot,pError)) return false;
 	*pPrevious=pOld;
 	return true;
 }
@@ -72573,6 +73225,16 @@ XRT_API bool xrtNetSocketAvailable(xnetsocket Socket, size_t* pSize)
 
 
 /* 设置一个通用 Socket 选项。 */
+bool __xrtNetSocketApplyTcpBuffers(xnetsocket Socket, uint64 iBuffers)
+{
+	uint32 iSend = (uint32)(iBuffers >> 32);
+	uint32 iReceive = (uint32)iBuffers;
+	return (iSend == 0 || xrtNetSocketSet(Socket, XNET_OPTION_SEND_BUFFER, iSend)) &&
+		(iReceive == 0 || xrtNetSocketSet(Socket, XNET_OPTION_RECEIVE_BUFFER, iReceive));
+}
+
+
+
 XRT_API bool xrtNetSocketSet(xnetsocket Socket,
 	xnetoption Option, int64 iValue)
 {
@@ -78872,15 +79534,6 @@ XRT_API bool xrtISOWeek(xtime iTime, int64* pWeekYear, int* pWeek, int* pWeekday
 
 
 /* ========================================================================== */
-/* source: src/concurrency/wait.c */
-/* ========================================================================== */
-
-#if defined(XRT_FEATURE_WAIT)
-
-#endif
-
-
-/* ========================================================================== */
 /* source: src/concurrency/sync.c */
 /* ========================================================================== */
 
@@ -78911,33 +79564,6 @@ void __xrtSyncSetSystemError(cstr sOperation, int iCode, cstr sMessage)
 	}
 }
 
-
-
-#if !defined(_WIN32) && !defined(_WIN64) && defined(XRT_FEATURE_WAIT)
-/* 把单调截止时间转换为条件变量配置的绝对时钟。 */
-bool __xrtSyncDeadlineTime(double iDeadline, bool bMonotonic, struct timespec* pTime)
-{
-    int64 Remaining;
-    int64 Seconds;
-    int64 Nanoseconds;
-    time_t NativeSeconds;
-    if ( pTime == NULL ) { __xrtErrorSetInvalidArgument(); return false; }
-    Remaining = __xrtWaitRemaining(iDeadline);
-    if ( Remaining < 0 ) { return false; }
-    if ( clock_gettime(bMonotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME, pTime) != 0 ) {
-        __xrtSyncSetSystemError("timer", errno, "condition clock is unavailable"); return false;
-    }
-    /* Limit each native call to one day; callers recheck the shared budget. */
-    if ( Remaining > INT64_C(86400000) ) { Remaining = INT64_C(86400000); }
-    Nanoseconds = (int64)pTime->tv_nsec + (Remaining % 1000) * INT64_C(1000000);
-    Seconds = (int64)pTime->tv_sec + Remaining / 1000 + Nanoseconds / INT64_C(1000000000);
-    NativeSeconds = (time_t)Seconds;
-    if ( (int64)NativeSeconds != Seconds ) { __xrtErrorSetInvalidArgument(); return false; }
-    pTime->tv_sec = NativeSeconds;
-    pTime->tv_nsec = (long)(Nanoseconds % INT64_C(1000000000));
-    return true;
-}
-#endif
 
 #endif
 #endif
@@ -80777,9 +81403,10 @@ XRT_API xnetresult __xrtNetPortWait(xnetport* pPort,
 	xnetportevent* pEvents, size_t iCapacity,
 	double iDeadline, size_t* pCount)
 {
+	if ( !__xrtWaitValid(iDeadline) ) {
+		return XNET_RESULT_ERROR;
+	}
 	if ( pCount != NULL ) {
-    if ( !__xrtWaitValid(iDeadline) ) { return XNET_RESULT_ERROR; }
-
 		*pCount = 0;
 	}
 	if ( (pPort == NULL) || (pPort->Driver == NULL) ||
@@ -80798,7 +81425,6 @@ XRT_API xnetresult __xrtNetPortWait(xnetport* pPort,
 	}
 
 	for ( ;; ) {
-		xnetresult Result;
 		size_t iCount = 0;
 		size_t iPosts = 0;
 		size_t iReady = 0;
@@ -80825,8 +81451,11 @@ XRT_API xnetresult __xrtNetPortWait(xnetport* pPort,
 		}
 		iTimeout = ((iCount != 0) || bBackendFirst) ?
 			0 : __xrtWaitRemaining(iDeadline);
+		if ( iTimeout < XRT_WAIT_FOREVER ) {
+			return XNET_RESULT_ERROR;
+		}
 		if ( iCount < iCapacity ) {
-			Result = pPort->Driver->Wait(pPort,
+			xnetresult Result = pPort->Driver->Wait(pPort,
 				pEvents + iCount, iCapacity - iCount,
 				iTimeout, &iReady);
 			if ( Result == XNET_RESULT_ERROR ) {
@@ -80838,8 +81467,6 @@ XRT_API xnetresult __xrtNetPortWait(xnetport* pPort,
 				return Result;
 			}
 			iCount += iReady;
-		} else {
-			Result = XNET_RESULT_OK;
 		}
 		if ( iCount < iCapacity ) {
 			if ( !__xrtNetPortDrainPosts(
@@ -80862,9 +81489,17 @@ XRT_API xnetresult __xrtNetPortWait(xnetport* pPort,
 			*pCount = iCount;
 			return XNET_RESULT_OK;
 		}
-		if ( (Result == XNET_RESULT_TIMEOUT) ||
-			__xrtWaitExpired(iDeadline) ) {
-			return XNET_RESULT_TIMEOUT;
+		/* An empty native wait can end at a backend-specific interval limit.
+		 * Only the original monotonic deadline ends the caller's wait. */
+		if ( iDeadline != INFINITY ) {
+			double Now = xrtTimer();
+
+			if ( !isfinite(Now) ) {
+				return XNET_RESULT_ERROR;
+			}
+			if ( Now >= iDeadline ) {
+				return XNET_RESULT_TIMEOUT;
+			}
 		}
 	}
 }
@@ -80876,7 +81511,12 @@ XRT_API xnetresult xrtNetPortWait(xnetport* pPort,
 	xnetportevent* pEvents, size_t iCapacity,
 	int64 iTimeout, size_t* pCount)
 {
-    return __xrtNetPortWait(pPort, pEvents, iCapacity, __xrtWaitAfter(iTimeout), pCount);
+	double iDeadline = __xrtWaitAfter(iTimeout);
+
+	if ( isnan(iDeadline) ) {
+		return XNET_RESULT_ERROR;
+	}
+	return __xrtNetPortWait(pPort, pEvents, iCapacity, iDeadline, pCount);
 }
 #endif
 #endif
@@ -82693,30 +83333,6 @@ static void __xrtThreadCurrentSet(xthread* pThread)
 
 
 
-#if !defined(_WIN32) && !defined(_WIN64)
-/* 把 XRT 截止时间转换为线程条件变量实际使用的绝对时钟。 */
-static bool __xrtThreadDeadlineTime(const xthread* pThread, double iDeadline, struct timespec* pTime)
-{
-    int64 Remaining = __xrtWaitRemaining(iDeadline);
-    int64 Seconds, Nanoseconds;
-    time_t NativeSeconds;
-    if ( Remaining < 0 ) { return false; }
-    if ( clock_gettime(pThread->ConditionMonotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME, pTime) != 0 ) {
-        __xrtThreadSetSystemError("timer", errno, "condition clock is unavailable"); return false;
-    }
-    if ( Remaining > INT64_C(86400000) ) { Remaining = INT64_C(86400000); }
-    Nanoseconds = (int64)pTime->tv_nsec + (Remaining % 1000) * INT64_C(1000000);
-    Seconds = (int64)pTime->tv_sec + Remaining / 1000 + Nanoseconds / INT64_C(1000000000);
-    NativeSeconds = (time_t)Seconds;
-    if ( (int64)NativeSeconds != Seconds ) { __xrtErrorSetInvalidArgument(); return false; }
-    pTime->tv_sec = NativeSeconds;
-    pTime->tv_nsec = (long)(Nanoseconds % INT64_C(1000000000));
-    return true;
-}
-#endif
-
-
-
 /* 释放已经没有外部引用和运行引用的线程对象。 */
 static void __xrtThreadFree(xthread* pThread)
 {
@@ -82878,14 +83494,11 @@ static xwaitresult __xrtThreadWaitDeadline(xthread* pThread, double iDeadline)
 			iResult = pthread_cond_wait(&pThread->Condition, &pThread->Lock);
 		} else {
 			struct timespec tDeadline;
-
-			if ( __xrtWaitExpired(iDeadline) ) {
+			xwaitresult Status = __xrtWaitPosixDeadline(iDeadline,
+				pThread->ConditionMonotonic, &tDeadline, __xrtThreadSetSystemError);
+			if ( Status != XWAIT_OK ) {
 				(void)pthread_mutex_unlock(&pThread->Lock);
-				return XWAIT_TIMEOUT;
-			}
-			if ( !__xrtThreadDeadlineTime(pThread, iDeadline, &tDeadline) ) {
-				(void)pthread_mutex_unlock(&pThread->Lock);
-				return XWAIT_ERROR;
+				return Status;
 			}
 			iResult = pthread_cond_timedwait(&pThread->Condition, &pThread->Lock, &tDeadline);
 		}
@@ -83064,7 +83677,11 @@ XRT_API xwaitresult xrtThreadWait(xthread* pThread)
 /* 在相对毫秒数内等待线程完成。 */
 XRT_API xwaitresult xrtThreadWaitFor(xthread* pThread, int64 iTimeout)
 {
-	return __xrtThreadWaitUntil(pThread, __xrtWaitAfter(iTimeout));
+	double iDeadline = __xrtWaitAfter(iTimeout);
+
+	/* Conversion already reported an invalid timeout or a clock failure. */
+	return isnan(iDeadline) ? XWAIT_ERROR :
+		__xrtThreadWaitUntil(pThread, iDeadline);
 }
 
 
@@ -83072,9 +83689,10 @@ XRT_API xwaitresult xrtThreadWaitFor(xthread* pThread, int64 iTimeout)
 /* 等待线程完成到指定截止时间。 */
 XRT_API xwaitresult __xrtThreadWaitUntil(xthread* pThread, double iDeadline)
 {
+	if ( !__xrtWaitValid(iDeadline) ) {
+		return XWAIT_ERROR;
+	}
 	if ( pThread == NULL ) {
-    if ( !__xrtWaitValid(iDeadline) ) { return XWAIT_ERROR; }
-
 		__xrtErrorSetInvalidArgument();
 		return XWAIT_ERROR;
 	}
@@ -84952,7 +85570,8 @@ static bool __xrtNetIOCPIssueAccept(__xrt_net_iocp_context* pContext,
 	pAccept->Accepted = xrtNetSocketOpen(
 		pOperation->Socket->Family, XNET_SOCKET_STREAM,
 		pOperation->Socket->Flags);
-	if ( pAccept->Accepted == NULL ) {
+	if ( (pAccept->Accepted == NULL) || !__xrtNetSocketApplyTcpBuffers(
+		pAccept->Accepted, pOperation->Socket->TcpListenerBuffers) ) {
 		return false;
 	}
 	bResult = pAcceptEx(hListen,
@@ -90530,6 +91149,7 @@ static xnetengine* __xrtNetEngineCreate(const xnetengineconfig* pConfig,
 	xrtAtomic32Init(&pEngine->LiveObjects, 0);
 	xrtAtomic64Init(&pEngine->NextTimer, 0);
 	xrtAtomic64Init(&pEngine->NextOperation, 0);
+	xrtAtomic64Init(&pEngine->TcpSocketBuffers, 0);
 	for ( uint32 i = 0; i < iWorkers; i++ ) {
 		xnetworker* pWorker = &pEngine->Workers[i];
 
@@ -90615,7 +91235,23 @@ static void __xrtNetEngineDropExitContext(xnetengine* pEngine)
 	if (pPolicy) pPolicy->Drop(pData, NULL);
 }
 
-/* 建立全部 Worker、端口和线程。 */
+/* 成对更新后续 TCP 连接和监听器的内核收发缓冲区默认值。 */
+XRT_API bool xrtNetEngineSetTcpSocketBuffersV1(
+	xnetengine* pEngine, uint32 iSendBytes, uint32 iReceiveBytes
+)
+{
+	if ( (pEngine == NULL) || (iSendBytes > INT_MAX) || (iReceiveBytes > INT_MAX) ) {
+		__xrtNetEngineError(XERR_ARGUMENT, XNET_ERROR_STREAM_CONFIG,
+			"set-tcp-socket-buffers", "TCP socket buffer size must be between 0 and INT_MAX");
+		return false;
+	}
+	xrtAtomic64Store(&pEngine->TcpSocketBuffers,
+		((uint64)iSendBytes << 32) | iReceiveBytes, XMEMORY_RELEASE);
+	return true;
+}
+
+
+
 XRT_API bool xrtNetEngineStart(xnetengine* pEngine)
 {
 	xrtownershipscope Mutation = {0};
@@ -91380,6 +92016,10 @@ static uint64 __xrtNetEngineScheduleImpl(
 	uint64 Id;
 	bool bCurrent;
 
+	/* Every timer must have a finite, ordered deadline before admission. */
+	if ( !__xrtWaitValid(iDeadline) ) {
+		return 0;
+	}
 	if ( (pEngine == NULL) || (pProc == NULL) ||
 		 (iDeadline == INFINITY) ) {
 		__xrtErrorSetInvalidArgument();
@@ -91515,8 +92155,6 @@ static uint64 __xrtNetEngineScheduleImpl(
 XRT_API uint64 __xrtNetEngineSchedule(xnetengine* pEngine, uint64 iAffinity,
 	double iDeadline, xnettimerproc pProc, ptr pData)
 {
-    if ( !__xrtWaitValid(iDeadline) ) { return 0; }
-
 	return __xrtNetEngineScheduleImpl(pEngine, iAffinity, iDeadline, 0, pProc, pData, NULL);
 }
 XRT_API uint64 __xrtNetEngineScheduleOwnedV1(xnetengine* pEngine, uint64 iAffinity,
@@ -91524,9 +92162,8 @@ XRT_API uint64 __xrtNetEngineScheduleOwnedV1(xnetengine* pEngine, uint64 iAffini
 {
 	if (!pData || !pPolicy || pPolicy->size != sizeof(*pPolicy) || !pPolicy->Proc ||
 		!pPolicy->Drop || !pPolicy->Ops || !pPolicy->Ops->Count || !pPolicy->Ops->Trace) {
-    if ( !__xrtWaitValid(iDeadline) ) { return 0; }
-
-		__xrtErrorSetInvalidArgument(); return 0;
+		__xrtErrorSetInvalidArgument();
+		return 0;
 	}
 	return __xrtNetEngineScheduleImpl(pEngine, iAffinity, iDeadline, 0, pPolicy->Proc, pData, pPolicy);
 }
@@ -91542,13 +92179,13 @@ XRT_API uint64 xrtNetEngineAfter(
 	ptr pData
 )
 {
-	return __xrtNetEngineSchedule(
-		pEngine,
-		iAffinity,
-		__xrtWaitAfter(iTimeout),
-		pProc,
-		pData
-	);
+	double iDeadline = __xrtWaitAfter(iTimeout);
+
+	/* Conversion already supplied the timeout or clock diagnostic. */
+	if ( isnan(iDeadline) ) {
+		return 0;
+	}
+	return __xrtNetEngineSchedule(pEngine, iAffinity, iDeadline, pProc, pData);
 }
 
 
@@ -91567,7 +92204,9 @@ XRT_API uint64 xrtNetEngineEvery(
 		return 0;
 	}
 	double iDeadline = __xrtWaitAfter(iPeriod);
-	if ( !__xrtWaitValid(iDeadline) ) return 0;
+	if ( isnan(iDeadline) ) {
+		return 0;
+	}
 	return __xrtNetEngineScheduleImpl(pEngine, iAffinity, iDeadline,
 		(uint32)iPeriod, pProc, pData, NULL);
 }
@@ -92197,7 +92836,12 @@ XRT_API const xrtownershipadapterv1* xrtNetEngineOwnershipAdapterV1(xrtownership
 XRT_API uint64 xrtNetEngineScheduleOwnedV1(xnetengine* pEngine, uint64 iAffinity,
 	int64 iTimeout, ptr pData, const xnettimerownershipv1* pPolicy)
 {
-    return __xrtNetEngineScheduleOwnedV1(pEngine, iAffinity, __xrtWaitAfter(iTimeout), pData, pPolicy);
+	double iDeadline = __xrtWaitAfter(iTimeout);
+
+	if ( isnan(iDeadline) ) {
+		return 0;
+	}
+	return __xrtNetEngineScheduleOwnedV1(pEngine, iAffinity, iDeadline, pData, pPolicy);
 }
 #endif
 
@@ -92206,7 +92850,7 @@ XRT_API uint64 xrtNetEngineSchedule(xnetengine* pEngine,
 	uint64 iAffinity, int64 iTimeout,
 	xnettimerproc pProc, ptr pData)
 {
-    return __xrtNetEngineSchedule(pEngine, iAffinity, __xrtWaitAfter(iTimeout), pProc, pData);
+	return xrtNetEngineAfter(pEngine, iAffinity, iTimeout, pProc, pData);
 }
 #endif
 #endif
@@ -92886,8 +93530,9 @@ XRT_API bool xrtThreadKeysClear(void)
 
 
 
-/* 活动分配按地址散列，避免批量释放退化为平方复杂度。 */
-#define XRT_MEMDEBUG_LIVE_BUCKET_COUNT	4096u
+/* 小堆直接使用内嵌桶，活动分配超过负载上限时扩容。 */
+#define XRT_MEMDEBUG_LIVE_INITIAL_BUCKETS	4096u
+#define XRT_MEMDEBUG_LIVE_MAX_LOAD		2u
 
 
 
@@ -92905,7 +93550,10 @@ typedef struct xrt_memdebug_state {
 	xrt_spinlock Lock;
 	bool Enabled;
 	size_t ActiveCount;
-	xrt_heap_header* LiveBuckets[XRT_MEMDEBUG_LIVE_BUCKET_COUNT];
+	xrt_heap_header** LiveBuckets;
+	size_t LiveBucketCount;
+	size_t LiveGrowAt;
+	xrt_heap_header* InitialLiveBuckets[XRT_MEMDEBUG_LIVE_INITIAL_BUCKETS];
 	xrt_heap_header* QuarantineHead;
 	xrt_heap_header* QuarantineTail;
 	size_t LiveCount;
@@ -93129,6 +93777,9 @@ static void __xrtMemDebugInit(void)
 {
 	__xrtSpinInit(&__xrtMemDebug.Lock);
 	__xrtMemDebug.Enabled = true;
+	__xrtMemDebug.LiveBuckets = __xrtMemDebug.InitialLiveBuckets;
+	__xrtMemDebug.LiveBucketCount = XRT_MEMDEBUG_LIVE_INITIAL_BUCKETS;
+	__xrtMemDebug.LiveGrowAt = XRT_MEMDEBUG_LIVE_INITIAL_BUCKETS * XRT_MEMDEBUG_LIVE_MAX_LOAD;
 }
 
 
@@ -93139,34 +93790,9 @@ static void __xrtMemDebugEnsure(void)
 	#if defined(__TINYC__) && !defined(_WIN32) && !defined(_WIN64)
 		(void)pthread_once(&__xrtMemDebugOnce, __xrtMemDebugInit);
 	#else
-		int32 iState;
-
-		#if defined(_MSC_VER)
-			iState = (int32)_InterlockedCompareExchange((volatile long*)&__xrtMemDebug.InitState, 1, 0);
-		#elif defined(__TINYC__) && (defined(_WIN32) || defined(_WIN64))
-			iState = (int32)InterlockedCompareExchange((volatile LONG*)&__xrtMemDebug.InitState, 1, 0);
-		#else
-			iState = (int32)__sync_val_compare_and_swap(&__xrtMemDebug.InitState, 0, 1);
-		#endif
-
-		if ( iState == 0 ) {
+		if ( __xrtMemoryInitBegin(&__xrtMemDebug.InitState) == 0 ) {
 			__xrtMemDebugInit();
-			#if defined(_MSC_VER)
-				(void)_InterlockedExchange((volatile long*)&__xrtMemDebug.InitState, 2);
-			#elif defined(__TINYC__) && (defined(_WIN32) || defined(_WIN64))
-				(void)InterlockedExchange((volatile LONG*)&__xrtMemDebug.InitState, 2);
-			#else
-				(void)__sync_lock_test_and_set(&__xrtMemDebug.InitState, 2);
-			#endif
-			return;
-		}
-
-		while ( __xrtAtomicRefLoad(&__xrtMemDebug.InitState) != 2 ) {
-			#if defined(_WIN32) || defined(_WIN64)
-				(void)SwitchToThread();
-			#else
-				(void)sched_yield();
-			#endif
+			__xrtMemoryPublish(&__xrtMemDebug.InitState, 2);
 		}
 	#endif
 }
@@ -93316,7 +93942,7 @@ XRT_API cstr xrtMemDebugEventName(xmemdebugeventkind Kind)
 
 
 
-/* 返回活动分配所在的固定哈希桶。 */
+/* 返回活动分配在当前表中的哈希桶，调用方持有调试锁。 */
 static size_t __xrtMemDebugLiveBucket(ptr pMemory)
 {
 	uintptr_t iValue = (uintptr_t)pMemory;
@@ -93325,7 +93951,7 @@ static size_t __xrtMemDebugLiveBucket(ptr pMemory)
 	iValue ^= iValue >> 11;
 	iValue *= (uintptr_t)0x9E3779B1u;
 	iValue ^= iValue >> 16;
-	return (size_t)iValue & (XRT_MEMDEBUG_LIVE_BUCKET_COUNT - 1u);
+	return (size_t)iValue & (__xrtMemDebug.LiveBucketCount - 1u);
 }
 
 
@@ -93349,12 +93975,12 @@ static void __xrtMemDebugAttachLive(xrt_heap_header* pHeader)
 /* 在持锁状态下将分配块移出活动哈希桶。 */
 static void __xrtMemDebugDetachLive(xrt_heap_header* pHeader)
 {
-	ptr pMemory = (unsigned char*)pHeader + __xrtHeapHeaderSize();
-	size_t iBucket = __xrtMemDebugLiveBucket(pMemory);
-
 	if ( pHeader->DebugPrev != NULL ) {
 		pHeader->DebugPrev->DebugNext = pHeader->DebugNext;
 	} else {
+		ptr pMemory = (unsigned char*)pHeader + __xrtHeapHeaderSize();
+		size_t iBucket = __xrtMemDebugLiveBucket(pMemory);
+
 		__xrtMemDebug.LiveBuckets[iBucket] = pHeader->DebugNext;
 	}
 	if ( pHeader->DebugNext != NULL ) {
@@ -93362,6 +93988,51 @@ static void __xrtMemDebugDetachLive(xrt_heap_header* pHeader)
 	}
 	pHeader->DebugPrev = NULL;
 	pHeader->DebugNext = NULL;
+}
+
+
+
+/* 一次只允许一个扩容者，底层分配器回调始终在调试锁外运行。 */
+static void __xrtMemDebugGrowLive(size_t iBucketCount, size_t iActiveAtStart)
+{
+	size_t iBytes = iBucketCount * sizeof(xrt_heap_header*);
+	xrt_heap_header** ppBuckets = (xrt_heap_header**)__xrtBackingAlloc(iBytes);
+	xrt_heap_header** ppOldBuckets;
+	size_t iOldCount;
+
+	if ( ppBuckets == NULL ) {
+		/* 保留旧表，直到活动分配再翻倍才重试。 */
+		__xrtSpinLock(&__xrtMemDebug.Lock);
+		if ( __xrtMemDebug.ActiveCount > iActiveAtStart ) {
+			iActiveAtStart = __xrtMemDebug.ActiveCount;
+		}
+		__xrtMemDebug.LiveGrowAt = (iActiveAtStart <= SIZE_MAX / 2u) ?
+			iActiveAtStart * 2u : SIZE_MAX;
+		__xrtSpinUnlock(&__xrtMemDebug.Lock);
+		return;
+	}
+	memset(ppBuckets, 0, iBytes);
+
+	__xrtSpinLock(&__xrtMemDebug.Lock);
+	ppOldBuckets = __xrtMemDebug.LiveBuckets;
+	iOldCount = __xrtMemDebug.LiveBucketCount;
+	__xrtMemDebug.LiveBuckets = ppBuckets;
+	__xrtMemDebug.LiveBucketCount = iBucketCount;
+	__xrtMemDebug.LiveGrowAt = iBucketCount * XRT_MEMDEBUG_LIVE_MAX_LOAD;
+	for ( size_t i = 0; i < iOldCount; i++ ) {
+		xrt_heap_header* pHeader = ppOldBuckets[i];
+
+		while ( pHeader != NULL ) {
+			xrt_heap_header* pNext = pHeader->DebugNext;
+
+			__xrtMemDebugAttachLive(pHeader);
+			pHeader = pNext;
+		}
+	}
+	__xrtSpinUnlock(&__xrtMemDebug.Lock);
+	if ( ppOldBuckets != __xrtMemDebug.InitialLiveBuckets ) {
+		__xrtBackingFree(ppOldBuckets);
+	}
 }
 
 
@@ -93427,6 +94098,8 @@ size_t __xrtMemDebugTailSize(void)
 void __xrtMemDebugAlloc(xrt_heap_header* pHeader, ptr pMemory, size_t iCapacity, cstr sFile, uint32 iLine)
 {
 	bool bTracked;
+	size_t iGrowTo = 0;
+	size_t iActiveAtStart = 0;
 
 	(void)iCapacity;
 	__xrtMemDebugEnsure();
@@ -93439,6 +94112,13 @@ void __xrtMemDebugAlloc(xrt_heap_header* pHeader, ptr pMemory, size_t iCapacity,
 	pHeader->AllocLine = iLine;
 	__xrtMemDebug.ActiveCount++;
 	__xrtMemDebugAttachLive(pHeader);
+	if ( __xrtMemDebug.ActiveCount >= __xrtMemDebug.LiveGrowAt ) {
+		if ( __xrtMemDebug.LiveBucketCount <= SIZE_MAX / sizeof(xrt_heap_header*) / 2u ) {
+			iGrowTo = __xrtMemDebug.LiveBucketCount * 2u;
+			iActiveAtStart = __xrtMemDebug.ActiveCount;
+		}
+		__xrtMemDebug.LiveGrowAt = SIZE_MAX;
+	}
 	if ( bTracked ) {
 		__xrtMemDebug.LiveCount++;
 		__xrtMemDebug.LiveBytes += pHeader->Size;
@@ -93452,6 +94132,9 @@ void __xrtMemDebugAlloc(xrt_heap_header* pHeader, ptr pMemory, size_t iCapacity,
 		__xrtMemDebugRecord(XMEMDEBUG_ALLOC, pMemory, pHeader->Size, sFile, iLine);
 	}
 	__xrtSpinUnlock(&__xrtMemDebug.Lock);
+	if ( iGrowTo != 0 ) {
+		__xrtMemDebugGrowLive(iGrowTo, iActiveAtStart);
+	}
 }
 
 
@@ -93836,6 +94519,7 @@ XRT_API bool xrtMemDebugFailTriggered(void)
 XRT_API bool xrtMemDebugReset(void)
 {
 	xrt_heap_header* pRelease;
+	xrt_heap_header** ppBuckets;
 
 	__xrtMemDebugEnsure();
 	__xrtSpinLock(&__xrtMemDebug.Lock);
@@ -93845,16 +94529,23 @@ XRT_API bool xrtMemDebugReset(void)
 		return false;
 	}
 	pRelease = __xrtMemDebug.QuarantineHead;
+	ppBuckets = __xrtMemDebug.LiveBuckets;
 	memset(
-		__xrtMemDebug.LiveBuckets,
+		__xrtMemDebug.InitialLiveBuckets,
 		0,
-		sizeof(__xrtMemDebug.LiveBuckets)
+		sizeof(__xrtMemDebug.InitialLiveBuckets)
 	);
+	__xrtMemDebug.LiveBuckets = __xrtMemDebug.InitialLiveBuckets;
+	__xrtMemDebug.LiveBucketCount = XRT_MEMDEBUG_LIVE_INITIAL_BUCKETS;
+	__xrtMemDebug.LiveGrowAt = XRT_MEMDEBUG_LIVE_INITIAL_BUCKETS * XRT_MEMDEBUG_LIVE_MAX_LOAD;
 	__xrtMemDebug.QuarantineHead = NULL;
 	__xrtMemDebug.QuarantineTail = NULL;
 	__xrtMemDebugClearStats();
 	__xrtSpinUnlock(&__xrtMemDebug.Lock);
 
+	if ( ppBuckets != __xrtMemDebug.InitialLiveBuckets ) {
+		__xrtBackingFree(ppBuckets);
+	}
 	while ( pRelease != NULL ) {
 		xrt_heap_header* pNext = pRelease->DebugNext;
 		ptr pAllocation = pRelease->Allocation;
@@ -93993,7 +94684,7 @@ bool __xrtMemDebugCaptureLive(xmemdebugallocation** ppAllocations, size_t* pCoun
 			continue;
 		}
 		iCount = 0;
-		for ( iBucket = 0; iBucket < XRT_MEMDEBUG_LIVE_BUCKET_COUNT; iBucket++ ) {
+		for ( iBucket = 0; iBucket < __xrtMemDebug.LiveBucketCount; iBucket++ ) {
 			pHeader = __xrtMemDebug.LiveBuckets[iBucket];
 			while ( pHeader != NULL ) {
 				if ( (pHeader->DebugState & XRT_MEMDEBUG_STATE_TRACKED) != 0 ) {
@@ -95093,16 +95784,9 @@ XRT_API xwaitresult __xrtCondWaitUntil(
 			int iResult;
 
 			if ( iDeadline != INFINITY ) {
-				if ( __xrtWaitExpired(iDeadline) ) {
-					return XWAIT_TIMEOUT;
-				}
-				if ( !__xrtSyncDeadlineTime(
-					iDeadline,
-					pCondImpl->Monotonic,
-					&tDeadline
-				) ) {
-					return XWAIT_ERROR;
-				}
+				xwaitresult Status = __xrtWaitPosixDeadline(iDeadline,
+					pCondImpl->Monotonic, &tDeadline, __xrtSyncSetSystemError);
+				if ( Status != XWAIT_OK ) return Status;
 			}
 			__xrtMutexOwnerStore(pMutexImpl, 0);
 			if ( iDeadline == INFINITY ) {
@@ -99171,8 +99855,7 @@ static xfuturewatchresult __xrtOwnershipBody_FutureWatchAdd(
 		return XFUTURE_WATCH_PENDING;
 	}
 	if ( pCurrent != NULL ) {
-		xrtSetError(pCurrent);
-		xrtErrorFree(pCurrent);
+		xrtSetErrorTake(pCurrent);
 		return XFUTURE_WATCH_ERROR;
 	}
 	return XFUTURE_WATCH_READY;
@@ -99479,8 +100162,8 @@ static ptr __xrtOwnershipBody_FutureValue(const xfuture* pFuture)
 		return pValue;
 	}
 	if ( State == XFUTURE_FAILED ) {
-		xrtSetError(pError);
-		xrtErrorFree(pError);
+		/* 锁内已经取得独立引用，解锁后直接交给当前错误槽。 */
+		xrtSetErrorTake(pError);
 	} else if ( State == XFUTURE_CANCELLED ) {
 		__xrtErrorSetCancelled();
 	} else if ( State == XFUTURE_CLOSED ) {
@@ -101058,26 +101741,25 @@ XRT_API bool xrtFutureCombineWaitV1(xrtownershipref ref, const void* token, xfut
 #if defined(XRT_FEATURE_VALUE)
 
 /* null 和布尔值不分配内存，统一允许 Retain 和 Release。 */
-static xvalue __xrtValueNull = {
-	.RefCount = INT32_MAX,
-	.WeakCount = INT32_MAX,
-	.Type = XVALUE_NULL,
-	.Flags = XRT_VALUE_FLAG_STATIC
+enum {
+	XRT_VALUE_SINGLETON_NULL,
+	XRT_VALUE_SINGLETON_FALSE,
+	XRT_VALUE_SINGLETON_TRUE
 };
-static xvalue __xrtValueFalse = {
-	.RefCount = INT32_MAX,
-	.WeakCount = INT32_MAX,
-	.Type = XVALUE_BOOL,
-	.Flags = XRT_VALUE_FLAG_STATIC
+static xvalue __xrtValueSingletons[] = {
+	[XRT_VALUE_SINGLETON_NULL] = {
+		.RefCount = INT32_MAX, .WeakCount = INT32_MAX,
+		.Type = XVALUE_NULL, .Flags = XRT_VALUE_FLAG_STATIC
+	},
+	[XRT_VALUE_SINGLETON_FALSE] = {
+		.RefCount = INT32_MAX, .WeakCount = INT32_MAX,
+		.Type = XVALUE_BOOL, .Flags = XRT_VALUE_FLAG_STATIC
+	},
+	[XRT_VALUE_SINGLETON_TRUE] = {
+		.RefCount = INT32_MAX, .WeakCount = INT32_MAX,
+		.Type = XVALUE_BOOL, .Flags = XRT_VALUE_FLAG_STATIC, .Data.Bool = true
+	}
 };
-static xvalue __xrtValueTrue = {
-	.RefCount = INT32_MAX,
-	.WeakCount = INT32_MAX,
-	.Type = XVALUE_BOOL,
-	.Flags = XRT_VALUE_FLAG_STATIC,
-	.Data.Bool = true
-};
-
 
 
 /* 混合整数位，避免数值哈希依赖主机字节序。 */
@@ -101435,6 +102117,19 @@ static bool __xrtValueTakeSlotValid(
 
 
 
+/* Keep blob allocation in the caller. TCC does not inline a shared allocator. */
+#define XRT_VALUE_INIT_INLINE_BLOB(value, kind, copy, size) do { \
+	memset((value), 0, sizeof(xvalue)); \
+	(value)->RefCount = 1; \
+	(value)->WeakCount = 1; \
+	(value)->Type = (uint16)(kind); \
+	(value)->Data.Blob.Data = (copy); \
+	(value)->Data.Blob.Size = (size); \
+	(copy)[size] = 0; \
+} while (0)
+
+
+
 /* 创建内联保存副本的字符串或二进制值。 */
 static xvalue* __xrtValueBlob(
 	xvaluetype Type,
@@ -101442,7 +102137,6 @@ static xvalue* __xrtValueBlob(
 	size_t iSize
 )
 {
-	size_t iAllocationSize;
 	xvalue* pValue;
 	bytes pCopy;
 
@@ -101453,22 +102147,15 @@ static xvalue* __xrtValueBlob(
 		__xrtErrorSetSizeOverflow();
 		return NULL;
 	}
-	iAllocationSize = sizeof(xvalue) + iSize + 1u;
-	pValue = (xvalue*)xrtMalloc(iAllocationSize);
+	pValue = (xvalue*)xrtMalloc(sizeof(xvalue) + iSize + 1u);
 	if ( pValue == NULL ) {
 		return NULL;
 	}
-	memset(pValue, 0, sizeof(xvalue));
-	pValue->RefCount = 1;
-	pValue->WeakCount = 1;
-	pValue->Type = (uint16)Type;
 	pCopy = (bytes)(pValue + 1);
+	XRT_VALUE_INIT_INLINE_BLOB(pValue, Type, pCopy, iSize);
 	if ( iSize != 0 ) {
 		memcpy(pCopy, pData, iSize);
 	}
-	pCopy[iSize] = 0;
-	pValue->Data.Blob.Data = pCopy;
-	pValue->Data.Blob.Size = iSize;
 	return pValue;
 }
 
@@ -101527,7 +102214,7 @@ bool __xrtValueContainerType(xvaluetype Type)
 /* 返回进程期不可变的 null 单例。 */
 XRT_API xvalue* xrtValueNull(void)
 {
-	return &__xrtValueNull;
+	return &__xrtValueSingletons[XRT_VALUE_SINGLETON_NULL];
 }
 
 
@@ -101535,7 +102222,7 @@ XRT_API xvalue* xrtValueNull(void)
 /* 返回进程期不可变的布尔单例。 */
 XRT_API xvalue* xrtValueBool(bool bValue)
 {
-	return bValue ? &__xrtValueTrue : &__xrtValueFalse;
+	return &__xrtValueSingletons[bValue ? XRT_VALUE_SINGLETON_TRUE : XRT_VALUE_SINGLETON_FALSE];
 }
 
 
@@ -101645,6 +102332,47 @@ XRT_API xvalue* xrtValueString(xstrview Text)
 {
 	return __xrtValueBlob(XVALUE_STRING, Text.Data, Text.Size);
 }
+
+
+
+/* 两段文本直接写入结果的行内负载。 */
+XRT_API xvalue* xrtValueStringConcat(xstrview Left, xstrview Right)
+{
+	xvalue* pValue;
+	bytes pCopy;
+	size_t iSize;
+
+	if ( !__xrtValueViewValid(Left.Data, Left.Size) ||
+		 !__xrtValueViewValid(Right.Data, Right.Size) ) {
+		return NULL;
+	}
+	if ( Left.Size > SIZE_MAX - Right.Size ) {
+		__xrtErrorSetSizeOverflow();
+		return NULL;
+	}
+	iSize = Left.Size + Right.Size;
+	if ( iSize > (SIZE_MAX - sizeof(xvalue) - 1u) ) {
+		__xrtErrorSetSizeOverflow();
+		return NULL;
+	}
+	pValue = (xvalue*)xrtMalloc(sizeof(xvalue) + iSize + 1u);
+	if ( pValue == NULL ) {
+		return NULL;
+	}
+	pCopy = (bytes)(pValue + 1);
+	XRT_VALUE_INIT_INLINE_BLOB(pValue, XVALUE_STRING, pCopy, iSize);
+	if ( Left.Size != 0 ) {
+		memcpy(pCopy, Left.Data, Left.Size);
+	}
+	if ( Right.Size != 0 ) {
+		memcpy(pCopy + Left.Size, Right.Data, Right.Size);
+	}
+	return pValue;
+}
+
+
+
+#undef XRT_VALUE_INIT_INLINE_BLOB
 
 
 
@@ -102054,8 +102782,20 @@ static xvalue* __xrtOwnershipBody_ValueRetain(const xvalue* pValue)
 	return (xvalue*)pValue;
 }
 
+/* 同步区域外只匹配本模块不朽值的地址。宏也使 TinyCC 将范围检查留在引用入口内。 */
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+#define XRT_VALUE_IN_SINGLETON_RANGE(iOffset) \
+	__builtin_expect((iOffset) < sizeof(__xrtValueSingletons), 0)
+#else
+#define XRT_VALUE_IN_SINGLETON_RANGE(iOffset) ((iOffset) < sizeof(__xrtValueSingletons))
+#endif
+#define XRT_VALUE_IS_SINGLETON_OFFSET(iOffset) \
+	(XRT_VALUE_IN_SINGLETON_RANGE(iOffset) && (iOffset) % sizeof(xvalue) == 0)
+
 XRT_API xvalue* xrtValueRetain(const xvalue* pValue)
 {
+	uintptr_t iOffset = (uintptr_t)pValue - (uintptr_t)__xrtValueSingletons;
+	if (XRT_VALUE_IS_SINGLETON_OFFSET(iOffset)) return (xvalue*)pValue;
 	XRT_VALUE_MUTATION_RETURN(xvalue*, __xrtOwnershipBody_ValueRetain(pValue));
 }
 
@@ -102066,7 +102806,7 @@ static void __xrtOwnershipBody_ValueRelease(xvalue* pValue, xrtownershipscope* p
 {
 	int32 iReferences;
 
-	if ( (pValue == NULL) || ((pValue->Flags & XRT_VALUE_FLAG_STATIC) != 0) ) {
+	if ( (pValue->Flags & XRT_VALUE_FLAG_STATIC) != 0 ) {
 		return;
 	}
 	if ( (pValue->Flags & (XRT_VALUE_FLAG_BUSY | XRT_VALUE_FLAG_FINALIZING)) != 0 ) {
@@ -102109,11 +102849,16 @@ static void __xrtOwnershipBody_ValueRelease(xvalue* pValue, xrtownershipscope* p
 
 XRT_API void xrtValueRelease(xvalue* pValue)
 {
+	uintptr_t iOffset = (uintptr_t)pValue - (uintptr_t)__xrtValueSingletons;
+	if (pValue == NULL || XRT_VALUE_IS_SINGLETON_OFFSET(iOffset)) return;
 	xrtownershipscope Mutation = {0};
 	if (!xrtOwnershipMutationBegin(&Mutation)) abort();
 	__xrtOwnershipBody_ValueRelease(pValue, &Mutation);
 	if (!xrtOwnershipScopeEnd(&Mutation)) abort();
 }
+
+#undef XRT_VALUE_IS_SINGLETON_OFFSET
+#undef XRT_VALUE_IN_SINGLETON_RANGE
 
 
 
@@ -103543,13 +104288,14 @@ static bool __xrtArraySetCapacity(xarray* pArray, size_t iCapacity)
 
 
 
-/* 判断复制来源是否与数组存储重叠，并返回有效来源偏移。 */
+/* 验证复制来源，并返回别名偏移和可选的复制字节数。 */
 static bool __xrtArraySource(
 	const xarray* pArray,
 	const void* pItems,
 	size_t iCount,
 	bool* pAlias,
-	size_t* pOffset
+	size_t* pOffset,
+	size_t* pBytes
 )
 {
 	size_t iCopyBytes;
@@ -103575,6 +104321,9 @@ static bool __xrtArraySource(
 		!__xrtArrayBytes(pArray, pArray->Capacity, &iCapacityBytes)
 	) {
 		return false;
+	}
+	if ( pBytes != NULL ) {
+		*pBytes = iCopyBytes;
 	}
 	if ( pArray->Data == NULL ) {
 		return true;
@@ -103971,10 +104720,7 @@ XRT_API bool xrtArrayAppend(xarray* pArray, const void* pItems, size_t iCount)
 	if ( iCount == 0 ) {
 		return true;
 	}
-	if (
-		!__xrtArraySource(pArray, pItems, iCount, &bAlias, &iOffset) ||
-		!__xrtArrayBytes(pArray, iCount, &iCopyBytes)
-	) {
+	if ( !__xrtArraySource(pArray, pItems, iCount, &bAlias, &iOffset, &iCopyBytes) ) {
 		return false;
 	}
 	pTarget = __xrtArrayAddValid(pArray, iCount);
@@ -104009,10 +104755,7 @@ XRT_API bool xrtArrayInsert(xarray* pArray, size_t iIndex, const void* pItems, s
 	if ( iCount == 0 ) {
 		return true;
 	}
-	if (
-		!__xrtArraySource(pArray, pItems, iCount, &bAlias, &iOffset) ||
-		!__xrtArrayBytes(pArray, iCount, &iCopyBytes)
-	) {
+	if ( !__xrtArraySource(pArray, pItems, iCount, &bAlias, &iOffset, &iCopyBytes) ) {
 		return false;
 	}
 
@@ -104072,7 +104815,7 @@ XRT_API bool xrtArraySet(xarray* pArray, size_t iIndex, const void* pItem)
 		__xrtErrorSetRange();
 		return false;
 	}
-	if ( !__xrtArraySource(pArray, pItem, 1, &bAlias, &iOffset) ) {
+	if ( !__xrtArraySource(pArray, pItem, 1, &bAlias, &iOffset, NULL) ) {
 		return false;
 	}
 
@@ -104153,7 +104896,7 @@ XRT_API bool xrtArrayPop(xarray* pArray, ptr pItem)
 	}
 
 	if ( pItem != NULL ) {
-		if ( !__xrtArraySource(pArray, pItem, 1, &bAlias, &iOffset) ) {
+		if ( !__xrtArraySource(pArray, pItem, 1, &bAlias, &iOffset, NULL) ) {
 			return false;
 		}
 		if ( bAlias ) {
@@ -106223,11 +106966,11 @@ static xpoolpage* __xrtPoolAddPage(xpool* pPool)
 
 
 
-/* 注销并销毁一个已经为空的页。 */
-static void __xrtPoolRemoveEmptyPage(xpool* pPool, xpoolpage* pPage)
+/* 先摘链，再由调用方更新地址索引并销毁页。 */
+static void __xrtPoolDetachEmptyPage(xpool* pPool, xpoolpage* pPage)
 {
 	__xrtPoolAvailableRemove(pPool, pPage);
-	__xrtPoolIndexRemove(pPool, pPage);
+	pPage->Parent = NULL;
 	if ( pPage->Prev != NULL ) {
 		pPage->Prev->Next = pPage->Next;
 	} else {
@@ -106238,7 +106981,6 @@ static void __xrtPoolRemoveEmptyPage(xpool* pPool, xpoolpage* pPage)
 	}
 	pPool->PageCount--;
 	pPool->EmptyPages--;
-	xrtPoolPageDestroy(pPage);
 }
 
 
@@ -106612,7 +107354,9 @@ XRT_API bool xrtPoolFree(xpool* pPool, ptr pObject)
 	if ( pPage->LiveCount == 0 ) {
 		pPool->EmptyPages++;
 		if ( pPool->EmptyPages > pPool->RetainEmpty ) {
-			__xrtPoolRemoveEmptyPage(pPool, pPage);
+			__xrtPoolIndexRemove(pPool, pPage);
+			__xrtPoolDetachEmptyPage(pPool, pPage);
+			xrtPoolPageDestroy(pPage);
 		}
 	}
 	return true;
@@ -106721,21 +107465,39 @@ XRT_API size_t xrtPoolReset(xpool* pPool)
 /* 回收多余空页。 */
 XRT_API size_t xrtPoolTrim(xpool* pPool, size_t iRetainEmpty)
 {
+	xpoolpage* pRetired = NULL;
+	xpoolpage** ppTail = &pRetired;
 	size_t iFreed = 0;
-	xpoolpage* pPage;
 
-	if ( !__xrtPoolCanMutate(pPool, "pool.trim") ) {
+	if ( !__xrtPoolCanMutate(pPool, "pool.trim") || pPool->EmptyPages <= iRetainEmpty ) {
 		return 0;
 	}
-	pPage = pPool->Pages;
-	while ( (pPage != NULL) && (pPool->EmptyPages > iRetainEmpty) ) {
+	const size_t iCount = pPool->PageCount;
+	xpoolpage* pPage = pPool->Pages;
+	while ( pPage && pPool->EmptyPages > iRetainEmpty ) {
 		xpoolpage* pNext = pPage->Next;
 
-		if ( pPage->LiveCount == 0 ) {
-			__xrtPoolRemoveEmptyPage(pPool, pPage);
+		if ( !pPage->LiveCount ) {
+			__xrtPoolDetachEmptyPage(pPool, pPage);
+			*ppTail = pPage;
+			ppTail = &pPage->Next;
 			iFreed++;
 		}
 		pPage = pNext;
+	}
+	*ppTail = NULL;
+	/* 页仍然存活，按地址顺序一次压实。全部回收时无需扫描。 */
+	if ( pPool->PageCount ) {
+		size_t dst = 0;
+		for ( size_t i = 0; i < iCount; ++i ) {
+			pPage = pPool->Index[i];
+			if ( pPage->Parent ) pPool->Index[dst++] = pPage;
+		}
+	}
+	while ( pRetired ) {
+		pPage = pRetired;
+		pRetired = pPage->Next;
+		xrtPoolPageDestroy(pPage);
 	}
 	return iFreed;
 }
@@ -107130,12 +107892,13 @@ ptr __xrtAVLTreeGetOrAdd(
 
 
 /* 删除对象并移交指定字节区间，不触发对象释放器。 */
-bool __xrtAVLTreeTakePart(
+static bool __xrtAVLTreeTakePartImpl(
 	xavltree* pTree,
 	const void* pKey,
 	size_t iOffset,
 	size_t iSize,
-	ptr pOutput
+	ptr pOutput,
+	bool bExternal
 )
 {
 	xavlnode* pNode;
@@ -107153,7 +107916,7 @@ bool __xrtAVLTreeTakePart(
 		__xrtErrorSetInvalidArgument();
 		return false;
 	}
-	if ( __xrtAVLTreeOwnsRange(pTree, pOutput, iSize) ) {
+	if ( bExternal && __xrtAVLTreeOwnsRange(pTree, pOutput, iSize) ) {
 		__xrtErrorSetInvalidArgument();
 		return false;
 	}
@@ -107166,6 +107929,33 @@ bool __xrtAVLTreeTakePart(
 	memcpy(pOutput, (bytes)pItem + iOffset, iSize);
 	return xrtPoolFree(&pTree->Pool, pNode);
 }
+
+
+
+bool __xrtAVLTreeTakePart(
+	xavltree* pTree,
+	const void* pKey,
+	size_t iOffset,
+	size_t iSize,
+	ptr pOutput
+)
+{
+	return __xrtAVLTreeTakePartImpl(pTree, pKey, iOffset, iSize, pOutput, true);
+}
+
+
+
+#if defined(XRT_FEATURE_VALUE_CONTAINER)
+/* 局部指针不会与节点池重叠；此入口不接受调用方输出区间。 */
+ptr __xrtAVLTreeTakeStoredPtr(xavltree* pTree, const void* pKey, size_t iOffset)
+{
+	ptr pValue;
+	if ( !__xrtAVLTreeTakePartImpl(pTree, pKey, iOffset, sizeof(ptr), &pValue, false) ) {
+		return NULL;
+	}
+	return pValue;
+}
+#endif
 
 
 
@@ -108266,6 +109056,7 @@ static bool __xrtIntMapPtrValid(const xintmap* pMap)
 XRT_API bool xrtIntMapSetPtr(xintmap* pMap, int64 iKey, ptr pValue)
 {
 	ptr* pStored;
+	bool bNew;
 
 	if ( !__xrtIntMapCanMutate(pMap) ) {
 		return false;
@@ -108274,11 +109065,21 @@ XRT_API bool xrtIntMapSetPtr(xintmap* pMap, int64 iKey, ptr pValue)
 		__xrtErrorSetInvalidState();
 		return false;
 	}
-	pStored = (ptr*)xrtIntMapGet(pMap, iKey);
-	if ( (pStored != NULL) && (*pStored == pValue) ) {
-		return true;
+	/* 按值传入的指针已有独立副本，无需检查来源是否与树内存重叠。 */
+	pStored = (ptr*)xrtIntMapGetOrAdd(pMap, iKey, &bNew);
+	if ( pStored == NULL ) {
+		return false;
 	}
-	return xrtIntMapSet(pMap, iKey, &pValue);
+	if ( !bNew ) {
+		if ( *pStored == pValue ) {
+			return true;
+		}
+		if ( pMap->Drop != NULL ) {
+			__xrtAVLTreeDropItem(&pMap->Tree, (bytes)pStored - pMap->ValueOffset);
+		}
+	}
+	memcpy(pStored, &pValue, sizeof(pValue));
+	return true;
 }
 
 
@@ -109741,6 +110542,37 @@ XRT_API size_t xrtMapCount(const xmap* pMap)
 	return __xrtMapCanRead(pMap) ? pMap->Count : 0;
 }
 
+#if defined(XRT_FEATURE_VALUE_CONTAINER)
+/* 一次只读操作中没有回调，也不向外暴露游标。只在入口检查映射状态。 */
+const void* __xrtMapOrderedAt(const xmap* pMap, size_t iIndex, xbytesview* pKey)
+{
+	const xmapentry* pEntry;
+
+	if ( !__xrtMapCanRead(pMap) ) {
+		return NULL;
+	}
+	if ( iIndex >= pMap->Count ) {
+		__xrtErrorSetRange();
+		return NULL;
+	}
+	if ( iIndex < pMap->Count / 2u ) {
+		pEntry = pMap->First;
+		for ( size_t i = 0; i < iIndex; ++i ) {
+			pEntry = pEntry->OrderNext;
+		}
+	} else {
+		pEntry = pMap->Last;
+		for ( size_t i = pMap->Count - 1u; i > iIndex; --i ) {
+			pEntry = pEntry->OrderPrev;
+		}
+	}
+	if ( pKey != NULL ) {
+		*pKey = __xrtMapKey(pMap, pEntry);
+	}
+	return __xrtMapValue(pMap, pEntry);
+}
+#endif
+
 
 
 /* 返回再次扩容前可容纳的键数。 */
@@ -109920,7 +110752,7 @@ XRT_API bool xrtMapRemove(xmap* pMap, xbytesview Key)
 
 
 /* 将指定键的值字节移交给调用方后删除。 */
-XRT_API bool xrtMapTake(xmap* pMap, xbytesview Key, ptr pValue)
+static bool __xrtMapTakeTo(xmap* pMap, xbytesview Key, ptr pValue, bool bExternal)
 {
 	xmapentry** pLink;
 	xmapentry* pEntry;
@@ -109939,7 +110771,7 @@ XRT_API bool xrtMapTake(xmap* pMap, xbytesview Key, ptr pValue)
 	if ( pEntry == NULL ) {
 		return false;
 	}
-	if ( __xrtMapOwnsRange(pMap, pValue, pMap->ValueSize) ) {
+	if ( bExternal && __xrtMapOwnsRange(pMap, pValue, pMap->ValueSize) ) {
 		__xrtErrorSetInvalidArgument();
 		return false;
 	}
@@ -109948,6 +110780,26 @@ XRT_API bool xrtMapTake(xmap* pMap, xbytesview Key, ptr pValue)
 	__xrtMapFreeEntry(pEntry);
 	return true;
 }
+
+
+
+XRT_API bool xrtMapTake(xmap* pMap, xbytesview Key, ptr pValue)
+{
+	return __xrtMapTakeTo(pMap, Key, pValue, true);
+}
+
+
+
+#if defined(XRT_FEATURE_VALUE_CONTAINER)
+/* 仅写本函数的局部变量，无需遍历条目排除输出别名。 */
+ptr __xrtMapTakeStoredPtr(xmap* pMap, xbytesview Key)
+{
+	ptr pStored = NULL;
+	if ( !pMap || !__xrtMapPtrSizeValid(pMap) ||
+		!__xrtMapTakeTo(pMap, Key, &pStored, false) ) return NULL;
+	return pStored;
+}
+#endif
 
 
 
@@ -110217,9 +111069,25 @@ struct xsetentry {
 	xsetentry* BucketNext;
 	xsetentry* OrderPrev;
 	xsetentry* OrderNext;
-	ptr Allocation;
 	uint64 Hash;
 };
+
+/* 堆已保证默认对齐，只有手工上调过条目地址时才需要额外保存基址。 */
+typedef struct xrt_set_aligned_entry {
+	xsetentry Entry;
+	ptr Allocation;
+} xrt_set_aligned_entry;
+
+static size_t __xrtSetHeaderSize(size_t alignment)
+{
+	return alignment > XRT_SET_ALIGNMENT_DEFAULT ? sizeof(xrt_set_aligned_entry) : sizeof(xsetentry);
+}
+
+static ptr __xrtSetAllocation(const xset* pSet, const xsetentry* pEntry)
+{
+	return pSet->Alignment > XRT_SET_ALIGNMENT_DEFAULT ?
+		((const xrt_set_aligned_entry*)pEntry)->Allocation : (ptr)pEntry;
+}
 
 
 
@@ -110273,7 +111141,7 @@ bool __xrtSetValid(const xset* pSet)
 		((pSet->Flags & XRT_SET_FLAG_READY) == 0) ||
 		((pSet->Flags & ~XRT_SET_FLAGS) != 0) ||
 		(pSet->ItemSize == 0) ||
-		(pSet->ItemOffset < sizeof(xsetentry)) ||
+		(pSet->ItemOffset < __xrtSetHeaderSize(pSet->Alignment)) ||
 		(pSet->Alignment == 0) ||
 		((pSet->Alignment & (pSet->Alignment - 1u)) != 0) ||
 		((pSet->ItemOffset & (pSet->Alignment - 1u)) != 0) ||
@@ -110531,7 +111399,7 @@ static bool __xrtSetEntryOwnsRange(
 	size_t iEntryBytes;
 
 	if (
-		(pEntry->Allocation == NULL) ||
+		(__xrtSetAllocation(pSet, pEntry) == NULL) ||
 		((pSet->ItemOffset + pSet->ItemSize) > (SIZE_MAX - iExtra))
 	) {
 		__xrtErrorSetInvalidState();
@@ -110541,7 +111409,7 @@ static bool __xrtSetEntryOwnsRange(
 	return __xrtSetRangeOverlaps(
 		pMemory,
 		iSize,
-		pEntry->Allocation,
+		__xrtSetAllocation(pSet, pEntry),
 		iEntryBytes
 	);
 }
@@ -110716,7 +111584,7 @@ static xsetentry* __xrtSetAllocEntry(
 	pEntry->BucketNext = NULL;
 	pEntry->OrderPrev = NULL;
 	pEntry->OrderNext = NULL;
-	pEntry->Allocation = pAllocation;
+	if ( iExtra ) ((xrt_set_aligned_entry*)pEntry)->Allocation = pAllocation;
 	pEntry->Hash = iHash;
 	pStored = __xrtSetItem(pSet, pEntry);
 	memset(pStored, 0, pSet->ItemSize);
@@ -110948,7 +111816,7 @@ static void __xrtSetReleaseAll(xset* pSet)
 		xsetentry* pNext = pEntry->OrderNext;
 
 		__xrtSetDropItem(pSet, __xrtSetItem(pSet, pEntry));
-		xrtFree(pEntry->Allocation);
+		xrtFree(__xrtSetAllocation(pSet, pEntry));
 		pEntry = pNext;
 	}
 }
@@ -110969,11 +111837,12 @@ static bool __xrtSetInit(xset* pSet, size_t iItemSize, size_t iAlignment)
 		__xrtErrorSetInvalidArgument();
 		return false;
 	}
-	if ( sizeof(xsetentry) > (SIZE_MAX - (iAlignment - 1u)) ) {
+	size_t iHeader = __xrtSetHeaderSize(iAlignment);
+	if ( iHeader > (SIZE_MAX - (iAlignment - 1u)) ) {
 		__xrtErrorSetSizeOverflow();
 		return false;
 	}
-	iItemOffset = (sizeof(xsetentry) + (iAlignment - 1u)) &
+	iItemOffset = (iHeader + (iAlignment - 1u)) &
 		~(iAlignment - 1u);
 	if ( iItemSize > (SIZE_MAX - iItemOffset) ) {
 		__xrtErrorSetSizeOverflow();
@@ -111097,7 +111966,7 @@ static void __xrtSetReleaseStaged(xset* pSet, xsetentry* pFirst)
 		xsetentry* pNext = pEntry->OrderNext;
 
 		__xrtSetDropItem(pSet, __xrtSetItem(pSet, pEntry));
-		xrtFree(pEntry->Allocation);
+		xrtFree(__xrtSetAllocation(pSet, pEntry));
 		pEntry = pNext;
 	}
 	xrtClearError(); xrtSetErrorTake(pFailure);
@@ -111517,14 +112386,14 @@ XRT_API bool xrtSetRemove(xset* pSet, const void* pItem)
 	}
 	__xrtSetUnlink(pSet, pEntry, pLink);
 	__xrtSetDropItem(pSet, __xrtSetItem(pSet, pEntry));
-	xrtFree(pEntry->Allocation);
+	xrtFree(__xrtSetAllocation(pSet, pEntry));
 	return true;
 }
 
 
 
 /* 把规范元素移交给调用方后删除，不调用资源释放器。 */
-XRT_API bool xrtSetTake(xset* pSet, const void* pItem, ptr pValue)
+static bool __xrtSetTakeTo(xset* pSet, const void* pItem, ptr pValue, bool bExternal)
 {
 	xsetentry** pLink;
 	xsetentry* pEntry;
@@ -111544,15 +112413,35 @@ XRT_API bool xrtSetTake(xset* pSet, const void* pItem, ptr pValue)
 	if ( pEntry == NULL ) {
 		return false;
 	}
-	if ( __xrtSetOwnsRange(pSet, pValue, pSet->ItemSize) ) {
+	if ( bExternal && __xrtSetOwnsRange(pSet, pValue, pSet->ItemSize) ) {
 		__xrtErrorSetInvalidArgument();
 		return false;
 	}
 	memmove(pValue, __xrtSetItem(pSet, pEntry), pSet->ItemSize);
 	__xrtSetUnlink(pSet, pEntry, pLink);
-	xrtFree(pEntry->Allocation);
+	xrtFree(__xrtSetAllocation(pSet, pEntry));
 	return true;
 }
+
+
+
+XRT_API bool xrtSetTake(xset* pSet, const void* pItem, ptr pValue)
+{
+	return __xrtSetTakeTo(pSet, pItem, pValue, true);
+}
+
+
+
+#if defined(XRT_FEATURE_VALUE_CONTAINER)
+/* 只返回规范指针，不接收外部输出地址。 */
+ptr __xrtSetTakeStoredPtr(xset* pSet, const void* pItem)
+{
+	ptr pStored = NULL;
+	if ( !pSet || pSet->ItemSize != sizeof(pStored) ||
+		!__xrtSetTakeTo(pSet, pItem, &pStored, false) ) return NULL;
+	return pStored;
+}
+#endif
 
 
 
@@ -111601,7 +112490,7 @@ bool __xrtSetMoveOut(
 
 	__xrtSetUnlink(pSet, pEntry, pLink);
 	__xrtSetDropItem(pSet, pStored);
-	xrtFree(pEntry->Allocation);
+	xrtFree(__xrtSetAllocation(pSet, pEntry));
 	return true;
 }
 
@@ -113493,15 +114382,21 @@ static xvaluecontainsresult __xrtValueContains(
 static xvaluecontainsresult __xrtValueContainsGraph(
 	const xvalue* pValue,
 	const xvaluebacking* pTargetBacking,
-	const xvalue* pTargetValue
+	const xvalue* pTargetValue,
+	xvalueobjectfieldsv1* const* ppFields,
+	size_t iFieldCount
 )
 {
 	xvaluecontainscontext tContext;
 	xvaluecontainsresult Result;
 
-	memset(&tContext, 0, sizeof(tContext));
+	/* Active 和 Inline 只读取深度和计数以内的已写前缀，溢出集合首次使用时初始化。 */
 	tContext.TargetBacking = pTargetBacking;
 	tContext.TargetValue = pTargetValue;
+	tContext.Fields = ppFields;
+	tContext.FieldCount = iFieldCount;
+	tContext.InlineCount = 0;
+	tContext.OverflowReady = false;
 	Result = __xrtValueContains(pValue, &tContext, 0);
 	if ( tContext.OverflowReady ) {
 		xrtSetUnit(&tContext.Overflow);
@@ -113549,7 +114444,9 @@ static bool __xrtValuePrepareStore(xvalue* pTarget, const xvalue* pItem)
 	Result = __xrtValueContainsGraph(
 		pItem,
 		pTarget->Data.Backing,
-		NULL
+		NULL,
+		NULL,
+		0
 	);
 	if ( Result == XVALUE_CONTAINS_YES ) {
 		__xrtErrorSetValue();
@@ -113835,7 +114732,7 @@ bool __xrtValueContainerCommit(xvalue* pTarget, xvalue* pPrepared)
 	}
 
 	/* 提交会改变目标外壳指向，必须额外拒绝准备图对该外壳的引用。 */
-	Result = __xrtValueContainsGraph(pPrepared, NULL, pTarget);
+	Result = __xrtValueContainsGraph(pPrepared, NULL, pTarget, NULL, 0);
 	if ( Result == XVALUE_CONTAINS_YES ) {
 		__xrtErrorSetValue();
 		return false;
@@ -114653,10 +115550,10 @@ static bool __xrtValueConsumeNewResult(bool bResult, xvalue* pItem)
 	return bResult;
 }
 
-/* 无论成功失败都消费临时值。 */
+/* New 的外层作用域覆盖 Take 和失败清理。内部直接调用同一容器的 Take 实现。 */
 static bool __xrtOwnershipBody_ValueArrayAppendNew(xvalue* pArray, xvalue* pItem)
 {
-	bool bResult = (pItem != NULL) && xrtValueArrayAppendTake(pArray, &pItem);
+	bool bResult = (pItem != NULL) && __xrtOwnershipBody_ValueArrayAppendTake(pArray, &pItem);
 
 	return __xrtValueConsumeNewResult(bResult, pItem);
 }
@@ -114764,7 +115661,7 @@ static bool __xrtOwnershipBody_ValueArrayInsertNew(
 )
 {
 	bool bResult = (pItem != NULL) &&
-		xrtValueArrayInsertTake(pArray, iIndex, &pItem);
+		__xrtOwnershipBody_ValueArrayInsertTake(pArray, iIndex, &pItem);
 
 	return __xrtValueConsumeNewResult(bResult, pItem);
 }
@@ -114909,7 +115806,7 @@ static bool __xrtOwnershipBody_ValueArraySetNew(
 )
 {
 	bool bResult = (pItem != NULL) &&
-		xrtValueArraySetTake(pArray, iIndex, &pItem);
+		__xrtOwnershipBody_ValueArraySetTake(pArray, iIndex, &pItem);
 
 	return __xrtValueConsumeNewResult(bResult, pItem);
 }
@@ -115248,7 +116145,7 @@ static bool __xrtOwnershipBody_ValueIntMapSetNew(
 )
 {
 	bool bResult = (pItem != NULL) &&
-		xrtValueIntMapSetTake(pMap, iKey, &pItem);
+		__xrtOwnershipBody_ValueIntMapSetTake(pMap, iKey, &pItem);
 
 	return __xrtValueConsumeNewResult(bResult, pItem);
 }
@@ -115320,7 +116217,7 @@ static xvalue* __xrtOwnershipBody_ValueIntMapTake(xvalue* pMap, int64 iKey)
 		pMap,
 		XVALUE_INT_MAP
 	);
-	xvalue* pItem = NULL;
+	xintmap* pItems;
 
 	if ( pBacking == NULL ) {
 		return NULL;
@@ -115331,14 +116228,15 @@ static xvalue* __xrtOwnershipBody_ValueIntMapTake(xvalue* pMap, int64 iKey)
 	if ( !__xrtValueEnsureUnique(pMap) ) {
 		return NULL;
 	}
-	if ( !xrtIntMapTakePtr(
-		&((xvalueintmapbacking*)pMap->Data.Backing)->Items,
-		iKey,
-		(ptr*)&pItem
-	) ) {
+	pItems = &((xvalueintmapbacking*)pMap->Data.Backing)->Items;
+	if ( !__xrtIntMapCanMutate(pItems) ) {
 		return NULL;
 	}
-	return pItem;
+	if ( pItems->ValueSize != sizeof(ptr) ) {
+		__xrtErrorSetInvalidState();
+		return NULL;
+	}
+	return (xvalue*)__xrtAVLTreeTakeStoredPtr(&pItems->Tree, &iKey, pItems->ValueOffset);
 }
 
 XRT_API xvalue* xrtValueIntMapTake(xvalue* pMap, int64 iKey)
@@ -115454,35 +116352,13 @@ XRT_API const xvalue* xrtValueObjectReadGetV1(const xvalueobjectreadv1* pView, x
 
 
 
-/* 按首次插入顺序返回对象中借用的键和值。 */
-XRT_API xvalue* xrtValueObjectAt(
-	const xvalue* pObject,
-	size_t iIndex,
-	xstrview* pKey
-)
+/* 对象和同步只读视图共享按序访问；只有成功才写入借用键。 */
+static xvalue* __xrtValueObjectAt(const xvalueobjectbacking* pBacking,
+	size_t iIndex, xstrview* pKey)
 {
-	xvalueobjectbacking* pBacking = (xvalueobjectbacking*)__xrtValueBacking(
-		pObject,
-		XVALUE_OBJECT
-	);
-	xmapiter Iterator;
-	xbytesview Key = {0};
-	xvalue* const* pSlot = NULL;
+	xbytesview Key;
+	xvalue* const* pSlot = __xrtMapOrderedAt(&pBacking->Items, iIndex, pKey ? &Key : NULL);
 
-	if ( pBacking == NULL ) {
-		return NULL;
-	}
-	if ( iIndex >= xrtMapCount(&pBacking->Items) ) {
-		__xrtErrorSetRange();
-		return NULL;
-	}
-	if ( !xrtMapIterBegin(&pBacking->Items, &Iterator) ) {
-		return NULL;
-	}
-	for ( size_t i = 0; i <= iIndex; i++ ) {
-		pSlot = (xvalue* const*)xrtMapIterNext(&Iterator, &Key);
-	}
-	xrtMapIterEnd(&Iterator);
 	if ( pSlot == NULL ) {
 		return NULL;
 	}
@@ -115491,6 +116367,14 @@ XRT_API xvalue* xrtValueObjectAt(
 		pKey->Size = Key.Size;
 	}
 	return *pSlot;
+}
+
+XRT_API xvalue* xrtValueObjectAt(const xvalue* pObject, size_t iIndex, xstrview* pKey)
+{
+	const xvalueobjectbacking* pBacking = (const xvalueobjectbacking*)
+		__xrtValueBacking(pObject, XVALUE_OBJECT);
+
+	return pBacking ? __xrtValueObjectAt(pBacking, iIndex, pKey) : NULL;
 }
 
 
@@ -115549,13 +116433,7 @@ XRT_API const xvalue* xrtValueViewAtV1(const xvalueviewv1* pView, size_t iIndex,
         if (pKey) *pKey = (xstrview){0};
         return xrtPtrArrayGet(&pArray->Items, iIndex);
     }
-    const xvalueobjectbacking* pObject = pView->Backing;
-    xmapiter Iterator = {0}; xbytesview Key = {0}; const xvalue* const* pSlot = NULL;
-    if (!xrtMapIterBegin((xmap*)&pObject->Items, &Iterator)) return NULL;
-    for (size_t i = 0; i <= iIndex; ++i) pSlot = (const xvalue* const*)xrtMapIterNext(&Iterator, &Key);
-    xrtMapIterEnd(&Iterator);
-    if (pKey) *pKey = (xstrview){(const char*)Key.Data, Key.Size};
-    return pSlot ? *pSlot : NULL;
+    return __xrtValueObjectAt(pView->Backing, iIndex, pKey);
 }
 XRT_API const xvalue* xrtValueViewFindV1(const xvalueviewv1* pView, xstrview Key)
 {
@@ -115565,6 +116443,44 @@ XRT_API const xvalue* xrtValueViewFindV1(const xvalueviewv1* pView, xstrview Key
     const xvalueobjectbacking* pObject = pView->Backing;
     const xvalue* const* pSlot = xrtMapConstGet(&pObject->Items, __xrtValueObjectKey(Key));
     return pSlot ? *pSlot : NULL;
+}
+
+XRT_API bool xrtValueViewObjectIterBeginV1(const xvalueviewv1* pView,
+    xvalueviewobjectiterv1* pIterator)
+{
+    if (!pIterator) { __xrtErrorSetInvalidArgument(); return false; }
+    *pIterator = (xvalueviewobjectiterv1){0};
+    if (!__xrtValueViewValidV1(pView)) return false;
+    if (pView->Type != XVALUE_OBJECT) { __xrtErrorSetType(); return false; }
+    const xvalueobjectbacking* pObject = pView->Backing;
+    if (!xrtMapIterBegin((xmap*)&pObject->Items, &pIterator->Map)) return false;
+    pIterator->Self = pIterator;
+    pIterator->View = pView;
+    return true;
+}
+
+XRT_API xvalueiterresult xrtValueViewObjectIterNextV1(xvalueviewobjectiterv1* pIterator,
+    const xvalue** pValue, xstrview* pKey)
+{
+    if (pKey) *pKey = (xstrview){0};
+    if (!pValue) { __xrtErrorSetInvalidArgument(); return XVALUE_ITER_ERROR; }
+    *pValue = NULL;
+    if (!pIterator || pIterator->Self != pIterator) {
+        __xrtErrorSetInvalidState(); return XVALUE_ITER_ERROR;
+    }
+    const xvalueviewv1* pView = pIterator->View;
+    if (!__xrtValueViewValidV1(pView)) return XVALUE_ITER_ERROR;
+    const xvalueobjectbacking* pObject = pView->Backing;
+    if (pView->Type != XVALUE_OBJECT || pIterator->Map.Map != &pObject->Items) {
+        __xrtErrorSetInvalidState(); return XVALUE_ITER_ERROR;
+    }
+    if (!pIterator->Map.Next) return XVALUE_ITER_END;
+    xbytesview Key;
+    const xvalue* const* pSlot = xrtMapIterNext(&pIterator->Map, pKey ? &Key : NULL);
+    if (!pSlot) return XVALUE_ITER_ERROR;
+    *pValue = *pSlot;
+    if (pKey) *pKey = (xstrview){(const char*)Key.Data, Key.Size};
+    return XVALUE_ITER_ITEM;
 }
 
 /* 返回已经沿 COW 路径分离的可变 Object 子容器。 */
@@ -115605,6 +116521,39 @@ XRT_API xvalue* xrtValueObjectEdit(xvalue* pObject, xstrview Key)
 {
 	XRT_VALUE_MUTATION_RETURN(xvalue*, __xrtOwnershipBody_ValueObjectEdit(pObject, Key));
 }
+
+
+
+#if defined(XRT_FEATURE_JSON_READ)
+/* DOM 构建器持有未发布的父对象和刚创建的值，重复键由解析器决定去留。 */
+static int __xrtOwnershipBody_ValueObjectInsertParsed(xvalue* pObject, xstrview Key, xvalue* pItem)
+{
+	xvalueobjectbacking* pBacking;
+	xvalue** pSlot;
+	bool bNew;
+
+	if ( !__xrtValueObjectKeyValid(Key) ||
+		 !__xrtValueContainerTakeSlotValid(pObject, &pItem) ||
+		 !__xrtValueBacking(pObject, XVALUE_OBJECT) ||
+		 !__xrtValuePrepareStore(pObject, pItem) ) {
+		return -1;
+	}
+	pBacking = (xvalueobjectbacking*)pObject->Data.Backing;
+	pObject->Flags |= XRT_VALUE_FLAG_BUSY;
+	pSlot = (xvalue**)xrtMapGetOrAdd(&pBacking->Items, __xrtValueObjectKey(Key), &bNew);
+	if ( (pSlot != NULL) && bNew ) {
+		*pSlot = pItem;
+	}
+	pObject->Flags &= ~XRT_VALUE_FLAG_BUSY;
+	return (pSlot == NULL) ? -1 : (bNew ? 0 : 1);
+}
+
+int __xrtValueObjectInsertParsed(xvalue* pObject, xstrview Key, xvalue* pItem)
+{
+	XRT_OWNERSHIP_MUTATION_RETURN(int, -1,
+		__xrtOwnershipBody_ValueObjectInsertParsed(pObject, Key, pItem));
+}
+#endif
 
 
 
@@ -115718,7 +116667,7 @@ static bool __xrtOwnershipBody_ValueObjectSetNew(
 )
 {
 	bool bResult = (pItem != NULL) &&
-		xrtValueObjectSetTake(pObject, Key, &pItem);
+		__xrtOwnershipBody_ValueObjectSetTake(pObject, Key, &pItem);
 
 	return __xrtValueConsumeNewResult(bResult, pItem);
 }
@@ -115966,12 +116915,10 @@ XRT_API xvalueobjectfieldsresultv1 xrtValueObjectFieldsCommitV2(
 			if (piSharedIndex != NULL) *piSharedIndex = i;
 			Result = XVALUE_OBJECT_FIELDS_SHARED_V1; goto done;
 		}
-		xvaluecontainscontext Contains = {0};
-		Contains.TargetValue = ppFields[i]->Receiver;
-		if (pBacking->FinalizerBound) Contains.TargetBacking = &pBacking->Base;
-		Contains.Fields = ppFields; Contains.FieldCount = iCount;
-		xvaluecontainsresult Cycle = __xrtValueContains(ppFields[i]->Prepared, &Contains, 0);
-		if (Contains.OverflowReady) xrtSetUnit(&Contains.Overflow);
+		xvaluecontainsresult Cycle = __xrtValueContainsGraph(
+			ppFields[i]->Prepared, pBacking->FinalizerBound ? &pBacking->Base : NULL,
+			ppFields[i]->Receiver, ppFields, iCount
+		);
 		if (Cycle != XVALUE_CONTAINS_NO) {
 			if (Cycle == XVALUE_CONTAINS_YES) __xrtErrorSetValue();
 			goto done;
@@ -116067,7 +117014,6 @@ static xvalue* __xrtOwnershipBody_ValueObjectTake(xvalue* pObject, xstrview Key)
 		pObject,
 		XVALUE_OBJECT
 	);
-	xvalue* pItem = NULL;
 
 	if ( (pBacking == NULL) || !__xrtValueObjectKeyValid(Key) ) {
 		return NULL;
@@ -116078,15 +117024,13 @@ static xvalue* __xrtOwnershipBody_ValueObjectTake(xvalue* pObject, xstrview Key)
 	if ( !__xrtValueEnsureUnique(pObject) ) {
 		return NULL;
 	}
-	if ( !xrtMapTakePtr(
+	return __xrtMapTakeStoredPtr(
 		&((xvalueobjectbacking*)pObject->Data.Backing)->Items,
-		__xrtValueObjectKey(Key),
-		(ptr*)&pItem
-	) ) {
-		return NULL;
-	}
-	return pItem;
+		__xrtValueObjectKey(Key)
+	);
 }
+
+
 
 XRT_API xvalue* xrtValueObjectTake(xvalue* pObject, xstrview Key)
 {
@@ -116252,17 +117196,14 @@ static xvalue* __xrtOwnershipBody_ValueSetTake(xvalue* pSet, const xvalue* pItem
 		return NULL;
 	}
 	pSet->Flags |= XRT_VALUE_FLAG_BUSY;
-	bResult = xrtSetTake(
-		&((xvaluesetbacking*)pSet->Data.Backing)->Items,
-		&pKey,
-		&pStored
+	pStored = __xrtSetTakeStoredPtr(
+		&((xvaluesetbacking*)pSet->Data.Backing)->Items, &pKey
 	);
 	pSet->Flags &= ~XRT_VALUE_FLAG_BUSY;
-	if ( !bResult ) {
-		return NULL;
-	}
 	return pStored;
 }
+
+
 
 XRT_API xvalue* xrtValueSetTake(xvalue* pSet, const xvalue* pItem)
 {
@@ -136490,36 +137431,6 @@ XRT_API xwaitresult xrtEventWaitFor(xevent* pEvent, int64 iTimeout)
 
 
 
-#if !defined(_WIN32) && !defined(_WIN64)
-static bool __xrtEventDeadlineTime(double iDeadline, double iNow, bool bMonotonic,
-    struct timespec* pTime)
-{
-    if ( !bMonotonic ) { return __xrtSyncDeadlineTime(iDeadline, false, pTime); }
-
-    /* Keep the bounded native wait while preserving the absolute fraction. */
-    double Limit = fmin(iDeadline, iNow + 86400.0);
-    double Seconds = floor(Limit);
-    long Nanoseconds = (long)ceil((Limit - Seconds) * 1e9);
-    if ( Nanoseconds == 1000000000L ) {
-        ++Seconds;
-        Nanoseconds = 0;
-    }
-    if ( Seconds < 0 || Seconds >= 0x1p63 ) {
-        __xrtErrorSetInvalidArgument();
-        return false;
-    }
-    int64 Whole = (int64)Seconds;
-    time_t Native = (time_t)Whole;
-    if ( (int64)Native != Whole ) {
-        __xrtErrorSetInvalidArgument();
-        return false;
-    }
-    pTime->tv_sec = Native;
-    pTime->tv_nsec = Nanoseconds;
-    return true;
-}
-#endif
-
 /* 等待事件到指定单调时钟截止时间。 */
 XRT_API xwaitresult __xrtEventWaitUntil(xevent* pEvent, double iDeadline)
 {
@@ -136565,14 +137476,11 @@ XRT_API xwaitresult __xrtEventWaitUntil(xevent* pEvent, double iDeadline)
 				} else {
 					struct timespec tDeadline;
 
-					double Now = xrtTimer();
-					if ( !isfinite(Now) || Now >= iDeadline ) {
+					xwaitresult Status = __xrtWaitPosixDeadline(iDeadline,
+						pImpl->Monotonic, &tDeadline, __xrtSyncSetSystemError);
+					if ( Status != XWAIT_OK ) {
 						(void)pthread_mutex_unlock(&pImpl->Lock);
-						return XWAIT_TIMEOUT;
-					}
-					if ( !__xrtEventDeadlineTime(iDeadline, Now, pImpl->Monotonic, &tDeadline) ) {
-						(void)pthread_mutex_unlock(&pImpl->Lock);
-						return XWAIT_ERROR;
+						return Status;
 					}
 					iResult = pthread_cond_timedwait(
 						&pImpl->Condition,
@@ -142377,10 +143285,13 @@ XRT_API bool xrtMemDebugReport(
 #if defined(XRT_FEATURE_MEMORY_STATS)
 
 #define XRT_MEM_STATS_STRIPE_COUNT 16u
+#ifndef XRT_MEM_STATS_STRIPED_CLASSES
+	#define XRT_MEM_STATS_STRIPED_CLASSES 0
+#endif
 
 
 
-/* 高频计数按线程哈希分散，避免所有线程争用同一缓存行。 */
+/* 高频计数按线程分槽，避免所有线程争用同一缓存行。 */
 typedef struct xrt_mem_stats_counter {
 	uint64 MallocCalls;
 	uint64 MallocBytes;
@@ -142406,6 +143317,10 @@ typedef struct xrt_mem_stats_counter {
 	uint64 BackingReallocCalls;
 	uint64 BackingReallocBytes;
 	uint64 BackingFreeCalls;
+	#if XRT_MEM_STATS_STRIPED_CLASSES
+		uint64 ClassCalls[XRT_MEM_STATS_CLASS_COUNT];
+		uint64 ClassBytes[XRT_MEM_STATS_CLASS_COUNT];
+	#endif
 } xrt_mem_stats_counter;
 
 
@@ -142418,22 +143333,25 @@ typedef struct xrt_mem_stats_stripe {
 
 
 
-/* 尺寸类计数较冷，按尺寸类分别加锁以控制静态体积。 */
+/* 默认共享尺寸类直方图以控制静态体积，按槽统计时复用已有槽锁。 */
 typedef struct xrt_mem_stats_state {
 	volatile int32 InitState;
 	volatile int32 Enabled;
 	xrt_mem_stats_stripe Stripes[XRT_MEM_STATS_STRIPE_COUNT];
-	xrt_spinlock ClassLocks[XRT_MEM_STATS_CLASS_COUNT];
-	uint64 ClassCalls[XRT_MEM_STATS_CLASS_COUNT];
-	uint64 ClassBytes[XRT_MEM_STATS_CLASS_COUNT];
+	#if !XRT_MEM_STATS_STRIPED_CLASSES
+		xrt_spinlock ClassLocks[XRT_MEM_STATS_CLASS_COUNT];
+		uint64 ClassCalls[XRT_MEM_STATS_CLASS_COUNT];
+		uint64 ClassBytes[XRT_MEM_STATS_CLASS_COUNT];
+	#endif
 } xrt_mem_stats_state;
 
 
 
 static xrt_mem_stats_state __xrtMemStats;
 
-#if !defined(__TINYC__) && !defined(_WIN32) && !defined(_WIN64)
-static XRT_THREAD_LOCAL uint8 __xrtMemStatsThreadMarker;
+#if !defined(__TINYC__)
+static XRT_THREAD_LOCAL uint8 __xrtMemStatsSlot;
+static volatile uint32 __xrtMemStatsNext;
 #endif
 
 #if defined(__TINYC__) && !defined(_WIN32) && !defined(_WIN64)
@@ -142448,9 +143366,11 @@ static void __xrtMemStatsInit(void)
 	for ( uint32 i = 0; i < XRT_MEM_STATS_STRIPE_COUNT; i++ ) {
 		__xrtSpinInit(&__xrtMemStats.Stripes[i].Lock);
 	}
-	for ( uint32 i = 0; i < XRT_MEM_STATS_CLASS_COUNT; i++ ) {
-		__xrtSpinInit(&__xrtMemStats.ClassLocks[i]);
-	}
+	#if !XRT_MEM_STATS_STRIPED_CLASSES
+		for ( uint32 i = 0; i < XRT_MEM_STATS_CLASS_COUNT; i++ ) {
+			__xrtSpinInit(&__xrtMemStats.ClassLocks[i]);
+		}
+	#endif
 }
 
 
@@ -142461,34 +143381,9 @@ static void __xrtMemStatsEnsure(void)
 	#if defined(__TINYC__) && !defined(_WIN32) && !defined(_WIN64)
 		(void)pthread_once(&__xrtMemStatsOnce, __xrtMemStatsInit);
 	#else
-		int32 iState;
-
-		#if defined(_MSC_VER)
-			iState = (int32)_InterlockedCompareExchange((volatile long*)&__xrtMemStats.InitState, 1, 0);
-		#elif defined(__TINYC__) && (defined(_WIN32) || defined(_WIN64))
-			iState = (int32)InterlockedCompareExchange((volatile LONG*)&__xrtMemStats.InitState, 1, 0);
-		#else
-			iState = (int32)__sync_val_compare_and_swap(&__xrtMemStats.InitState, 0, 1);
-		#endif
-
-		if ( iState == 0 ) {
+		if ( __xrtMemoryInitBegin(&__xrtMemStats.InitState) == 0 ) {
 			__xrtMemStatsInit();
-			#if defined(_MSC_VER)
-				(void)_InterlockedExchange((volatile long*)&__xrtMemStats.InitState, 2);
-			#elif defined(__TINYC__) && (defined(_WIN32) || defined(_WIN64))
-				(void)InterlockedExchange((volatile LONG*)&__xrtMemStats.InitState, 2);
-			#else
-				(void)__sync_lock_test_and_set(&__xrtMemStats.InitState, 2);
-			#endif
-			return;
-		}
-
-		while ( __xrtAtomicRefLoad(&__xrtMemStats.InitState) != 2 ) {
-			#if defined(_WIN32) || defined(_WIN64)
-				(void)SwitchToThread();
-			#else
-				(void)sched_yield();
-			#endif
+			__xrtMemoryPublish(&__xrtMemStats.InitState, 2);
 		}
 	#endif
 }
@@ -142498,14 +143393,10 @@ static void __xrtMemStatsEnsure(void)
 /* 原子读取运行时统计开关。 */
 static bool __xrtMemStatsEnabledLoad(void)
 {
-	#if defined(_MSC_VER)
-		return _InterlockedCompareExchange((volatile long*)&__xrtMemStats.Enabled, 0, 0) != 0;
-	#elif defined(__TINYC__) && (defined(_WIN32) || defined(_WIN64))
-		return InterlockedCompareExchange((volatile LONG*)&__xrtMemStats.Enabled, 0, 0) != 0;
-	#elif defined(__TINYC__)
+	#if defined(__TINYC__) && !defined(_WIN32) && !defined(_WIN64)
 		return __xrtMemStats.Enabled != 0;
 	#else
-		return __sync_val_compare_and_swap(&__xrtMemStats.Enabled, 0, 0) != 0;
+		return __xrtMemoryLoad(&__xrtMemStats.Enabled) != 0;
 	#endif
 }
 
@@ -142526,30 +143417,37 @@ static bool __xrtMemStatsFastEnabled(void)
 /* 原子写入运行时统计开关。 */
 static void __xrtMemStatsEnabledStore(bool bEnabled)
 {
-	#if defined(_MSC_VER)
-		(void)_InterlockedExchange((volatile long*)&__xrtMemStats.Enabled, bEnabled ? 1 : 0);
-	#elif defined(__TINYC__) && (defined(_WIN32) || defined(_WIN64))
-		(void)InterlockedExchange((volatile LONG*)&__xrtMemStats.Enabled, bEnabled ? 1 : 0);
-	#elif defined(__TINYC__)
+	#if defined(__TINYC__) && !defined(_WIN32) && !defined(_WIN64)
 		__xrtMemStats.Enabled = bEnabled ? 1 : 0;
 	#else
-		(void)__sync_lock_test_and_set(&__xrtMemStats.Enabled, bEnabled ? 1 : 0);
+		__xrtMemoryPublish(&__xrtMemStats.Enabled, bEnabled ? 1 : 0);
 	#endif
 }
 
 
 
-/* 选择当前线程稳定使用的统计槽。 */
+/* 线程第一次实际记账时轮转分槽。避免线程 ID 或 TLS 地址的低位对齐碰撞。 */
 static uint32 __xrtMemStatsStripeIndex(void)
 {
-	#if defined(_WIN32) || defined(_WIN64)
-		return ((uint32)GetCurrentThreadId()) & (XRT_MEM_STATS_STRIPE_COUNT - 1);
-	#elif defined(__TINYC__)
-		return ((uint32)(uintptr_t)pthread_self()) & (XRT_MEM_STATS_STRIPE_COUNT - 1);
+	#if defined(__TINYC__)
+		#if defined(_WIN32) || defined(_WIN64)
+			uint32 id = (uint32)GetCurrentThreadId();
+		#else
+			uint32 id = (uint32)(uintptr_t)pthread_self();
+		#endif
+		id ^= id >> 16;
+		id ^= id >> 8;
+		return (id ^ (id >> 4)) & (XRT_MEM_STATS_STRIPE_COUNT - 1);
 	#else
-		uintptr_t iAddress = (uintptr_t)&__xrtMemStatsThreadMarker;
-
-		return (uint32)((iAddress >> 4) & (XRT_MEM_STATS_STRIPE_COUNT - 1));
+		if ( !__xrtMemStatsSlot ) {
+			#if defined(_MSC_VER)
+				uint32 next = (uint32)_InterlockedIncrement((volatile long*)&__xrtMemStatsNext);
+			#else
+				uint32 next = __atomic_fetch_add(&__xrtMemStatsNext, 1u, __ATOMIC_RELAXED);
+			#endif
+			__xrtMemStatsSlot = (uint8)(1u + (next & (XRT_MEM_STATS_STRIPE_COUNT - 1)));
+		}
+		return __xrtMemStatsSlot - 1u;
 	#endif
 }
 
@@ -142614,6 +143512,16 @@ static void __xrtMemStatsAccumulate(xmemstats* pStats, const xrt_mem_stats_count
 	__xrtMemStatsAdd(&pStats->BackingReallocCalls, pCounter->BackingReallocCalls);
 	__xrtMemStatsAdd(&pStats->BackingReallocBytes, pCounter->BackingReallocBytes);
 	__xrtMemStatsAdd(&pStats->BackingFreeCalls, pCounter->BackingFreeCalls);
+	#if XRT_MEM_STATS_STRIPED_CLASSES
+		if ( pCounter->PooledAllocCalls != 0 ) {
+			for ( uint32 i = 0; i < XRT_MEM_STATS_CLASS_COUNT; i++ ) {
+				if ( pCounter->ClassCalls[i] != 0 ) {
+					__xrtMemStatsAdd(&pStats->ClassCalls[i], pCounter->ClassCalls[i]);
+					__xrtMemStatsAdd(&pStats->ClassBytes[i], pCounter->ClassBytes[i]);
+				}
+			}
+		}
+	#endif
 }
 
 
@@ -142688,10 +143596,15 @@ void __xrtMemStatsBlockAlloc(size_t iSize, uint16 iClass, bool bPooled)
 			__xrtMemStatsAdd(&pStripe->Counter.PooledAllocCalls, 1);
 			__xrtMemStatsAdd(&pStripe->Counter.PooledAllocBytes, (uint64)iSize);
 			if ( iClass < XRT_MEM_STATS_CLASS_COUNT ) {
-				__xrtSpinLock(&__xrtMemStats.ClassLocks[iClass]);
-				__xrtMemStatsAdd(&__xrtMemStats.ClassCalls[iClass], 1);
-				__xrtMemStatsAdd(&__xrtMemStats.ClassBytes[iClass], (uint64)iSize);
-				__xrtSpinUnlock(&__xrtMemStats.ClassLocks[iClass]);
+				#if XRT_MEM_STATS_STRIPED_CLASSES
+					__xrtMemStatsAdd(&pStripe->Counter.ClassCalls[iClass], 1);
+					__xrtMemStatsAdd(&pStripe->Counter.ClassBytes[iClass], (uint64)iSize);
+				#else
+					__xrtSpinLock(&__xrtMemStats.ClassLocks[iClass]);
+					__xrtMemStatsAdd(&__xrtMemStats.ClassCalls[iClass], 1);
+					__xrtMemStatsAdd(&__xrtMemStats.ClassBytes[iClass], (uint64)iSize);
+					__xrtSpinUnlock(&__xrtMemStats.ClassLocks[iClass]);
+				#endif
 			}
 		} else {
 			__xrtMemStatsAdd(&pStripe->Counter.DirectAllocCalls, 1);
@@ -142782,8 +143695,10 @@ XRT_API void xrtMemStatsReset(void)
 	for ( uint32 i = 0; i < XRT_MEM_STATS_STRIPE_COUNT; i++ ) {
 		memset(&__xrtMemStats.Stripes[i].Counter, 0, sizeof(xrt_mem_stats_counter));
 	}
-	memset(__xrtMemStats.ClassCalls, 0, sizeof(__xrtMemStats.ClassCalls));
-	memset(__xrtMemStats.ClassBytes, 0, sizeof(__xrtMemStats.ClassBytes));
+	#if !XRT_MEM_STATS_STRIPED_CLASSES
+		memset(__xrtMemStats.ClassCalls, 0, sizeof(__xrtMemStats.ClassCalls));
+		memset(__xrtMemStats.ClassBytes, 0, sizeof(__xrtMemStats.ClassBytes));
+	#endif
 	__xrtMemStatsUnlockAll();
 }
 
@@ -142807,10 +143722,12 @@ XRT_API void xrtMemStatsGet(xmemstats* pStats)
 	for ( uint32 i = 0; i < XRT_MEM_STATS_STRIPE_COUNT; i++ ) {
 		__xrtMemStatsAccumulate(pStats, &__xrtMemStats.Stripes[i].Counter);
 	}
-	for ( uint32 i = 0; i < XRT_MEM_STATS_CLASS_COUNT; i++ ) {
-		pStats->ClassCalls[i] = __xrtMemStats.ClassCalls[i];
-		pStats->ClassBytes[i] = __xrtMemStats.ClassBytes[i];
-	}
+	#if !XRT_MEM_STATS_STRIPED_CLASSES
+		for ( uint32 i = 0; i < XRT_MEM_STATS_CLASS_COUNT; i++ ) {
+			pStats->ClassCalls[i] = __xrtMemStats.ClassCalls[i];
+			pStats->ClassBytes[i] = __xrtMemStats.ClassBytes[i];
+		}
+	#endif
 	__xrtMemStatsUnlockAll();
 }
 
@@ -142824,6 +143741,7 @@ XRT_API void xrtMemStatsGet(xmemstats* pStats)
 
 #if defined(XRT_FEATURE_NUMBER_INTEGER)
 
+#include <stdio.h>
 
 
 #if defined(XRT_FEATURE_NUMBER_INTEGER)
@@ -143220,6 +144138,7 @@ XRT_NUMBER_HELPER bool __xrtNumberBasePrefix(
 /* 解析已经处理符号和前缀的无符号幅值。 */
 static bool __xrtNumberMagnitude(
 	xstrview Text,
+	cstr sOriginal,
 	size_t iPosition,
 	uint32 iBase,
 	uint32 iFlags,
@@ -143246,7 +144165,19 @@ static bool __xrtNumberMagnitude(
 			bSeparator = true;
 			continue;
 		}
-		if ( !__xrtNumberDigit(iByte, &iDigit) || (iDigit >= iBase) ) {
+		if ( !__xrtNumberDigit(iByte, &iDigit) ) {
+			char sMessage[112];
+			size_t iByteNumber = (size_t)(Text.Data - sOriginal) + iPosition + 1u;
+
+			(void)snprintf(sMessage, sizeof(sMessage),
+				"unexpected %s in integer text at byte %llu (0x%02X)",
+				__xrtNumberAsciiSpace(iByte) ? "whitespace" : "character",
+				(unsigned long long)iByteNumber, (unsigned)iByte);
+			__xrtNumberError(XERR_PROTOCOL, XNUMBER_ERROR_FORMAT,
+				sOperation, sMessage);
+			return false;
+		}
+		if ( iDigit >= iBase ) {
 			__xrtNumberError(XERR_PROTOCOL, XNUMBER_ERROR_FORMAT,
 				sOperation, "integer text contains a digit outside its base");
 			return false;
@@ -143299,7 +144230,7 @@ XRT_API bool xrtUIntParse(xstrview Text, uint32 iBase,
 	}
 	if ( !__xrtNumberBasePrefix(
 		Trimmed, &iPosition, &iBase, iFlags, "uint-parse") ||
-		 !__xrtNumberMagnitude(Trimmed, iPosition, iBase, iFlags,
+		 !__xrtNumberMagnitude(Trimmed, Text.Data, iPosition, iBase, iFlags,
 		UINT64_MAX, &iValue, "uint-parse") ) {
 		return false;
 	}
@@ -143343,7 +144274,7 @@ XRT_API bool xrtIntParse(xstrview Text, uint32 iBase,
 	}
 	iLimit = bNegative ?
 		((uint64)INT64_MAX + UINT64_C(1)) : (uint64)INT64_MAX;
-	if ( !__xrtNumberMagnitude(Trimmed, iPosition, iBase, iFlags,
+	if ( !__xrtNumberMagnitude(Trimmed, Text.Data, iPosition, iBase, iFlags,
 		iLimit, &iMagnitude, "int-parse") ) {
 		return false;
 	}
@@ -146245,11 +147176,12 @@ XRT_API bool xrtNumParse(
 /* source: src/text/number_format.c */
 /* ========================================================================== */
 
-#if defined(XRT_FEATURE_NUMBER_FORMAT)
+#if defined(XRT_FEATURE_NUMBER_FORMAT_INTEGER) || \
+	defined(XRT_FEATURE_NUMBER_FORMAT_FLOAT)
 
 
 
-#if defined(XRT_FEATURE_NUMBER_FORMAT)
+#if defined(XRT_FEATURE_NUMBER_FORMAT_INTEGER) || defined(XRT_FEATURE_NUMBER_FORMAT_FLOAT)
 
 /* 最终排版描述把符号、前缀、整数区和尾部明确分开。 */
 typedef struct xrt_number_format_layout {
@@ -146391,6 +147323,8 @@ static bool __xrtNumberFormatParse(xstrview Format,
 
 
 
+#if defined(XRT_FEATURE_NUMBER_FORMAT_INTEGER)
+
 /* 校验整数专用的格式类型和分组选项。 */
 static bool __xrtNumberIntegerOptions(xrt_number_format_options* pOptions,
 	uint32* pBase, uint32* pFlags, size_t* pGroupWidth,
@@ -146438,6 +147372,12 @@ static bool __xrtNumberIntegerOptions(xrt_number_format_options* pOptions,
 
 
 
+#endif
+
+
+
+#if defined(XRT_FEATURE_NUMBER_FORMAT_FLOAT)
+
 /* 校验浮点专用的格式类型。 */
 static bool __xrtNumberFloatOptions(xrt_number_format_options* pOptions,
 	cstr sOperation)
@@ -146459,6 +147399,10 @@ static bool __xrtNumberFloatOptions(xrt_number_format_options* pOptions,
 	}
 	return true;
 }
+
+
+
+#endif
 
 
 
@@ -146621,6 +147565,8 @@ static bool __xrtNumberFormatWriteLayout(
 
 
 
+#if defined(XRT_FEATURE_NUMBER_FORMAT_INTEGER)
+
 /* 把整数解释为 Unicode 标量并按照字符格式写出 UTF-8。 */
 static bool __xrtNumberCharacterFormat(
 	uint64 iMagnitude,
@@ -146705,6 +147651,12 @@ static bool __xrtNumberIntegerFormat(
 
 
 
+#endif
+
+
+
+#if defined(XRT_FEATURE_NUMBER_FORMAT_FLOAT)
+
 /* 返回核心文本中参与分组的整数数字数。 */
 static size_t __xrtNumberFormatIntegerSize(const char* sCore,
 	size_t iCoreSize, bool bSpecial)
@@ -146763,16 +147715,25 @@ static bool __xrtNumberFormatFloat(
 
 
 
+#endif
+
+
+
+#if defined(XRT_FEATURE_NUMBER_FORMAT_INTEGER)
+
+static uint64 __xrtNumberSignedMagnitude(int64 iValue)
+{
+	return (iValue < 0) ? (uint64)(-(iValue + 1)) + UINT64_C(1) : (uint64)iValue;
+}
+
+
+
 /* 按展示格式写出有符号整数。 */
 XRT_API bool xrtIntFormatTo(int64 iValue, xstrview Format,
 	char* sOutput, size_t iCapacity, size_t* pOutputSize)
 {
-	bool bNegative = iValue < 0;
-	uint64 iMagnitude = bNegative ?
-		(uint64)(-(iValue + 1)) + UINT64_C(1) : (uint64)iValue;
-
 	return __xrtNumberIntegerFormat(
-		iMagnitude, bNegative, Format, sOutput,
+		__xrtNumberSignedMagnitude(iValue), iValue < 0, Format, sOutput,
 		iCapacity, pOutputSize, "int-format");
 }
 
@@ -146789,6 +147750,12 @@ XRT_API bool xrtUIntFormatTo(uint64 iValue, xstrview Format,
 
 
 
+#endif
+
+
+
+#if defined(XRT_FEATURE_NUMBER_FORMAT_FLOAT)
+
 /* 按展示格式写出 double。 */
 XRT_API bool xrtNumFormatTo(double fValue, xstrview Format,
 	char* sOutput, size_t iCapacity, size_t* pOutputSize)
@@ -146799,61 +147766,64 @@ XRT_API bool xrtNumFormatTo(double fValue, xstrview Format,
 
 
 
-/* 统一分配三个数字展示便捷接口的结果。 */
-static str __xrtNumberFormatAllocate(
-	int iKind,
-	int64 iSigned,
-	uint64 iUnsigned,
-	double fValue,
-	xstrview Format,
-	size_t* pOutputSize
-)
-{
-	size_t iSize;
-	str sOutput;
-	bool bResult;
+#endif
 
+
+
+static bool __xrtNumberFormatOwnedTarget(xstrview Format, size_t* pOutputSize)
+{
 	if ( pOutputSize == NULL ||
 		 __xrtRangesOverlap(pOutputSize, sizeof(*pOutputSize), Format.Data, Format.Size) ) {
 		__xrtNumberError(XERR_ARGUMENT, XNUMBER_ERROR_CONFIG,
 			"format-sized", "invalid or overlapping output size");
-		return NULL;
+		return false;
 	}
 	*pOutputSize = 0;
+	return true;
+}
 
-	if ( iKind == 0 ) {
-		bResult = xrtIntFormatTo(
-			iSigned, Format, NULL, 0, &iSize);
-	} else if ( iKind == 1 ) {
-		bResult = xrtUIntFormatTo(
-			iUnsigned, Format, NULL, 0, &iSize);
-	} else {
-		bResult = xrtNumFormatTo(
-			fValue, Format, NULL, 0, &iSize);
-	}
-	if ( !bResult ) {
+
+
+#if defined(XRT_FEATURE_NUMBER_FORMAT_INTEGER)
+
+static str __xrtNumberIntegerFormatSized(uint64 iMagnitude, bool bNegative,
+	xstrview Format, size_t* pOutputSize, cstr sOperation)
+{
+	size_t iSize;
+	str sOutput;
+
+	if ( !__xrtNumberFormatOwnedTarget(Format, pOutputSize) ||
+		 !__xrtNumberIntegerFormat(iMagnitude, bNegative, Format,
+			 NULL, 0, &iSize, sOperation) ) {
 		return NULL;
 	}
 	sOutput = (str)xrtMalloc(iSize + 1u);
 	if ( sOutput == NULL ) {
 		return NULL;
 	}
-	if ( iKind == 0 ) {
-		bResult = xrtIntFormatTo(
-			iSigned, Format, sOutput, iSize + 1u, &iSize);
-	} else if ( iKind == 1 ) {
-		bResult = xrtUIntFormatTo(
-			iUnsigned, Format, sOutput, iSize + 1u, &iSize);
-	} else {
-		bResult = xrtNumFormatTo(
-			fValue, Format, sOutput, iSize + 1u, &iSize);
-	}
-	if ( !bResult ) {
+	if ( !__xrtNumberIntegerFormat(iMagnitude, bNegative, Format,
+			sOutput, iSize + 1u, &iSize, sOperation) ) {
 		xrtFree(sOutput);
 		return NULL;
 	}
 	*pOutputSize = iSize;
 	return sOutput;
+}
+
+
+
+XRT_API str xrtIntFormatSized(int64 iValue, xstrview Format, size_t* pOutputSize)
+{
+	return __xrtNumberIntegerFormatSized(__xrtNumberSignedMagnitude(iValue),
+		iValue < 0, Format, pOutputSize, "int-format");
+}
+
+
+
+XRT_API str xrtUIntFormatSized(uint64 iValue, xstrview Format, size_t* pOutputSize)
+{
+	return __xrtNumberIntegerFormatSized(iValue, false,
+		Format, pOutputSize, "uint-format");
 }
 
 
@@ -146874,6 +147844,33 @@ XRT_API str xrtUIntFormat(uint64 iValue, xstrview Format)
 	return xrtUIntFormatSized(iValue, Format, &iSize);
 }
 
+#endif
+
+
+
+#if defined(XRT_FEATURE_NUMBER_FORMAT_FLOAT)
+
+XRT_API str xrtNumFormatSized(double fValue, xstrview Format, size_t* pOutputSize)
+{
+	size_t iSize;
+	str sOutput;
+
+	if ( !__xrtNumberFormatOwnedTarget(Format, pOutputSize) ||
+		 !xrtNumFormatTo(fValue, Format, NULL, 0, &iSize) ) {
+		return NULL;
+	}
+	sOutput = (str)xrtMalloc(iSize + 1u);
+	if ( sOutput == NULL ) {
+		return NULL;
+	}
+	if ( !xrtNumFormatTo(fValue, Format, sOutput, iSize + 1u, &iSize) ) {
+		xrtFree(sOutput);
+		return NULL;
+	}
+	*pOutputSize = iSize;
+	return sOutput;
+}
+
 
 
 /* 格式化 double 并分配结果。 */
@@ -146883,18 +147880,7 @@ XRT_API str xrtNumFormat(double fValue, xstrview Format)
 	return xrtNumFormatSized(fValue, Format, &iSize);
 }
 
-XRT_API str xrtIntFormatSized(int64 iValue, xstrview Format, size_t* pOutputSize)
-{
-	return __xrtNumberFormatAllocate(0, iValue, 0, 0.0, Format, pOutputSize);
-}
-XRT_API str xrtUIntFormatSized(uint64 iValue, xstrview Format, size_t* pOutputSize)
-{
-	return __xrtNumberFormatAllocate(1, 0, iValue, 0.0, Format, pOutputSize);
-}
-XRT_API str xrtNumFormatSized(double fValue, xstrview Format, size_t* pOutputSize)
-{
-	return __xrtNumberFormatAllocate(2, 0, 0, fValue, Format, pOutputSize);
-}
+#endif
 
 #endif
 #endif
@@ -146904,11 +147890,11 @@ XRT_API str xrtNumFormatSized(double fValue, xstrview Format, size_t* pOutputSiz
 /* source: src/text/number_format_float.c */
 /* ========================================================================== */
 
-#if defined(XRT_FEATURE_NUMBER_FORMAT)
+#if defined(XRT_FEATURE_NUMBER_FORMAT_FLOAT)
 
 
 
-#if defined(XRT_FEATURE_NUMBER_FORMAT)
+#if defined(XRT_FEATURE_NUMBER_FORMAT_FLOAT)
 
 #define XRT_NUMBER_FORMAT_BIG_LIMBS 80u
 #define XRT_NUMBER_FORMAT_DECIMAL_CHUNKS 96u
@@ -166607,7 +167593,9 @@ static xnetstream* __xrtNetStreamConnectCreate(
 	if ( Socket == NULL ) {
 		return NULL;
 	}
-	if ( !__xrtNetStreamSocketOptions(Socket, &Config) ) {
+	if ( !__xrtNetSocketApplyTcpBuffers(Socket,
+		xrtAtomic64Load(&pEngine->TcpSocketBuffers, XMEMORY_ACQUIRE)) ||
+		!__xrtNetStreamSocketOptions(Socket, &Config) ) {
 		pError = xrtTakeError();
 		(void)xrtNetSocketClose(Socket);
 		xrtSetError(pError);
@@ -168067,6 +169055,24 @@ xnetresult __xrtNetStreamSendBufferAccepted(xnetstream* stream, xnetbuf* buffer)
 
 #if defined(XRT_FEATURE_NET_TCP_FILE)
 
+/* Match the dispatch choice: completion requires the probed capability;
+ * supported readiness platforms use their own sendfile path. */
+static bool __xrtNetStreamCanSendFile(const xnetstream* pStream)
+{
+	uint32 iCapabilities = xrtNetPortCapabilities(pStream->Worker->Port);
+
+	if ( (iCapabilities & XNET_PORT_CAP_COMPLETION) != 0 ) {
+		return (iCapabilities & XNET_PORT_CAP_SEND_FILE) != 0;
+	}
+	#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
+		return (iCapabilities & XNET_PORT_CAP_READINESS) != 0;
+	#else
+		return false;
+	#endif
+}
+
+
+
 /* 有界受理文件区间并按现有发送队列顺序执行内核文件发送。 */
 XRT_API xnetresult xrtNetStreamSendFile(
 	xnetstream* pStream,
@@ -168087,17 +169093,16 @@ XRT_API xnetresult xrtNetStreamSendFile(
 	if ( iSize == 0 ) {
 		return XNET_RESULT_OK;
 	}
-	#if defined(_WIN32) || defined(_WIN64)
-		/* Readiness sockets have no Windows nonblocking kernel-file path.
-		 * Reject before reserving/duplicating/enqueuing anything; discovering
-		 * this in the Worker would turn a capability error into stream abort. */
-		if ( (xrtNetPortCapabilities(pStream->Worker->Port) &
-			  XNET_PORT_CAP_SEND_FILE) == 0 ) {
-			__xrtNetStreamSetError(XERR_UNSUPPORTED, XNET_ERROR_STREAM_WRITE,
-				"send-stream-file", "selected backend has no kernel file send path");
-			return XNET_RESULT_ERROR;
-		}
-	#endif
+	if ( !__xrtNetStreamBeginSend(pStream) ) {
+		return XNET_RESULT_CLOSED;
+	}
+	/* Inspect the live port before reserving bytes, duplicating or enqueuing. */
+	if ( !__xrtNetStreamCanSendFile(pStream) ) {
+		__xrtNetStreamEndSend(pStream);
+		__xrtNetStreamSetError(XERR_UNSUPPORTED, XNET_ERROR_STREAM_WRITE,
+			"send-stream-file", "selected backend has no kernel file send path");
+		return XNET_RESULT_ERROR;
+	}
 	if ( (iOffset > UINT64_MAX - (uint64)iSize) ||
 		!xrtFileSize(File, &iFileSize) ||
 		(iOffset > iFileSize) || ((uint64)iSize > (iFileSize - iOffset)) ) {
@@ -168109,10 +169114,8 @@ XRT_API xnetresult xrtNetStreamSendFile(
 				"file send range exceeds the current file size"
 			);
 		}
+		__xrtNetStreamEndSend(pStream);
 		return XNET_RESULT_ERROR;
-	}
-	if ( !__xrtNetStreamBeginSend(pStream) ) {
-		return XNET_RESULT_CLOSED;
 	}
 	if ( !__xrtNetStreamReserveSend(pStream, iSize) ) {
 		__xrtNetStreamEndSend(pStream);
@@ -168919,7 +169922,8 @@ static void __xrtNetListenerDispatch(
 		);
 	}
 
-	if ( !__xrtNetStreamSocketOptions(Socket, &pListener->Config.Stream) ) {
+	if ( !__xrtNetSocketApplyTcpBuffers(Socket, pListener->TcpSocketBuffers) ||
+		!__xrtNetStreamSocketOptions(Socket, &pListener->Config.Stream) ) {
 		pError = xrtTakeError();
 		(void)xrtNetSocketClose(Socket);
 		xrtSetError(pError);
@@ -169306,7 +170310,10 @@ static xnetlistener* __xrtNetListen(
 	if ( Socket == NULL ) {
 		return NULL;
 	}
-	if ( (Config.ReuseAddress && !xrtNetSocketSet(
+	Socket->TcpListenerBuffers = xrtAtomic64Load(
+		&pEngine->TcpSocketBuffers, XMEMORY_ACQUIRE);
+	if ( !__xrtNetSocketApplyTcpBuffers(Socket, Socket->TcpListenerBuffers) ||
+		(Config.ReuseAddress && !xrtNetSocketSet(
 		Socket,
 		XNET_OPTION_REUSE_ADDRESS,
 		1
@@ -169374,6 +170381,7 @@ static xnetlistener* __xrtNetListen(
 	pListener->Worker = pWorker;
 	pListener->Socket = Socket;
 	pListener->Config = Config;
+	pListener->TcpSocketBuffers = Socket->TcpListenerBuffers;
 	if ( pEvents != NULL ) {
 		pListener->Events = *pEvents;
 	}
@@ -187247,7 +188255,7 @@ static bool __xrtTlsClientResumeConfig(
 		);
 	}
 	iNow = xrtNow();
-	if ( !xrtTlsResumeInfo(pConfig->Resume, pInfo) ) {
+	if ( !__xrtTlsResumeInfo(pConfig->Resume, pInfo) ) {
 		return __xrtTlsClientCause(
 			"create-tls-client",
 			"TLS client resume object is invalid"
@@ -187708,7 +188716,7 @@ static bool __xrtTlsClientConfigValid(
 
 /* 计算 ClientHello 扩展向量的精确长度。 */
 static bool __xrtTlsClientExtensionSize(
-	const xtlsclientconfig* pConfig,
+	const xtlsclientconfig* pConfig, bool bPostAuth,
 	const xtlsclientoffer* pOffer,
 	#if defined(XRT_FEATURE_TLS_CLIENT_RESUME)
 		const xtlsresumeinfo* pResume,
@@ -187725,6 +188733,7 @@ static bool __xrtTlsClientExtensionSize(
 	}
 	iSize += XTLS_EXTENSION_HEADER_SIZE + 1u +
 		(pOffer->VersionCount * 2u);
+	if (bPostAuth && pOffer->Tls13) iSize += XTLS_EXTENSION_HEADER_SIZE;
 	if ( pOffer->Tls12 ) {
 		iSize += 2u * XTLS_EXTENSION_HEADER_SIZE + 1u;
 	}
@@ -187917,6 +188926,9 @@ static bool __xrtTlsClientStateExtensionSize(
 	}
 	iSize += XTLS_EXTENSION_HEADER_SIZE + 1u +
 		(pState->VersionCount * 2u);
+	#if defined(XRT_FEATURE_TLS_CLIENT_AUTH)
+		if (pState->PostHandshakeAuth) iSize += XTLS_EXTENSION_HEADER_SIZE;
+	#endif
 	if ( pState->Offer12 ) {
 		iSize += 2u * XTLS_EXTENSION_HEADER_SIZE + 1u;
 	}
@@ -187941,7 +188953,7 @@ static bool __xrtTlsClientStateExtensionSize(
 		if ( pState->OfferResume != NULL ) {
 			xtlsresumeinfo Resume;
 
-			if ( !xrtTlsResumeInfo(pState->OfferResume, &Resume) ) {
+			if ( !__xrtTlsResumeInfo(pState->OfferResume, &Resume) ) {
 				return false;
 			}
 			iSize += XTLS_EXTENSION_HEADER_SIZE + 2u;
@@ -188097,6 +189109,10 @@ bool __xrtTlsClientHelloQueue(
 	) ) {
 		goto cleanup;
 	}
+	#if defined(XRT_FEATURE_TLS_CLIENT_AUTH)
+		if (pState->PostHandshakeAuth && !xrtTlsWriterExtension(&Writer,
+			XTLS_EXTENSION_POST_HANDSHAKE_AUTH, (xbytesview) { NULL, 0 })) goto cleanup;
+	#endif
 	Share.Group = pState->Group;
 	Share.Key.Data = pState->PublicKey;
 	Share.Key.Size = pState->PublicKeySize;
@@ -188111,7 +189127,7 @@ bool __xrtTlsClientHelloQueue(
 	#if defined(XRT_FEATURE_TLS_CLIENT_RESUME)
 		memset(Binder, 0, sizeof(Binder));
 		if ( pState->OfferResume != NULL ) {
-			if ( !xrtTlsResumeInfo(pState->OfferResume, &Resume) ||
+			if ( !__xrtTlsResumeInfo(pState->OfferResume, &Resume) ||
 				(Resume.Secret.Size > sizeof(Binder)) ) {
 				goto cleanup;
 			}
@@ -188402,12 +189418,27 @@ XRT_API const xx509cert* xrtTlsClientCertificate(
 
 
 
-/* 创建单分配客户端状态并排队首条 ClientHello。 */
 XRT_API xtlssession* xrtTlsClientCreate(
 	const xtlsclientconfig* pConfig,
 	xnetbufpool* pPool
 )
 {
+	return __xrtTlsClientCreate(pConfig, pPool, 0, false);
+}
+
+/* Validate the binding before inheriting routing data or creating a binder. */
+xtlssession* __xrtTlsClientCreate(const xtlsclientconfig* pConfig, xnetbufpool* pPool,
+	uint64 iLocalId, bool bPostAuth)
+{
+	#if defined(XRT_FEATURE_TLS_CLIENT_RESUME) && defined(XRT_FEATURE_TLS_CLIENT_AUTH)
+		if (pConfig && pConfig->Resume && __xrtTlsResumeLocalId(pConfig->Resume) != iLocalId) {
+			(void)__xrtTlsClientError(XERR_PERMISSION, XTLS_ERROR_RESUME,
+				"create-tls-client", "TLS ticket does not match the local identity");
+			return NULL;
+		}
+	#else
+		(void)iLocalId;
+	#endif
 	xtlsclientconfig Config;
 	xtlsclientoffer Offer;
 	#if defined(XRT_FEATURE_TLS_CLIENT_RESUME)
@@ -188479,7 +189510,7 @@ XRT_API xtlssession* xrtTlsClientCreate(
 		#endif
 		||
 		!__xrtTlsClientExtensionSize(
-			pConfig, &Offer,
+			pConfig, bPostAuth, &Offer,
 			#if defined(XRT_FEATURE_TLS_CLIENT_RESUME)
 				&ResumeInfo,
 			#endif
@@ -188555,6 +189586,9 @@ XRT_API xtlssession* xrtTlsClientCreate(
 	__xrtTlsClientLayout(
 		pState, pConfig, &Offer, iExtensions, iHello
 	);
+	#if defined(XRT_FEATURE_TLS_CLIENT_AUTH)
+		pState->PostHandshakeAuth = bPostAuth && pState->Offer13;
+	#endif
 	pSession->KeyUpdate = xrtTlsClientKeyUpdate;
 	#if defined(XRT_FEATURE_TLS_CLIENT_RESUME)
 		if ( pConfig->Resume != NULL ) {
@@ -188853,7 +189887,7 @@ static bool __xrtTlsClientServerHello(
 					"TLS server selected an unknown PSK identity"
 				);
 			}
-			if ( !xrtTlsResumeInfo(pState->OfferResume, &Resume) ) {
+			if ( !__xrtTlsResumeInfo(pState->OfferResume, &Resume) ) {
 				return false;
 			}
 			pResumeCipher = xrtTlsCipherInfo(Resume.Cipher);
@@ -189133,7 +190167,7 @@ static bool __xrtTlsClientServerKeys(
 	#if defined(XRT_FEATURE_TLS_CLIENT_RESUME)
 		if ( bResumed ) {
 			if ( (pState->OfferResume == NULL) ||
-				!xrtTlsResumeInfo(pState->OfferResume, &Resume) ||
+				!__xrtTlsResumeInfo(pState->OfferResume, &Resume) ||
 				(Resume.Secret.Size != pNext->HashSize) ) {
 				(void)__xrtTlsClientError(
 					XERR_STATE, XTLS_ERROR_KEY_DERIVATION,
@@ -189521,7 +190555,7 @@ static xtlsresult __xrtTlsClientEncryptedExtensionsCommit(
 		if ( pState->Resumed ) {
 			xtlsresumeinfo Resume;
 
-			if ( !xrtTlsResumeInfo(pState->OfferResume, &Resume) ||
+			if ( !__xrtTlsResumeInfo(pState->OfferResume, &Resume) ||
 				(Protocol.Size != Resume.Protocol.Size) ||
 				((Protocol.Size != 0) &&
 				 (memcmp(
@@ -190064,20 +191098,38 @@ static xtlsresult __xrtTlsClientCertificateVerifyCommit(
 
 
 
+#if defined(XRT_FEATURE_TLS_CLIENT_AUTH)
+static size_t __xrtTlsClientAuthCapacity13(const xtlsclientstate* state, size_t context)
+{
+	const xtlsclientauthstate* auth = state->Auth;
+	return xrtTlsHandshakeSize(state->HashSize) + context +
+		(auth->Selected ? auth->Certificate13 + 8u + auth->SignatureCapacity :
+		 XTLS_CLIENT_EMPTY_CERTIFICATE13_SIZE);
+}
+#endif
+
 /* 检查发送硬上限是否足以原子排队客户端 Finished。 */
 static xtlsresult __xrtTlsClientFinishedWritable(
 	xtlssession* pSession,
-	const xtlsclientstate* pState
+	const xtlsclientstate* pState, size_t iContext
 )
 {
 	const xtlslimits* pLimits = xrtTlsContextLimits(pSession->Context);
 	size_t iMessage = xrtTlsHandshakeSize(pState->HashSize);
 	size_t iRecord = 0;
 	#if defined(XRT_FEATURE_TLS_CLIENT_AUTH)
-		if (pState->Auth && pState->Auth->Selected) {
-			iMessage += __xrtTlsClientAuthCertificateSize(pState) + 8u + pState->Auth->SignatureCapacity;
+		if (pState->Auth && (iContext || pState->Auth->Selected)) {
+			if (iContext && pLimits && iContext + (pState->Auth->Selected ?
+				pState->Auth->Certificate13 : XTLS_CLIENT_EMPTY_CERTIFICATE13_SIZE) > pLimits->HandshakeLimit) {
+				(void)__xrtTlsClientError(XERR_RANGE, XTLS_ERROR_LIMIT,
+					"post-handshake-auth", "TLS Certificate with context exceeds the handshake limit");
+				return XTLS_ERROR;
+			}
+			iMessage = __xrtTlsClientAuthCapacity13(pState, iContext);
 			if (!__xrtTlsClientAuthRecordsSize13(&pSession->WriteKey, iMessage, &iRecord)) return XTLS_ERROR;
 		} else
+	#else
+		(void)iContext;
 	#endif
 	{
 		#if defined(XRT_FEATURE_TLS_CLIENT_VERIFY)
@@ -190112,6 +191164,47 @@ static xtlsresult __xrtTlsClientFinishedWritable(
 
 
 
+/* Both handshake and application epochs use the same proof encoding. */
+#if defined(XRT_FEATURE_TLS_CLIENT_AUTH)
+static bool __xrtTlsClientProof13(const xtlsclientstate* state, xtlstranscript* transcript,
+	xbytesview context, bytes data, size_t capacity, uint8* digest, size_t* size)
+{
+	const xtlsclientauthstate* auth = state->Auth;
+	size_t certificate = context.Size + (auth->Selected ? auth->Certificate13 : XTLS_CLIENT_EMPTY_CERTIFICATE13_SIZE);
+	if (!__xrtTlsClientAuthCertificateEncode(state, context, data, capacity) ||
+		!__xrtTlsTranscriptUpdate(transcript, (xbytesview){ data, certificate }) ||
+		!__xrtTlsTranscriptDigest(transcript, digest, state->HashSize)) return false;
+	*size = certificate;
+	if (!auth->Selected) return true;
+	uint8 content[160];
+	size_t contentSize = xrtTls13CertificateVerifyContentSize(XTLS_CLIENT, state->HashSize);
+	size_t proof;
+	bool ok = contentSize && contentSize <= sizeof(content) &&
+		xrtTls13CertificateVerifyContentEncode(XTLS_CLIENT,
+			(xbytesview){ digest, state->HashSize }, content, sizeof(content)) &&
+		__xrtTlsClientAuthVerifyEncode(state, (xbytesview){ content, contentSize },
+			data + certificate, capacity - certificate, &proof);
+	xrtSecureZero(content, sizeof(content));
+	if (!ok || !__xrtTlsTranscriptUpdate(transcript, (xbytesview){ data + certificate, proof }) ||
+		!__xrtTlsTranscriptDigest(transcript, digest, state->HashSize)) return false;
+	*size += proof;
+	return true;
+}
+#endif
+
+static bool __xrtTlsClientEncodeFinished13(xcryptohash hash, size_t size,
+	const uint8* traffic, const uint8* digest, bytes data, size_t capacity)
+{
+	uint8 key[XTLS_CLIENT_SECRET_MAX_SIZE], verify[XTLS_CLIENT_SECRET_MAX_SIZE];
+	bool ok = __xrtTls13ExpandLabel(hash, (xbytesview){ traffic, size },
+		XRT_STR_LITERAL("finished"), (xbytesview){ NULL, 0 }, key, size) &&
+		__xrtTls13Finished(hash, (xbytesview){ key, size }, (xbytesview){ digest, size }, verify, size) &&
+		xrtTlsHandshakeEncode(XTLS_HANDSHAKE_FINISHED, (xbytesview){ verify, size }, data, capacity);
+	xrtSecureZero(key, sizeof(key));
+	xrtSecureZero(verify, sizeof(verify));
+	return ok;
+}
+
 /* 从服务端 Finished 原子派生客户端响应和应用数据 epoch。 */
 static bool __xrtTlsClientFinishedPrepare(
 	const xtlsclientstate* pState,
@@ -190125,7 +191218,6 @@ static bool __xrtTlsClientFinishedPrepare(
 	uint8 EmptyHash[XTLS_CLIENT_SECRET_MAX_SIZE];
 	uint8 FinishedKey[XTLS_CLIENT_SECRET_MAX_SIZE];
 	uint8 Expected[XTLS_CLIENT_SECRET_MAX_SIZE];
-	uint8 ClientVerify[XTLS_CLIENT_SECRET_MAX_SIZE];
 	uint8 Derived[XTLS_CLIENT_SECRET_MAX_SIZE];
 	uint8 Master[XTLS_CLIENT_SECRET_MAX_SIZE];
 	uint8 Zero[XTLS_CLIENT_SECRET_MAX_SIZE];
@@ -190147,7 +191239,6 @@ static bool __xrtTlsClientFinishedPrepare(
 	memset(EmptyHash, 0, sizeof(EmptyHash));
 	memset(FinishedKey, 0, sizeof(FinishedKey));
 	memset(Expected, 0, sizeof(Expected));
-	memset(ClientVerify, 0, sizeof(ClientVerify));
 	memset(Derived, 0, sizeof(Derived));
 	memset(Master, 0, sizeof(Master));
 	memset(Zero, 0, sizeof(Zero));
@@ -190234,9 +191325,7 @@ static bool __xrtTlsClientFinishedPrepare(
 
 	#if defined(XRT_FEATURE_TLS_CLIENT_AUTH)
 		if (pState->Auth && pState->Auth->Selected) {
-			uint8 content[160];
-			size_t certificate = __xrtTlsClientAuthCertificateSize(pState);
-			pNext->AuthCapacity = certificate + 8u + pState->Auth->SignatureCapacity + xrtTlsHandshakeSize(pState->HashSize);
+			pNext->AuthCapacity = __xrtTlsClientAuthCapacity13(pState, 0);
 			pNext->AuthMessage = (bytes)xrtMalloc(pNext->AuthCapacity);
 			if (!pNext->AuthMessage) {
 				(void)__xrtTlsClientCause("build-tls13-client-auth", "TLS client authentication plaintext allocation failed");
@@ -190244,24 +191333,8 @@ static bool __xrtTlsClientFinishedPrepare(
 			}
 			message_data = pNext->AuthMessage;
 			message_capacity = pNext->AuthCapacity;
-			if (!__xrtTlsClientAuthCertificateEncode(pState, message_data, message_capacity) ||
-				!__xrtTlsTranscriptUpdate(&pNext->Transcript, (xbytesview) { message_data, certificate }) ||
-				!__xrtTlsTranscriptDigest(&pNext->Transcript, ServerHash, pState->HashSize)) goto cleanup;
-			size_t content_size = xrtTls13CertificateVerifyContentSize(XTLS_CLIENT, pState->HashSize);
-			size_t proof;
-			if (!content_size || content_size > sizeof(content) ||
-				!xrtTls13CertificateVerifyContentEncode(XTLS_CLIENT,
-					(xbytesview) { ServerHash, pState->HashSize }, content, sizeof(content)) ||
-				!__xrtTlsClientAuthVerifyEncode(pState, (xbytesview) { content, content_size },
-					message_data + certificate, message_capacity - certificate, &proof)) {
-				xrtSecureZero(content, sizeof(content));
-				goto cleanup;
-			}
-			xrtSecureZero(content, sizeof(content));
-			if (!__xrtTlsTranscriptUpdate(&pNext->Transcript,
-				(xbytesview) { message_data + certificate, proof }) ||
-				!__xrtTlsTranscriptDigest(&pNext->Transcript, ServerHash, pState->HashSize)) goto cleanup;
-			iCertificate = certificate + proof;
+			if (!__xrtTlsClientProof13(pState, &pNext->Transcript, Empty, message_data,
+				message_capacity, ServerHash, &iCertificate)) goto cleanup;
 		} else
 	#endif
 	#if defined(XRT_FEATURE_TLS_CLIENT_VERIFY)
@@ -190285,23 +191358,8 @@ static bool __xrtTlsClientFinishedPrepare(
 	#endif
 	/* Finished covers the local Certificate and optional proof. Application secrets above
 	 * remain bound to server Finished; the resumption secret below covers both. */
-	if ( !__xrtTls13ExpandLabel(
-		Hash,
-		(xbytesview) {
-			pState->ClientHandshakeTraffic, pState->HashSize
-		}, XRT_STR_LITERAL("finished"), Empty,
-		FinishedKey, pState->HashSize
-	) || !__xrtTls13Finished(
-		Hash, (xbytesview) { FinishedKey, pState->HashSize },
-		(xbytesview) { ServerHash, pState->HashSize },
-		ClientVerify, pState->HashSize
-	) || !xrtTlsHandshakeEncode(
-		XTLS_HANDSHAKE_FINISHED,
-		(xbytesview) { ClientVerify, pState->HashSize },
-		message_data + iCertificate, message_capacity - iCertificate
-	) ) {
-		goto cleanup;
-	}
+	if (!__xrtTlsClientEncodeFinished13(Hash, pState->HashSize, pState->ClientHandshakeTraffic,
+		ServerHash, message_data + iCertificate, message_capacity - iCertificate)) goto cleanup;
 	pNext->MessageSize = iCertificate + xrtTlsHandshakeSize(pState->HashSize);
 
 	/* 两向应用 record key 全部就绪后才允许排队客户端 Finished。 */
@@ -190342,7 +191400,6 @@ cleanup:
 	xrtSecureZero(Zero, sizeof(Zero));
 	xrtSecureZero(Master, sizeof(Master));
 	xrtSecureZero(Derived, sizeof(Derived));
-	xrtSecureZero(ClientVerify, sizeof(ClientVerify));
 	xrtSecureZero(Expected, sizeof(Expected));
 	xrtSecureZero(FinishedKey, sizeof(FinishedKey));
 	xrtSecureZero(EmptyHash, sizeof(EmptyHash));
@@ -190631,6 +191688,83 @@ XRT_API xtlsresult xrtTlsClientKeyUpdate(
 
 
 
+#if defined(XRT_FEATURE_TLS_CLIENT_AUTH)
+/* RFC 8446 sections 4.4 and 4.6.2. Each request branches from the original
+ * client Finished. Never append a response or KeyUpdate to that base. */
+static xtlsresult __xrtTlsClientPostAuth(xtlssession* session, xtlsclientstate* state,
+	const xtlshandshake* message, size_t consumed)
+{
+	xtlsclientpostauth* post = state->Auth ? state->Auth->Post : NULL;
+	if (!post || xrtTlsSessionState(session) != XTLS_STATE_READY) {
+		(void)__xrtTlsClientError(XERR_PROTOCOL, XTLS_ERROR_HANDSHAKE,
+			"post-handshake-auth", "Unexpected TLS post-handshake certificate request");
+		return __xrtTlsSessionFailAlert(session, XTLS_ALERT_UNEXPECTED_MESSAGE);
+	}
+	if (!post->PendingConsumed) {
+		xtls13certificaterequest request;
+		if (!xrtTls13CertificateRequestParse(message->Body, &request))
+			return __xrtTlsSessionFailAlert(session, __xrtTlsClientRequestParseAlert(message->Body));
+		if (!__xrtTlsClientRequestExtensions(request.Extensions))
+			return __xrtTlsSessionFailAlert(session, XTLS_ALERT_ILLEGAL_PARAMETER);
+		if (post->Count >= XTLS_CLIENT_AUTH_POST_MAX) {
+			(void)__xrtTlsClientError(XERR_RANGE, XTLS_ERROR_LIMIT,
+				"post-handshake-auth", "TLS post-handshake request limit reached");
+			return __xrtTlsSessionFailAlert(session, XTLS_ALERT_UNEXPECTED_MESSAGE);
+		}
+		uint8* hash = post->Contexts[post->Count];
+		if (!xrtSha256(request.RequestContext.Data, request.RequestContext.Size, hash))
+			return __xrtTlsClientFailed(session);
+		bool unique = request.RequestContext.Size != 0;
+		for (size_t i = 0; unique && i < post->Count; i++)
+			unique = memcmp(post->Contexts[i], hash, 32) != 0;
+		if (!unique) {
+			(void)__xrtTlsClientError(XERR_PROTOCOL, XTLS_ERROR_CERTIFICATE,
+				"post-handshake-auth", "TLS certificate request context is empty or repeated");
+			return __xrtTlsSessionFailAlert(session, XTLS_ALERT_ILLEGAL_PARAMETER);
+		}
+		if (!__xrtTlsClientAuthSelect13(state, &request)) return __xrtTlsClientAuthFailure(session);
+		post->PendingConsumed = consumed;
+	}
+
+	/* The input is still pinned by the record or its completed reader. */
+	xbytesview context = { message->Body.Data + 1u, message->Body.Data[0] };
+	xtlsresult result = __xrtTlsClientFinishedWritable(session, state, context.Size);
+	if (result == XTLS_AGAIN) return result;
+	if (result != XTLS_OK) return __xrtTlsClientAuthFailure(session);
+	size_t capacity = __xrtTlsClientAuthCapacity13(state, context.Size);
+	bytes data = (bytes)xrtMalloc(capacity);
+	if (!data) {
+		(void)__xrtTlsClientCause("post-handshake-auth", "TLS post-handshake response allocation failed");
+		return __xrtTlsClientAuthFailure(session);
+	}
+	xtlstranscript transcript = state->Transcript;
+	xbytesview encoded = { message->Body.Data - XTLS_HANDSHAKE_HEADER_SIZE, message->EncodedSize };
+	uint8 digest[XTLS_CLIENT_SECRET_MAX_SIZE];
+	size_t size;
+	const xtlscipherinfo* cipher = xrtTlsCipherInfo(state->Cipher);
+	result = XTLS_ERROR;
+	if (cipher && __xrtTlsTranscriptUpdate(&transcript, encoded) &&
+		__xrtTlsClientProof13(state, &transcript, context, data, capacity, digest, &size) &&
+		__xrtTlsClientEncodeFinished13(__xrtTlsHash(cipher->Hash), state->HashSize,
+			state->ClientApplicationTraffic, digest, data + size, capacity - size)) {
+		result = __xrtTlsClientAuthQueue13(session,
+			(xbytesview){ data, size + xrtTlsHandshakeSize(state->HashSize) });
+		if (result == XTLS_AGAIN)
+			(void)__xrtTlsClientError(XERR_STATE, XTLS_ERROR_STATE,
+				"post-handshake-auth", "TLS output capacity changed during signing");
+	}
+	xrtSecureZero(digest, sizeof(digest));
+	__xrtTlsTranscriptClear(&transcript);
+	xrtSecureZero(data, capacity);
+	xrtFree(data);
+	if (result != XTLS_OK) return __xrtTlsClientAuthFailure(session);
+	post->Proof |= state->Auth->Selected;
+	post->Count++;
+	post->PendingConsumed = 0;
+	return XTLS_OK;
+}
+#endif
+
 /* 严格处理 READY 状态下的票据与 KeyUpdate 握手消息。 */
 static xtlsresult __xrtTlsClientPostHandshakeRecord(
 	xtlssession* pSession,
@@ -190655,9 +191789,21 @@ static xtlsresult __xrtTlsClientPostHandshakeRecord(
 			"TLS 1.2 does not permit post-handshake messages"
 		);
 	}
-	Result = xrtTlsHandshakeReaderRead(
-		&pState->Reader, Input, pConsumed, &Message
-	);
+	#if defined(XRT_FEATURE_TLS_CLIENT_AUTH)
+		/* A reassembled request cannot be read again from its last fragment.
+		 * Keep the completed reader intact until the response is committed. */
+		xtlsclientpostauth* post = pState->Auth ? pState->Auth->Post : NULL;
+		if (post && post->PendingConsumed) {
+			xbytesview encoded = pState->Reader.Ready ?
+				(xbytesview){ pState->Reader.Data, pState->Reader.Size } : Input;
+			*pConsumed = post->PendingConsumed;
+			Result = xrtTlsHandshakeParse(encoded, &Message, NULL);
+			if (Result != XTLS_OK) return __xrtTlsClientFailed(pSession);
+		} else
+	#endif
+	{
+		Result = xrtTlsHandshakeReaderRead(&pState->Reader, Input, pConsumed, &Message);
+	}
 	if ( Result == XTLS_ERROR ) {
 		return __xrtTlsClientFailed(pSession);
 	}
@@ -190672,6 +191818,12 @@ static xtlsresult __xrtTlsClientPostHandshakeRecord(
 		return XTLS_OK;
 	}
 	*pComplete = true;
+	#if defined(XRT_FEATURE_TLS_CLIENT_AUTH)
+		if (Message.Type == XTLS_HANDSHAKE_CERTIFICATE_REQUEST) {
+			Result = __xrtTlsClientPostAuth(pSession, pState, &Message, *pConsumed);
+			if (Result != XTLS_OK) return Result;
+		} else
+	#endif
 	if ( Message.Type == XTLS_HANDSHAKE_NEW_SESSION_TICKET ) {
 		if ( !xrtTlsSessionTicketParse(
 			XTLS_VERSION_13, Message.Body, &Ticket
@@ -191040,6 +192192,11 @@ XRT_API xtlsresult xrtTlsClientDrive(xtlssession* pSession)
 		}
 		if ( !bHandshake &&
 			(Record.Type == XTLS_RECORD_APPLICATION_DATA) ) {
+			if (pState->Reader.Size || pState->Reader.HeaderSize) {
+				(void)__xrtTlsClientError(XERR_PROTOCOL, XTLS_ERROR_HANDSHAKE,
+					"drive-tls-client", "TLS application data interrupted a fragmented handshake message");
+				return __xrtTlsSessionFailAlert(pSession, XTLS_ALERT_UNEXPECTED_MESSAGE);
+			}
 			if ( pState->RecordOffset != 0 ) {
 				return __xrtTlsClientProtocol(
 					pSession, XTLS_ERROR_INTERNAL,
@@ -191096,7 +192253,7 @@ XRT_API xtlsresult xrtTlsClientDrive(xtlssession* pSession)
 			if ( bHandshake && (pState->Version == XTLS_VERSION_13) &&
 				(pState->Step == XTLS_CLIENT_WAIT_FINISHED) ) {
 				Result = __xrtTlsClientFinishedWritable(
-					pSession, pState
+					pSession, pState, 0
 				);
 				if ( Result == XTLS_AGAIN ) {
 					if ( !__xrtTlsClientWait(pSession, false) ) {
@@ -197282,6 +198439,20 @@ xtlsidentity* __xrtTlsIdentityNew(
 		);
 		return NULL;
 	}
+	#if defined(XRT_FEATURE_TLS_CLIENT_AUTH) && defined(XRT_FEATURE_TLS_CLIENT_RESUME)
+		/* Never reuse a binding after address reuse or counter exhaustion.
+		 * A ticket holds only this number, never the key or external context. */
+		static xatomic64 last = XRT_ATOMIC64_INIT(0);
+		uint64 id = xrtAtomic64Load(&last, XMEMORY_RELAXED);
+		do {
+			if (id == UINT64_MAX) {
+				xrtFree(pIdentity);
+				(void)__xrtTlsIdentityError(XERR_RANGE, "create-tls-identity", "TLS identity IDs exhausted");
+				return NULL;
+			}
+		} while (!xrtAtomic64CompareExchange(&last, &id, id + 1u, XMEMORY_RELAXED, XMEMORY_RELAXED));
+		pIdentity->LocalId = id + 1u;
+	#endif
 	pIdentity->RefCount = 1;
 	pIdentity->AllocationSize = iSize;
 	pIdentity->CertificateCount = iCertificateCount;
@@ -219531,6 +220702,9 @@ struct xtlsresume {
 	size_t AllocationSize;
 	#if defined(XRT_FEATURE_TLS_CLIENT_RESUME)
 		struct xtlsclientpeer* Peer;
+		#if defined(XRT_FEATURE_TLS_CLIENT_AUTH)
+			uint64 LocalId;
+		#endif
 	#endif
 };
 
@@ -219860,7 +221034,7 @@ bool __xrtTlsResumePeerAttach(xtlsresume* pResume, struct xtlsclientpeer* pPeer)
 
 
 /* 复制只读信息结构，内部视图仍借用恢复对象。 */
-XRT_API bool xrtTlsResumeInfo(
+bool __xrtTlsResumeInfo(
 	const xtlsresume* pResume,
 	xtlsresumeinfo* pInfo
 )
@@ -219876,6 +221050,28 @@ XRT_API bool xrtTlsResumeInfo(
 }
 
 
+
+#if defined(XRT_FEATURE_TLS_CLIENT_RESUME) && defined(XRT_FEATURE_TLS_CLIENT_AUTH)
+uint64 __xrtTlsResumeLocalId(const xtlsresume* pResume)
+{
+	return pResume->LocalId;
+}
+
+/* Called only on a fresh, unpublished client ticket. */
+void __xrtTlsResumeBindLocal(xtlsresume* pResume, uint64 iLocalId)
+{
+	pResume->LocalId = iLocalId;
+}
+#endif
+
+XRT_API bool xrtTlsResumeInfo(const xtlsresume* pResume, xtlsresumeinfo* pInfo)
+{
+	if (!__xrtTlsResumeInfo(pResume, pInfo)) return false;
+	#if defined(XRT_FEATURE_TLS_CLIENT_RESUME) && defined(XRT_FEATURE_TLS_CLIENT_AUTH)
+		if (pResume->LocalId) pInfo->Secret = (xbytesview){ NULL, 0 };
+	#endif
+	return true;
+}
 
 /* 票据只在签发时刻到过期时刻之间有效，时钟回退时安全失效。 */
 XRT_API bool xrtTlsResumeValidAt(
@@ -220046,8 +221242,8 @@ XRT_API bool xrtTlsClientPsks(
 	xtlspskcursor Cursor;
 	size_t iIdentities;
 	size_t iBinders;
-	size_t iIdentityCount;
-	size_t iBinderCount;
+	size_t iIdentityCount = 0;
+	size_t iBinderCount = 0;
 
 	if ( !__xrtTlsViewValid(Data) || (pCursor == NULL) ) {
 		__xrtTlsError(
@@ -220205,6 +221401,8 @@ XRT_API bool xrtTlsServerPsk(xbytesview Data, uint16* pSelected)
 /* ========================================================================== */
 
 #if defined(XRT_FEATURE_TLS_CLIENT_RESUME)
+#if defined(XRT_FEATURE_TLS_CLIENT_AUTH)
+#endif
 
 
 
@@ -220271,7 +221469,7 @@ bool __xrtTlsClientResumeBinder(
 
 	memset(Binder, 0, sizeof(Binder));
 	if ( (pState == NULL) || (pState->OfferResume == NULL) ||
-		!xrtTlsResumeInfo(pState->OfferResume, &Resume) ) {
+		!__xrtTlsResumeInfo(pState->OfferResume, &Resume) ) {
 		(void)__xrtTlsClientError(
 			XERR_STATE, XTLS_ERROR_STATE, "write-tls-client-binder",
 			"TLS client resume state is not initialized"
@@ -220463,7 +221661,12 @@ bool __xrtTlsClientResumePublish(
 	) ) {
 		return false;
 	}
-	if ( pState->ResumeLimit == 0 ) {
+	/* A delayed proof cannot retroactively authenticate an earlier ticket. */
+	if ( pState->ResumeLimit == 0
+		#if defined(XRT_FEATURE_TLS_CLIENT_AUTH)
+			|| (pState->Auth && !pState->Resumed && !pState->Auth->Queued)
+		#endif
+	) {
 		pState->ResumeDropped++;
 		return true;
 	}
@@ -220498,7 +221701,7 @@ bool __xrtTlsClientResumePublish(
 	};
 	Config.Protocol = pSession->Protocol;
 	if ( pState->Resumed ) {
-		if ( !xrtTlsResumeInfo(pState->OfferResume, &Previous) ) {
+		if ( !__xrtTlsResumeInfo(pState->OfferResume, &Previous) ) {
 			xrtSecureZero(Secret, sizeof(Secret));
 			return false;
 		}
@@ -220525,6 +221728,9 @@ bool __xrtTlsClientResumePublish(
 		xrtTlsResumeRelease(pResume);
 		return false;
 	}
+	#if defined(XRT_FEATURE_TLS_CLIENT_AUTH)
+		if (pState->Auth) __xrtTlsResumeBindLocal(pResume, pState->Auth->Identity->LocalId);
+	#endif
 	__xrtTlsClientResumeQueue(pState, pResume);
 	return true;
 }
@@ -220562,6 +221768,13 @@ XRT_API xtlsresume* xrtTlsResumeWithPeerCertificatesV1(
 			"copy-tls-resume-peer", "TLS resume, nonempty chain and limits are required");
 		return NULL;
 	}
+	#if defined(XRT_FEATURE_TLS_CLIENT_AUTH)
+		if (__xrtTlsResumeLocalId(pResume)) {
+			(void)__xrtTlsClientError(XERR_PERMISSION, XTLS_ERROR_RESUME,
+				"copy-tls-resume-peer", "Cannot replace the peer of an identity-bound ticket");
+			return NULL;
+		}
+	#endif
 	if (iCount > SIZE_MAX / sizeof(xx509cert) ||
 		(pLimits->MaxPeerCertificates && iCount > pLimits->MaxPeerCertificates)) {
 		(void)__xrtTlsClientError(XERR_RANGE, XTLS_ERROR_LIMIT,
@@ -262275,6 +263488,9 @@ bool __xrtTlsClientAuthTranscriptAppend12(xtlsclientstate* pState, xbytesview Me
 bool __xrtTlsClientAuthRequire(const xtlsclientstate* pState)
 {
 	return !pState->Auth || !pState->Auth->Config.RequireCertificate ||
+		#if defined(XRT_FEATURE_TLS_CLIENT_RESUME)
+			pState->Resumed ||
+		#endif
 		(pState->CertificateRequested && pState->Auth->Selected) ||
 		__xrtTlsClientAuthError(XERR_PERMISSION, "TLS server did not request a compatible local certificate");
 }
@@ -262323,7 +263539,14 @@ static bool __xrtTlsClientAuthLeafUsage(const xx509cert* leaf)
 XRT_API xtlssession* xrtTlsClientCreateAuthV1(const xtlsclientconfig* pSession,
 	const xtlsclientauthconfigv1* pAuth, xnetbufpool* pPool)
 {
-	if (!pAuth || pAuth->Size != sizeof(*pAuth) || !pAuth->Identity ||
+	return xrtTlsClientCreateAuthV2(pSession, pAuth, 0, pPool);
+}
+
+XRT_API xtlssession* xrtTlsClientCreateAuthV2(const xtlsclientconfig* pSession,
+	const xtlsclientauthconfigv1* pAuth, uint32 iFlags, xnetbufpool* pPool)
+{
+	if ((iFlags & ~(XTLS_CLIENT_AUTH_RESUME | XTLS_CLIENT_AUTH_POST_HANDSHAKE)) ||
+		!pAuth || pAuth->Size != sizeof(*pAuth) || !pAuth->Identity ||
 		!pAuth->MaxCertificates || pAuth->MaxCertificates > XTLS_CLIENT_AUTH_CERTIFICATES_MAX ||
 		!pAuth->MaxCertificateBytes || pAuth->MaxCertificateBytes > XTLS_CLIENT_AUTH_BYTES_MAX ||
 		!pAuth->MaxTranscriptBytes || pAuth->MaxTranscriptBytes > XTLS_CLIENT_AUTH_BYTES_MAX) {
@@ -262332,13 +263555,23 @@ XRT_API xtlssession* xrtTlsClientCreateAuthV1(const xtlsclientconfig* pSession,
 	}
 	xtlsclientconfig config;
 	if (pSession) config = *pSession; else xrtTlsClientConfigInit(&config);
-	if (config.Resume || config.ResumeOnly) {
-		(void)__xrtTlsClientAuthError(XERR_UNSUPPORTED, "TLS client auth requires a full certificate handshake");
-		return NULL;
+	uint64 localId = 0;
+	if (iFlags & XTLS_CLIENT_AUTH_RESUME) {
+		#if defined(XRT_FEATURE_TLS_CLIENT_RESUME)
+			localId = pAuth->Identity->LocalId;
+		#else
+			(void)__xrtTlsClientAuthError(XERR_UNSUPPORTED, "TLS client resumption is not enabled");
+			return NULL;
+		#endif
+	} else {
+		if (config.Resume || config.ResumeOnly) {
+			(void)__xrtTlsClientAuthError(XERR_UNSUPPORTED, "TLS client auth requires a full certificate handshake");
+			return NULL;
+		}
+		config.ResumeLimit = 0;
 	}
-	/* Do not publish credentials which lose their local-identity binding. */
-	config.ResumeLimit = 0;
-	xtlssession* session = xrtTlsClientCreate(&config, pPool);
+	xtlssession* session = __xrtTlsClientCreate(&config, pPool, localId,
+		(iFlags & XTLS_CLIENT_AUTH_POST_HANDSHAKE) != 0);
 	if (!session) return NULL;
 	xtlsclientstate* state = (xtlsclientstate*)__xrtTlsSessionRoleData(session);
 	size_t count = xrtTlsIdentityCertificateCount(pAuth->Identity);
@@ -262348,6 +263581,7 @@ XRT_API xtlssession* xrtTlsClientCreateAuthV1(const xtlsclientconfig* pSession,
 	}
 	size_t size = sizeof(xtlsclientauthstate) + count *
 		(sizeof(xtlscertificateentry) + sizeof(xtlsclientauthcertificate));
+	if (state->PostHandshakeAuth) size += sizeof(xtlsclientpostauth);
 	state->Auth = (xtlsclientauthstate*)xrtCalloc(1, size);
 	if (!state->Auth) {
 		(void)__xrtTlsClientCause("tls-client-auth", "TLS client authentication state allocation failed");
@@ -262358,7 +263592,8 @@ XRT_API xtlssession* xrtTlsClientCreateAuthV1(const xtlsclientconfig* pSession,
 	auth->Identity = xrtTlsIdentityRetain(pAuth->Identity);
 	if (!auth->Identity) goto failed;
 	auth->Config.Identity = auth->Identity;
-	auth->Entries = (xtlscertificateentry*)(auth + 1);
+	if (state->PostHandshakeAuth) auth->Post = (xtlsclientpostauth*)(auth + 1);
+	auth->Entries = auth->Post ? (xtlscertificateentry*)(auth->Post + 1) : (xtlscertificateentry*)(auth + 1);
 	auth->Certificates = (xtlsclientauthcertificate*)(auth->Entries + count);
 	auth->CertificateCount = count;
 	size_t bytes = 0;
@@ -262452,7 +263687,13 @@ failed:
 XRT_API bool xrtTlsClientCertificateQueuedV1(const xtlssession* pSession)
 {
 	const xtlsclientauthstate* auth = __xrtTlsClientAuthStateOf(pSession);
-	return auth && auth->Queued;
+	return auth && (auth->Queued || (auth->Post && auth->Post->Proof));
+}
+
+XRT_API size_t xrtTlsClientPostAuthCountV2(const xtlssession* pSession)
+{
+	const xtlsclientauthstate* auth = __xrtTlsClientAuthStateOf(pSession);
+	return auth && auth->Post ? auth->Post->Count : 0;
 }
 
 size_t __xrtTlsClientAuthCertificateSize(const xtlsclientstate* pState)
@@ -262463,14 +263704,15 @@ size_t __xrtTlsClientAuthCertificateSize(const xtlsclientstate* pState)
 	return pState->Version == XTLS_VERSION_13 ? pState->Auth->Certificate13 : pState->Auth->Certificate12;
 }
 
-bool __xrtTlsClientAuthCertificateEncode(const xtlsclientstate* pState, void* pOutput, size_t iCapacity)
+bool __xrtTlsClientAuthCertificateEncode(const xtlsclientstate* pState, xbytesview Context,
+	void* pOutput, size_t iCapacity)
 {
 	const xtlsclientauthstate* auth = pState->Auth;
 	bool selected = auth && auth->Selected;
-	size_t size = __xrtTlsClientAuthCertificateSize(pState);
+	size_t size = Context.Size ? Context.Size + (selected ? auth->Certificate13 :
+		XTLS_CLIENT_EMPTY_CERTIFICATE13_SIZE) : __xrtTlsClientAuthCertificateSize(pState);
 	if (!size) return true;
-	xbytesview empty = { NULL, 0 };
-	return iCapacity >= size && xrtTlsCertificateEncode(pState->Version, empty,
+	return iCapacity >= size && xrtTlsCertificateEncode(pState->Version, Context,
 		selected ? auth->Entries : NULL, selected ? auth->CertificateCount : 0,
 		(bytes)pOutput + XTLS_HANDSHAKE_HEADER_SIZE, size - XTLS_HANDSHAKE_HEADER_SIZE) &&
 		xrtTlsHandshakeEncode(XTLS_HANDSHAKE_CERTIFICATE,
@@ -262545,8 +263787,9 @@ xtlsresult __xrtTlsClientAuthQueue13(xtlssession* pSession, xbytesview Plain)
 		offset += chunk;
 		written += record;
 	}
-	__xrtTlsRecordKeyClear(&key);
 	xtlsresult result = __xrtTlsSessionSendTake(pSession, wire, written);
+	if (result == XTLS_OK) pSession->WriteKey.Sequence = key.Sequence;
+	__xrtTlsRecordKeyClear(&key);
 	if (result != XTLS_OK) {
 		xrtSecureZero(wire, size);
 		xrtFree(wire);
@@ -262861,7 +264104,7 @@ xtlsresult __xrtTlsClientAuth12Flight(xtlssession* pSession, xtlsclientstate* pS
 		goto cleanup;
 	}
 	size_t certificate = __xrtTlsClientAuthCertificateSize(pState);
-	if (!__xrtTlsClientAuthCertificateEncode(pState, plain, capacity)) goto cleanup;
+	if (!__xrtTlsClientAuthCertificateEncode(pState, (xbytesview){ NULL, 0 }, plain, capacity)) goto cleanup;
 	size_t exchange_body = xrtTls12ClientKeyExchangeSize((xbytesview) { pState->PublicKey, pState->PublicKeySize });
 	size_t exchange = xrtTlsHandshakeSize(exchange_body);
 	if (!xrtTls12ClientKeyExchangeEncode((xbytesview) { pState->PublicKey, pState->PublicKeySize },
@@ -281813,13 +283056,11 @@ XRT_API xwaitresult __xrtSemWaitUntil(xsem* pSem, double iDeadline)
 				} else {
 					struct timespec tDeadline;
 
-					if ( __xrtWaitExpired(iDeadline) ) {
+					xwaitresult Status = __xrtWaitPosixDeadline(iDeadline,
+						pImpl->Monotonic, &tDeadline, __xrtSyncSetSystemError);
+					if ( Status != XWAIT_OK ) {
 						(void)pthread_mutex_unlock(&pImpl->Lock);
-						return XWAIT_TIMEOUT;
-					}
-					if ( !__xrtSyncDeadlineTime(iDeadline, pImpl->Monotonic, &tDeadline) ) {
-						(void)pthread_mutex_unlock(&pImpl->Lock);
-						return XWAIT_ERROR;
+						return Status;
 					}
 					iResult = pthread_cond_timedwait(
 						&pImpl->Condition,
@@ -284476,8 +285717,14 @@ XRT_API bool xrtTimeParseAny(xstrview Text, xtime* pTime)
 	#define _GNU_SOURCE
 #endif
 
-#if !defined(_WIN32) && !defined(_WIN64) && !defined(_POSIX_C_SOURCE)
-	#define _POSIX_C_SOURCE 200809L
+#if !defined(_WIN32) && !defined(_WIN64)
+	#if !defined(_POSIX_C_SOURCE)
+		#define _POSIX_C_SOURCE 200809L
+	#endif
+	/* 与 file.c 一致，在系统头之前选择大文件 ABI。 */
+	#if !defined(_FILE_OFFSET_BITS)
+		#define _FILE_OFFSET_BITS 64
+	#endif
 #endif
 
 
@@ -284533,6 +285780,28 @@ static void __xrtFileLockBusy(cstr sOperation, int iCode)
 
 
 #if !defined(_WIN32) && !defined(_WIN64)
+/* 公共范围检查已防止求和溢出；这里防止窄 off_t 截断。 */
+static bool __xrtFileLockPosixRange(struct flock* pLock,
+	uint64 iOffset, uint64 iSize)
+{
+	/* 长度为零保留 fcntl 的从起点到 EOF 语义。 */
+	uint64 iLast = (iSize == 0u) ? iOffset : iOffset + (iSize - 1u);
+	off_t iNativeLast = (off_t)iLast;
+
+	pLock->l_start = (off_t)iOffset;
+	pLock->l_len = (off_t)iSize;
+	if ( (pLock->l_start < 0) || ((uint64)pLock->l_start != iOffset) ||
+		 (pLock->l_len < 0) || ((uint64)pLock->l_len != iSize) ||
+		 (iNativeLast < 0) || ((uint64)iNativeLast != iLast) ) {
+		__xrtFileError(XERR_RANGE, XFILE_ERROR_LOCK, "lock-range",
+			"the file lock range exceeds the native file offset range");
+		return false;
+	}
+	return true;
+}
+
+
+
 static bool __xrtFileLockPosix(intptr_t hFile, xfilelock Mode,
 	uint64 iOffset, uint64 iSize, int iCommand, bool bWait)
 {
@@ -284542,8 +285811,9 @@ static bool __xrtFileLockPosix(intptr_t hFile, xfilelock Mode,
 	memset(&Lock, 0, sizeof(Lock));
 	Lock.l_type = (Mode == XFILE_LOCK_SHARED) ? F_RDLCK : F_WRLCK;
 	Lock.l_whence = SEEK_SET;
-	Lock.l_start = (off_t)iOffset;
-	Lock.l_len = (off_t)iSize;
+	if ( !__xrtFileLockPosixRange(&Lock, iOffset, iSize) ) {
+		return false;
+	}
 	do {
 		iResult = fcntl((int)hFile, iCommand, &Lock);
 	} while ( bWait && (iResult != 0) && (errno == EINTR) );
@@ -284664,8 +285934,9 @@ XRT_API bool xrtFileUnlockRange(xfile File,
 			memset(&Lock, 0, sizeof(Lock));
 			Lock.l_type = F_UNLCK;
 			Lock.l_whence = SEEK_SET;
-			Lock.l_start = (off_t)iOffset;
-			Lock.l_len = (off_t)iSize;
+			if ( !__xrtFileLockPosixRange(&Lock, iOffset, iSize) ) {
+				return false;
+			}
 			do {
 				iResult = fcntl((int)hFile, F_SETLK, &Lock);
 			} while ( (iResult != 0) && (errno == EINTR) );
@@ -284731,8 +286002,14 @@ XRT_API bool xrtFileTryLockExclusiveUntilClose(xfile File)
 /* ========================================================================== */
 
 #if defined(XRT_FEATURE_FILE_MAP)
-#if !defined(_WIN32) && !defined(_WIN64) && !defined(_POSIX_C_SOURCE)
-	#define _POSIX_C_SOURCE 200809L
+#if !defined(_WIN32) && !defined(_WIN64)
+	#if !defined(_POSIX_C_SOURCE)
+		#define _POSIX_C_SOURCE 200809L
+	#endif
+	/* 与 file.c 一致，在系统头之前选择大文件 ABI。 */
+	#if !defined(_FILE_OFFSET_BITS)
+		#define _FILE_OFFSET_BITS 64
+	#endif
 #endif
 
 
@@ -284916,6 +286193,7 @@ XRT_API xfilemap xrtFileMap(xfile File, uint64 iOffset,
 		{
 			long iPageSize = sysconf(_SC_PAGE_SIZE);
 			uint64 iAligned;
+			off_t iNativeOffset;
 			int iProtect = PROT_READ;
 			int iMapFlags = ((iFlags & XFILE_MAP_WRITE) != 0u) ?
 				MAP_SHARED : MAP_PRIVATE;
@@ -284929,6 +286207,13 @@ XRT_API xfilemap xrtFileMap(xfile File, uint64 iOffset,
 				return NULL;
 			}
 			iAligned = iOffset - (iOffset % (uint64)iPageSize);
+			iNativeOffset = (off_t)iAligned;
+			if ( (iNativeOffset < 0) || ((uint64)iNativeOffset != iAligned) ) {
+				xrtFree(Map);
+				__xrtFileError(XERR_RANGE, XFILE_ERROR_MAP, "map-range",
+					"the mapping offset exceeds the native file offset range");
+				return NULL;
+			}
 			Map->Delta = (size_t)(iOffset - iAligned);
 			if ( iSize > (SIZE_MAX - Map->Delta) ) {
 				xrtFree(Map);
@@ -284941,7 +286226,7 @@ XRT_API xfilemap xrtFileMap(xfile File, uint64 iOffset,
 				iProtect |= PROT_WRITE;
 			}
 			Map->Base = mmap(NULL, Map->MappedSize,
-				iProtect, iMapFlags, (int)hFile, (off_t)iAligned);
+				iProtect, iMapFlags, (int)hFile, iNativeOffset);
 			if ( Map->Base == MAP_FAILED ) {
 				int iCode = errno;
 
@@ -301891,7 +303176,7 @@ XRT_API xwriter* xrtWriterOpenAppend(cstr sPath)
 struct xlinereader {
 	xreader* Reader;
 	xbuffer Buffer;
-	size_t Offset;
+	size_t Offset; /* 未消费区间为 [Offset, Buffer.Size)。 */
 	size_t MaxLine;
 	bool Own;
 	bool SourceEnd;
@@ -301961,31 +303246,6 @@ static xlinereader* __xrtLineReaderCreate(
 
 
 
-/* 下一次迭代开始时丢弃上一条借用视图之前的字节。 */
-static void __xrtLineReaderCompact(xlinereader* pLines)
-{
-	size_t iRemain;
-
-	if ( pLines->Offset == 0u ) {
-		return;
-	}
-	if ( pLines->Offset >= pLines->Buffer.Size ) {
-		xrtBufferClear(&pLines->Buffer);
-		pLines->Offset = 0u;
-		return;
-	}
-	iRemain = pLines->Buffer.Size - pLines->Offset;
-	memmove(
-		pLines->Buffer.Data,
-		pLines->Buffer.Data + pLines->Offset,
-		iRemain
-	);
-	pLines->Buffer.Size = iRemain;
-	pLines->Offset = 0u;
-}
-
-
-
 /* 设置超限错误并把不可恢复的流式迭代标记为失败。 */
 static xlinenext __xrtLineReaderLimit(xlinereader* pLines)
 {
@@ -302008,17 +303268,17 @@ static xlinenext __xrtLineReaderPublishLf(
 	xlineview* pLine
 )
 {
-	size_t iSize = iLf;
+	size_t iSize = iLf - pLines->Offset;
 	xlineend End = XLINE_END_LF;
 
-	if ( (iSize != 0u) && (pLines->Buffer.Data[iSize - 1u] == '\r') ) {
+	if ( (iSize != 0u) && (pLines->Buffer.Data[iLf - 1u] == '\r') ) {
 		iSize--;
 		End = XLINE_END_CRLF;
 	}
 	if ( iSize > pLines->MaxLine ) {
 		return __xrtLineReaderLimit(pLines);
 	}
-	pLine->Text.Data = (cstr)pLines->Buffer.Data;
+	pLine->Text.Data = (cstr)(pLines->Buffer.Data + pLines->Offset);
 	pLine->Text.Size = iSize;
 	pLine->End = End;
 	pLines->Offset = iLf + 1u;
@@ -302080,7 +303340,8 @@ XRT_API xlinenext xrtLineReaderNext(
 )
 {
 	const void* pFound;
-	size_t iCapacity;
+	size_t iRemain;
+	size_t iScan;
 	size_t iRead;
 	size_t iRequest;
 
@@ -302091,51 +303352,63 @@ XRT_API xlinenext xrtLineReaderNext(
 		__xrtErrorSetInvalidState();
 		return XLINE_NEXT_ERROR;
 	}
-	__xrtLineReaderCompact(pLines);
+	if ( pLines->Offset == pLines->Buffer.Size ) {
+		pLines->Buffer.Size = 0u;
+		pLines->Offset = 0u;
+	}
+	iScan = pLines->Offset;
 
 	for ( ;; ) {
-		/* 优先从已经缓冲的字节发布完整行。 */
-		pFound = pLines->Buffer.Size != 0u ?
-			memchr(pLines->Buffer.Data, '\n', pLines->Buffer.Size) : NULL;
+		/* 优先扫描缓冲数据；补读后跳过已经检查过的前缀。 */
+		pFound = iScan < pLines->Buffer.Size ?
+			memchr(pLines->Buffer.Data + iScan, '\n',
+				pLines->Buffer.Size - iScan) : NULL;
 		if ( pFound != NULL ) {
 			return __xrtLineReaderPublishLf(
 				pLines,
-				(size_t)((cbytes)pFound - pLines->Buffer.Data),
+				iScan + (size_t)((cbytes)pFound - (pLines->Buffer.Data + iScan)),
 				pLine
 			);
 		}
 
+		iRemain = pLines->Buffer.Size - pLines->Offset;
 		/* 输入结束时，剩余字节构成唯一一条无终止符末行。 */
 		if ( pLines->SourceEnd ) {
-			if ( pLines->Buffer.Size == 0u ) {
+			if ( iRemain == 0u ) {
 				return XLINE_NEXT_END;
 			}
-			if ( pLines->Buffer.Size > pLines->MaxLine ) {
+			if ( iRemain > pLines->MaxLine ) {
 				return __xrtLineReaderLimit(pLines);
 			}
-			pLine->Text.Data = (cstr)pLines->Buffer.Data;
-			pLine->Text.Size = pLines->Buffer.Size;
+			pLine->Text.Data = (cstr)(pLines->Buffer.Data + pLines->Offset);
+			pLine->Text.Size = iRemain;
 			pLine->End = XLINE_END_NONE;
 			pLines->Offset = pLines->Buffer.Size;
 			return XLINE_NEXT_LINE;
 		}
 
 		/* 只有内容上限后的单个 CR 仍可能与下一字节组成合法 CRLF。 */
-		if ( (pLines->Buffer.Size > pLines->MaxLine) &&
-			 ((pLines->Buffer.Size != (pLines->MaxLine + 1u)) ||
+		if ( (iRemain > pLines->MaxLine) &&
+			 ((iRemain != (pLines->MaxLine + 1u)) ||
 			  (pLines->Buffer.Data[pLines->Buffer.Size - 1u] != '\r')) ) {
 			return __xrtLineReaderLimit(pLines);
 		}
 
-		/* 扩容成功后再消费底层输入，避免 OOM 丢失尚未缓冲的字节。 */
-		iCapacity = pLines->MaxLine + 2u;
-		iRequest = iCapacity - pLines->Buffer.Size;
+		/* 此处至多剩余 MaxLine+1 字节，按未消费长度限制补读。 */
+		iRequest = pLines->MaxLine + 2u - iRemain;
 		if ( iRequest > XRT_IO_LINE_READ_CHUNK ) {
 			iRequest = XRT_IO_LINE_READ_CHUNK;
 		}
-		if ( iRequest == 0u ) {
-			return __xrtLineReaderLimit(pLines);
+		/* 仅在补读且尾部空间不足时回收已消费的前缀。 */
+		if ( (pLines->Offset != 0u) &&
+			 (iRequest > (pLines->Buffer.Capacity - pLines->Buffer.Size)) ) {
+			memmove(pLines->Buffer.Data,
+				pLines->Buffer.Data + pLines->Offset, iRemain);
+			pLines->Buffer.Size = iRemain;
+			pLines->Offset = 0u;
 		}
+		iScan = pLines->Buffer.Size;
+		/* 扩容成功后再消费底层输入，避免 OOM 丢失尚未缓冲的字节。 */
 		if ( !xrtBufferReserve(
 			&pLines->Buffer,
 			pLines->Buffer.Size + iRequest
@@ -303447,14 +304720,14 @@ XRT_API bool xrtJsonQuoteWrite(
 /* source: src/data/text_value_read.c */
 /* ========================================================================== */
 
-#if defined(XRT_FEATURE_JSON_READ) || \
-	defined(XRT_FEATURE_XLON_READ)
+#if defined(XRT_FEATURE_JSON_SCAN) || \
+	defined(XRT_FEATURE_XLON_SCAN)
 
 #include <math.h>
 
 
 
-#if defined(XRT_FEATURE_JSON_READ) || defined(XRT_FEATURE_XLON_READ)
+#if defined(XRT_FEATURE_JSON_SCAN) || defined(XRT_FEATURE_XLON_SCAN)
 
 /* 单次解析持有显式长度游标、资源预算和两个互不覆盖的反转义缓冲。 */
 typedef struct xtextvalueparser {
@@ -304890,26 +306163,20 @@ xtextvaluevisitresult __xrtTextValueRead(
 /* source: src/data/json_read.c */
 /* ========================================================================== */
 
+#if defined(XRT_FEATURE_JSON_SCAN)
+
+
+
+#if defined(XRT_FEATURE_JSON_SCAN)
+
 #if defined(XRT_FEATURE_JSON_READ)
-
-
-
-#if defined(XRT_FEATURE_JSON_READ)
-
-/* DOM 栈帧借用已挂入父容器的值，只拥有 KEEP 策略丢弃的临时子树。 */
-typedef struct xjsondomframe {
-	xvalue* Value;
-	bool Owned;
-} xjsondomframe;
-
-
-
 /* DOM 构建器使用固定深度栈，避免每层重复分配。 */
 typedef struct xjsondombuilder {
 	xjsonreadconfig Config;
 	xvalue* Root;
-	xjsondomframe Frames[XRT_VALUE_DEPTH_MAX];
+	xtextdomstack Stack;
 } xjsondombuilder;
+#endif
 
 
 
@@ -305037,28 +306304,16 @@ static xtextvaluereadconfig __xrtJsonReadTextConfig(
 
 
 
-/* 返回 DOM 事件应挂入的父容器。 */
-static xvalue* __xrtJsonDomParent(
-	xjsondombuilder* pBuilder,
-	const xtextvalueevent* pEvent
-)
-{
-	if ( pEvent->Depth == 0 ) {
-		return NULL;
-	}
-	return pBuilder->Frames[pEvent->Depth - 1u].Value;
-}
-
-
-
-/* 把新值挂入根、数组或对象，并报告重复键 KEEP 丢弃。 */
+#if defined(XRT_FEATURE_JSON_READ)
+/* 返回 0 时根或父容器接管新值，调用者只借用它填充子树。
+ * KEEP 返回 1，错误返回 -1，这两种情况都由调用者保留所有权。 */
 static int __xrtJsonDomAttach(
 	xjsondombuilder* pBuilder,
 	const xtextvalueevent* pEvent,
 	xvalue* pValue
 )
 {
-	xvalue* pParent = __xrtJsonDomParent(pBuilder, pEvent);
+	xvalue* pParent = __xrtTextDomParent(&pBuilder->Stack, pEvent->Depth);
 	xvaluetype Type;
 	xjsonlocation Location = __xrtJsonLocation(&pEvent->Location);
 
@@ -305090,7 +306345,7 @@ static int __xrtJsonDomAttach(
 	if ( Type == XVALUE_ARRAY ) {
 		if (
 			(pEvent->Key.Type != XVALUE_KEY_INDEX) ||
-			!xrtValueArrayAppend(pParent, pValue)
+			!xrtValueArrayAppendTake(pParent, &pValue)
 		) {
 			if ( pEvent->Key.Type != XVALUE_KEY_INDEX ) {
 				__xrtJsonError(
@@ -305125,22 +306380,24 @@ static int __xrtJsonDomAttach(
 		);
 		return -1;
 	}
-	if ( xrtValueObjectHas(pParent, pEvent->Key.String) ) {
-		if ( pBuilder->Config.Duplicate == XJSON_DUPLICATE_REJECT ) {
-			__xrtJsonError(
-				XERR_EXISTS,
-				XJSON_ERROR_DUPLICATE,
-				"read",
-				"duplicate JSON object name",
-				&Location
-			);
-			return -1;
-		}
-		if ( pBuilder->Config.Duplicate == XJSON_DUPLICATE_KEEP ) {
-			return 1;
-		}
+	int iResult = __xrtValueObjectInsertParsed(pParent, pEvent->Key.String, pValue);
+	if ( iResult <= 0 ) {
+		return iResult;
 	}
-	return xrtValueObjectSet(pParent, pEvent->Key.String, pValue) ? 0 : -1;
+	if ( pBuilder->Config.Duplicate == XJSON_DUPLICATE_REJECT ) {
+		__xrtJsonError(
+			XERR_EXISTS,
+			XJSON_ERROR_DUPLICATE,
+			"read",
+			"duplicate JSON object name",
+			&Location
+		);
+		return -1;
+	}
+	if ( pBuilder->Config.Duplicate == XJSON_DUPLICATE_KEEP ) {
+		return 1;
+	}
+	return xrtValueObjectSetTake(pParent, pEvent->Key.String, &pValue) ? 0 : -1;
 }
 
 
@@ -305183,9 +306440,7 @@ static xtextvaluevisitaction __xrtJsonDomVisit(
 		(pEvent->Type == XTEXT_VALUE_EVENT_ARRAY_END) ||
 		(pEvent->Type == XTEXT_VALUE_EVENT_OBJECT_END)
 	) {
-		xjsondomframe* pFrame = &pBuilder->Frames[pEvent->Depth];
-
-		if ( pFrame->Value == NULL ) {
+		if ( !__xrtTextDomPop(&pBuilder->Stack, pEvent->Depth) ) {
 			xjsonlocation Location = __xrtJsonLocation(&pEvent->Location);
 
 			__xrtJsonError(
@@ -305197,10 +306452,6 @@ static xtextvaluevisitaction __xrtJsonDomVisit(
 			);
 			return XTEXT_VALUE_VISIT_FAIL;
 		}
-		if ( pFrame->Owned ) {
-			xrtValueRelease(pFrame->Value);
-		}
-		memset(pFrame, 0, sizeof(*pFrame));
 		return XTEXT_VALUE_VISIT_NEXT;
 	}
 	if ( pEvent->Type == XTEXT_VALUE_EVENT_ARRAY_BEGIN ) {
@@ -305222,15 +306473,7 @@ static xtextvaluevisitaction __xrtJsonDomVisit(
 		(pEvent->Type == XTEXT_VALUE_EVENT_ARRAY_BEGIN) ||
 		(pEvent->Type == XTEXT_VALUE_EVENT_OBJECT_BEGIN)
 	) {
-		xjsondomframe* pFrame = &pBuilder->Frames[pEvent->Depth];
-
-		pFrame->Value = pValue;
-		pFrame->Owned = iAttach > 0;
-		if ( (pEvent->Depth > 0) && (iAttach == 0) ) {
-			xrtValueRelease(pValue);
-		}
-	} else if ( pEvent->Depth > 0 ) {
-		xrtValueRelease(pValue);
+		__xrtTextDomPush(&pBuilder->Stack, pValue, iAttach > 0);
 	} else if ( iAttach > 0 ) {
 		xrtValueRelease(pValue);
 	}
@@ -305239,17 +306482,7 @@ static xtextvaluevisitaction __xrtJsonDomVisit(
 
 
 
-/* 释放失败解析留下的根和栈独立所有权。 */
-static void __xrtJsonDomCleanup(xjsondombuilder* pBuilder)
-{
-	for ( size_t i = 0; i < XRT_VALUE_DEPTH_MAX; i++ ) {
-		if ( pBuilder->Frames[i].Owned ) {
-			xrtValueRelease(pBuilder->Frames[i].Value);
-		}
-	}
-	xrtValueRelease(pBuilder->Root);
-	pBuilder->Root = NULL;
-}
+#endif
 
 
 
@@ -305386,12 +306619,12 @@ XRT_API void xrtJsonReadConfigInit(xjsonreadconfig* pConfig)
 
 
 
+#if defined(XRT_FEATURE_JSON_READ)
 /* 使用高级配置解析完整 JSON 文本。 */
 xvalue* __xrtJsonReadBudget(
 	xstrview Text,
 	const xjsonreadconfig* pConfig,
-	xtextvaluebudget* pBudget,
-	bool bValidate
+	xtextvaluebudget* pBudget
 )
 {
 	xjsondombuilder Builder;
@@ -305401,26 +306634,27 @@ xvalue* __xrtJsonReadBudget(
 	if ( !__xrtJsonReadConfigValid(pConfig) ) {
 		return NULL;
 	}
-	memset(&Builder, 0, sizeof(Builder));
+	Builder.Root = NULL;
+	Builder.Stack.Depth = 0;
 	Builder.Config = *pConfig;
 	TextConfig = __xrtJsonReadTextConfig(pConfig);
 	TextConfig.Budget = pBudget;
 	Result = __xrtTextValueRead(
 		Text,
 		&TextConfig,
-		bValidate ? NULL : __xrtJsonDomVisit,
+		__xrtJsonDomVisit,
 		&Builder,
 		__xrtJsonReadError,
 		NULL,
-		!bValidate
+		true
 	);
 	if ( Result != XTEXT_VALUE_VISIT_DONE ) {
 		xerror* pError = xrtTakeError();
-		__xrtJsonDomCleanup(&Builder);
+		__xrtTextDomCleanup(&Builder.Stack, Builder.Root);
 		xrtSetErrorTake(pError);
 		return NULL;
 	}
-	return bValidate ? xrtValueNull() : Builder.Root;
+	return Builder.Root;
 }
 
 
@@ -305428,7 +306662,7 @@ xvalue* __xrtJsonReadBudget(
 /* 使用高级配置解析完整 JSON 文本。 */
 XRT_API xvalue* xrtJsonRead(xstrview Text, const xjsonreadconfig* pConfig)
 {
-	return __xrtJsonReadBudget(Text, pConfig, NULL, false);
+	return __xrtJsonReadBudget(Text, pConfig, NULL);
 }
 
 
@@ -305441,8 +306675,21 @@ XRT_API xvalue* xrtJsonParse(xstrview Text)
 	xrtJsonReadConfigInit(&Config);
 	return xrtJsonRead(Text, &Config);
 }
+#endif
 
 
+
+#if defined(XRT_FEATURE_JSONL_SCAN)
+bool __xrtJsonValidateBudget(
+	xstrview Text, const xjsonreadconfig* pConfig, xtextvaluebudget* pBudget
+)
+{
+	xtextvaluereadconfig TextConfig = __xrtJsonReadTextConfig(pConfig);
+	TextConfig.Budget = pBudget;
+	return __xrtTextValueRead(Text, &TextConfig, NULL, NULL,
+		__xrtJsonReadError, NULL, false) == XTEXT_VALUE_VISIT_DONE;
+}
+#endif
 
 /* 使用默认严格配置验证语法，不分配字符串或 DOM。 */
 XRT_API bool xrtJsonValid(xstrview Text)
@@ -305452,15 +306699,8 @@ XRT_API bool xrtJsonValid(xstrview Text)
 
 	xrtJsonReadConfigInit(&Config);
 	TextConfig = __xrtJsonReadTextConfig(&Config);
-	return __xrtTextValueRead(
-		Text,
-		&TextConfig,
-		NULL,
-		NULL,
-		__xrtJsonReadError,
-		NULL,
-		false
-	) == XTEXT_VALUE_VISIT_DONE;
+	return __xrtTextValueRead(Text, &TextConfig, NULL, NULL,
+		__xrtJsonReadError, NULL, false) == XTEXT_VALUE_VISIT_DONE;
 }
 
 
@@ -305541,26 +306781,6 @@ typedef struct xtextvaluewriterframe {
 
 
 
-/* 共享 writer 保存输出、帧栈、资源预算和回调重入状态。 */
-struct xtextvaluewriter {
-	xtextvaluewriteconfig Config;
-	xtextvaluewriteproc Write;
-	ptr WriteData;
-	xtextvaluewriteerrorproc Error;
-	ptr ErrorData;
-	xbuffer Output;
-	xbuffer Frames;
-	size_t Written;
-	bool Memory;
-	bool RootWritten;
-	bool Finished;
-	bool Failed;
-	bool Busy;
-	bool Taken;
-};
-
-
-
 /* 建立格式层错误并关闭 writer。 */
 bool __xrtTextValueWriterFail(
 	xtextvaluewriter* pWriter,
@@ -305571,7 +306791,7 @@ bool __xrtTextValueWriterFail(
 {
 	if ( pWriter != NULL ) {
 		pWriter->Failed = true;
-		pWriter->Error(Kind, Code, sMessage, pWriter->ErrorData);
+		pWriter->Error(Kind, Code, sMessage);
 	} else {
 		__xrtErrorSetInvalidArgument();
 	}
@@ -305606,7 +306826,7 @@ static bool __xrtTextValueWriterPropagate(
 	pWriter->Failed = true;
 	xrtErrorFree(pHeld);
 	if ( !bChanged ) {
-		pWriter->Error(Kind, Code, sMessage, pWriter->ErrorData);
+		pWriter->Error(Kind, Code, sMessage);
 	}
 	return false;
 }
@@ -305708,9 +306928,18 @@ static bool __xrtTextValueWriterEmit(
 			"output exceeds configured limit"
 		);
 	}
+	/* 内部缓冲区有余量时不会分配或调用用户代码，保留原有错误即可。 */
+	if ( (pWriter->Write == NULL) && !pWriter->Failed && (pData != NULL) &&
+		 (pWriter->Output.Size <= pWriter->Output.Capacity) &&
+		 (iSize <= pWriter->Output.Capacity - pWriter->Output.Size) ) {
+		memmove(pWriter->Output.Data + pWriter->Output.Size, pData, iSize);
+		pWriter->Output.Size += iSize;
+		pWriter->Written += iSize;
+		return true;
+	}
 	pPrevious = xrtGetError();
 	pHeld = xrtErrorRef(pPrevious);
-	if ( pWriter->Memory ) {
+	if ( pWriter->Write == NULL ) {
 		bResult = xrtBufferAppend(
 			&pWriter->Output,
 			(xbytesview){ (cbytes)pData, iSize }
@@ -306486,55 +307715,20 @@ bool __xrtTextValueWriterCallbackLeave(xtextvaluewriter* pWriter)
 
 
 
-/* 创建内存或同步 sink 写入器。 */
-xtextvaluewriter* __xrtTextValueWriterCreate(
-	const xtextvaluewriteconfig* pConfig,
+/* 格式层已验证配置和 sink。空回调表示内存输出，两个空缓冲按需扩容。 */
+void __xrtTextValueWriterInit(
+	xtextvaluewriter* pWriter,
+	xtextvaluewriteconfig Config,
 	xtextvaluewriteproc pWrite,
 	ptr pWriteData,
-	bool bMemory,
-	xtextvaluewriteerrorproc pError,
-	ptr pErrorData
+	xtextvaluewriteerrorproc pError
 )
 {
-	xtextvaluewriter* pWriter;
-	uint32 iKnownFlags =
-		XTEXT_VALUE_WRITE_PRETTY |
-		XTEXT_VALUE_WRITE_ESCAPE_SLASH |
-		XTEXT_VALUE_WRITE_ESCAPE_HTML |
-		XTEXT_VALUE_WRITE_ESCAPE_NON_ASCII;
-
-	if (
-		(pConfig == NULL) || (pError == NULL) ||
-		(!bMemory && (pWrite == NULL)) ||
-		((pConfig->Flags & ~iKnownFlags) != 0) ||
-		(pConfig->MaxDepth == 0) ||
-		(pConfig->MaxDepth > XRT_VALUE_DEPTH_MAX) ||
-		(pConfig->Indent > 16u) ||
-		(pConfig->MaxOutputBytes == 0)
-	) {
-		__xrtErrorSetInvalidArgument();
-		return NULL;
-	}
-	pWriter = (xtextvaluewriter*)xrtCalloc(1, sizeof(xtextvaluewriter));
-	if ( pWriter == NULL ) {
-		return NULL;
-	}
-	pWriter->Config = *pConfig;
+	*pWriter = (xtextvaluewriter){0};
+	pWriter->Config = Config;
 	pWriter->Write = pWrite;
 	pWriter->WriteData = pWriteData;
 	pWriter->Error = pError;
-	pWriter->ErrorData = pErrorData;
-	pWriter->Memory = bMemory;
-	if (
-		!xrtBufferInit(&pWriter->Output) ||
-		!xrtBufferInit(&pWriter->Frames)
-	) {
-		xrtBufferUnit(&pWriter->Frames);
-		xrtBufferUnit(&pWriter->Output);
-		xrtFree(pWriter);
-		return NULL;
-	}
-	return pWriter;
 }
 
 
@@ -306588,7 +307782,7 @@ str __xrtTextValueWriterTake(
 		return NULL;
 	}
 	if (
-		!pWriter->Memory || !pWriter->Finished || pWriter->Failed ||
+		(pWriter->Write != NULL) || !pWriter->Finished || pWriter->Failed ||
 		pWriter->Taken || pWriter->Busy
 	) {
 		(void)__xrtTextValueWriterFail(
@@ -306619,8 +307813,8 @@ str __xrtTextValueWriterTake(
 
 
 
-/* 销毁未处于回调中的 writer。 */
-bool __xrtTextValueWriterFree(xtextvaluewriter* pWriter)
+/* 释放内部缓冲。回调期间拒绝销毁，外层仍持有整个 writer。 */
+bool __xrtTextValueWriterUnit(xtextvaluewriter* pWriter)
 {
 	if ( pWriter == NULL ) {
 		return true;
@@ -306636,7 +307830,6 @@ bool __xrtTextValueWriterFree(xtextvaluewriter* pWriter)
 	}
 	xrtBufferUnit(&pWriter->Frames);
 	xrtBufferUnit(&pWriter->Output);
-	xrtFree(pWriter);
 	return true;
 }
 
@@ -306659,9 +307852,7 @@ bool __xrtTextValueWriterFree(xtextvaluewriter* pWriter)
 /* JSON writer 只保存格式策略、用户 sink 和共享状态机。 */
 struct xjsonwriter {
 	xjsonwriteconfig Config;
-	xjsonwriteproc Write;
-	ptr UserData;
-	xtextvaluewriter* Core;
+	xtextvaluewriter Core;
 };
 
 
@@ -306670,13 +307861,11 @@ struct xjsonwriter {
 static void __xrtJsonWriteError(
 	xerrkind Kind,
 	xtextvaluewriteerror Code,
-	cstr sMessage,
-	ptr pUserData
+	cstr sMessage
 )
 {
 	xjsonerror JsonCode;
 
-	(void)pUserData;
 	if ( Code == XTEXT_VALUE_WRITE_ERROR_LIMIT ) {
 		JsonCode = XJSON_ERROR_LIMIT;
 	} else if ( Code == XTEXT_VALUE_WRITE_ERROR_STATE ) {
@@ -306687,16 +307876,6 @@ static void __xrtJsonWriteError(
 		JsonCode = XJSON_ERROR_OUTPUT;
 	}
 	__xrtJsonError(Kind, JsonCode, "write", sMessage, NULL);
-}
-
-
-
-/* 用户 sink 桥接器不改变错误所有权和回调时序。 */
-static bool __xrtJsonWriteSink(xbytesview Data, ptr pUserData)
-{
-	xjsonwriter* pWriter = (xjsonwriter*)pUserData;
-
-	return pWriter->Write(Data, pWriter->UserData);
 }
 
 
@@ -306773,17 +307952,15 @@ static xtextvaluewriteconfig __xrtJsonWriteTextConfig(
 
 
 
-/* 创建内存或 sink 模式 JSON writer。 */
-static xjsonwriter* __xrtJsonWriterCreate(
+/* 同步调用传入局部存储。只有返回给用户的增量 writer 需要分配。 */
+static xjsonwriter* __xrtJsonWriterOpen(
+	xjsonwriter* pWriter,
 	const xjsonwriteconfig* pConfig,
 	xjsonwriteproc pWrite,
 	ptr pUserData,
 	bool bMemory
 )
 {
-	xtextvaluewriteconfig TextConfig;
-	xjsonwriter* pWriter;
-
 	if ( !__xrtJsonWriteConfigValid(pConfig) ) {
 		return NULL;
 	}
@@ -306791,26 +307968,17 @@ static xjsonwriter* __xrtJsonWriterCreate(
 		__xrtErrorSetInvalidArgument();
 		return NULL;
 	}
-	pWriter = (xjsonwriter*)xrtCalloc(1, sizeof(xjsonwriter));
 	if ( pWriter == NULL ) {
-		return NULL;
+		pWriter = (xjsonwriter*)xrtMalloc(sizeof(xjsonwriter));
+		if ( pWriter == NULL ) {
+			return NULL;
+		}
 	}
 	pWriter->Config = *pConfig;
-	pWriter->Write = pWrite;
-	pWriter->UserData = pUserData;
-	TextConfig = __xrtJsonWriteTextConfig(pConfig);
-	pWriter->Core = __xrtTextValueWriterCreate(
-		&TextConfig,
-		bMemory ? NULL : __xrtJsonWriteSink,
-		pWriter,
-		bMemory,
-		__xrtJsonWriteError,
-		NULL
+	__xrtTextValueWriterInit(
+		&pWriter->Core, __xrtJsonWriteTextConfig(pConfig),
+		pWrite, pUserData, __xrtJsonWriteError
 	);
-	if ( pWriter->Core == NULL ) {
-		xrtFree(pWriter);
-		return NULL;
-	}
 	return pWriter;
 }
 
@@ -306874,13 +308042,13 @@ static bool __xrtJsonWriterSequence(
 	xvaluekey Key;
 	xvalue* pItem;
 	bool bResult = __xrtTextValueWriterBegin(
-		pWriter->Core,
+		&pWriter->Core,
 		XTEXT_VALUE_CONTAINER_ARRAY
 	);
 
 	memset(&Iterator, 0, sizeof(Iterator));
 	if ( bResult && !xrtValueIterBegin(pValue, &Iterator) ) {
-		__xrtTextValueWriterPoison(pWriter->Core);
+		__xrtTextValueWriterPoison(&pWriter->Core);
 		return false;
 	}
 	while ( bResult && ((pItem = xrtValueIterNext(&Iterator, &Key)) != NULL) ) {
@@ -306895,7 +308063,7 @@ static bool __xrtJsonWriterSequence(
 		);
 	}
 	xrtValueIterEnd(&Iterator);
-	return bResult && __xrtTextValueWriterEnd(pWriter->Core);
+	return bResult && __xrtTextValueWriterEnd(&pWriter->Core);
 }
 
 
@@ -306912,13 +308080,13 @@ static bool __xrtJsonWriterObjectValue(
 	xvaluekey Key;
 	xvalue* pItem;
 	bool bResult = __xrtTextValueWriterBegin(
-		pWriter->Core,
+		&pWriter->Core,
 		XTEXT_VALUE_CONTAINER_OBJECT
 	);
 
 	memset(&Iterator, 0, sizeof(Iterator));
 	if ( bResult && !xrtValueIterBegin(pValue, &Iterator) ) {
-		__xrtTextValueWriterPoison(pWriter->Core);
+		__xrtTextValueWriterPoison(&pWriter->Core);
 		return false;
 	}
 	while ( bResult && ((pItem = xrtValueIterNext(&Iterator, &Key)) != NULL) ) {
@@ -306926,7 +308094,7 @@ static bool __xrtJsonWriterObjectValue(
 			continue;
 		}
 		bResult =
-			__xrtTextValueWriterName(pWriter->Core, Key.String) &&
+			__xrtTextValueWriterName(&pWriter->Core, Key.String) &&
 			__xrtJsonWriterTree(
 				pWriter,
 				pItem,
@@ -306935,7 +308103,7 @@ static bool __xrtJsonWriterObjectValue(
 			);
 	}
 	xrtValueIterEnd(&Iterator);
-	return bResult && __xrtTextValueWriterEnd(pWriter->Core);
+	return bResult && __xrtTextValueWriterEnd(&pWriter->Core);
 }
 
 
@@ -306952,13 +308120,13 @@ static bool __xrtJsonWriterIntMapValue(
 	xvaluekey Key;
 	xvalue* pItem;
 	bool bResult = __xrtTextValueWriterBegin(
-		pWriter->Core,
+		&pWriter->Core,
 		XTEXT_VALUE_CONTAINER_OBJECT
 	);
 
 	memset(&Iterator, 0, sizeof(Iterator));
 	if ( bResult && !xrtValueIterBegin(pValue, &Iterator) ) {
-		__xrtTextValueWriterPoison(pWriter->Core);
+		__xrtTextValueWriterPoison(&pWriter->Core);
 		return false;
 	}
 	while ( bResult && ((pItem = xrtValueIterNext(&Iterator, &Key)) != NULL) ) {
@@ -306976,13 +308144,13 @@ static bool __xrtJsonWriterIntMapValue(
 			&iKeySize,
 			0
 		) ) {
-			__xrtTextValueWriterPoison(pWriter->Core);
+			__xrtTextValueWriterPoison(&pWriter->Core);
 			bResult = false;
 			break;
 		}
 		bResult =
 			__xrtTextValueWriterName(
-				pWriter->Core,
+				&pWriter->Core,
 				(xstrview){ sKey, iKeySize }
 			) &&
 			__xrtJsonWriterTree(
@@ -306993,7 +308161,7 @@ static bool __xrtJsonWriterIntMapValue(
 			);
 	}
 	xrtValueIterEnd(&Iterator);
-	return bResult && __xrtTextValueWriterEnd(pWriter->Core);
+	return bResult && __xrtTextValueWriterEnd(&pWriter->Core);
 }
 
 
@@ -307005,27 +308173,27 @@ static bool __xrtJsonWriterFloatValue(
 )
 {
 	if ( isfinite(fValue) ) {
-		return __xrtTextValueWriterFloat(pWriter->Core, fValue);
+		return __xrtTextValueWriterFloat(&pWriter->Core, fValue);
 	}
 	if ( pWriter->Config.NonFinite == XJSON_NONFINITE_NULL ) {
-		return __xrtTextValueWriterNull(pWriter->Core);
+		return __xrtTextValueWriterNull(&pWriter->Core);
 	}
 	if ( pWriter->Config.NonFinite == XJSON_NONFINITE_STRING ) {
 		if ( isnan(fValue) ) {
 			return __xrtTextValueWriterString(
-				pWriter->Core,
+				&pWriter->Core,
 				XRT_STR_LITERAL("NaN")
 			);
 		}
 		return __xrtTextValueWriterString(
-			pWriter->Core,
+			&pWriter->Core,
 			signbit(fValue)
 				? XRT_STR_LITERAL("-Infinity")
 				: XRT_STR_LITERAL("Infinity")
 		);
 	}
 	return __xrtTextValueWriterFail(
-		pWriter->Core,
+		&pWriter->Core,
 		XERR_VALUE,
 		XTEXT_VALUE_WRITE_ERROR_UNSUPPORTED,
 		"non-finite floating-point value is not JSON"
@@ -307052,7 +308220,7 @@ static bool __xrtJsonWriterTree(
 
 	if ( pValue == NULL ) {
 		return __xrtTextValueWriterFail(
-			pWriter->Core,
+			&pWriter->Core,
 			XERR_ARGUMENT,
 			XTEXT_VALUE_WRITE_ERROR_UNSUPPORTED,
 			"cannot write a null Value pointer as JSON"
@@ -307060,61 +308228,61 @@ static bool __xrtJsonWriterTree(
 	}
 	Type = xrtValueType(pValue);
 	if ( Type == XVALUE_NULL ) {
-		return __xrtTextValueWriterNull(pWriter->Core);
+		return __xrtTextValueWriterNull(&pWriter->Core);
 	}
 	if ( Type == XVALUE_BOOL ) {
 		if ( !xrtValueGetBool(pValue, &bValue) ) {
-			__xrtTextValueWriterPoison(pWriter->Core);
+			__xrtTextValueWriterPoison(&pWriter->Core);
 			return false;
 		}
-		return __xrtTextValueWriterBool(pWriter->Core, bValue);
+		return __xrtTextValueWriterBool(&pWriter->Core, bValue);
 	}
 	if ( Type == XVALUE_INT ) {
 		if ( !xrtValueGetInt(pValue, &iInteger) ) {
-			__xrtTextValueWriterPoison(pWriter->Core);
+			__xrtTextValueWriterPoison(&pWriter->Core);
 			return false;
 		}
-		return __xrtTextValueWriterInt(pWriter->Core, iInteger);
+		return __xrtTextValueWriterInt(&pWriter->Core, iInteger);
 	}
 	if ( Type == XVALUE_UINT ) {
 		if ( !xrtValueGetUInt(pValue, &iUnsigned) ) {
-			__xrtTextValueWriterPoison(pWriter->Core);
+			__xrtTextValueWriterPoison(&pWriter->Core);
 			return false;
 		}
-		return __xrtTextValueWriterUInt(pWriter->Core, iUnsigned);
+		return __xrtTextValueWriterUInt(&pWriter->Core, iUnsigned);
 	}
 	if ( Type == XVALUE_CHAR ) {
 		uint32 iChar;
 
 		if ( !xrtValueGetChar(pValue, &iChar) ) {
-			__xrtTextValueWriterPoison(pWriter->Core);
+			__xrtTextValueWriterPoison(&pWriter->Core);
 			return false;
 		}
-		return __xrtTextValueWriterUInt(pWriter->Core, (uint64)iChar);
+		return __xrtTextValueWriterUInt(&pWriter->Core, (uint64)iChar);
 	}
 	if ( Type == XVALUE_FLOAT ) {
 		if ( !xrtValueGetFloat(pValue, &fValue) ) {
-			__xrtTextValueWriterPoison(pWriter->Core);
+			__xrtTextValueWriterPoison(&pWriter->Core);
 			return false;
 		}
 		return __xrtJsonWriterFloatValue(pWriter, fValue);
 	}
 	if ( Type == XVALUE_STRING ) {
 		if ( !xrtValueGetString(pValue, &Text) ) {
-			__xrtTextValueWriterPoison(pWriter->Core);
+			__xrtTextValueWriterPoison(&pWriter->Core);
 			return false;
 		}
-		return __xrtTextValueWriterString(pWriter->Core, Text);
+		return __xrtTextValueWriterString(&pWriter->Core, Text);
 	}
 	if (
 		(Type != XVALUE_ARRAY) && (Type != XVALUE_OBJECT) &&
 		(Type != XVALUE_INT_MAP) && (Type != XVALUE_SET)
 	) {
 		if ( pWriter->Config.Unsupported == XJSON_UNSUPPORTED_NULL ) {
-			return __xrtTextValueWriterNull(pWriter->Core);
+			return __xrtTextValueWriterNull(&pWriter->Core);
 		}
 		return __xrtTextValueWriterFail(
-			pWriter->Core,
+			&pWriter->Core,
 			XERR_UNSUPPORTED,
 			XTEXT_VALUE_WRITE_ERROR_UNSUPPORTED,
 			"Value type has no JSON representation"
@@ -307125,10 +308293,10 @@ static bool __xrtJsonWriterTree(
 		((pWriter->Config.Flags & XJSON_WRITE_CONTAINER_COMPAT) == 0)
 	) {
 		if ( pWriter->Config.Unsupported == XJSON_UNSUPPORTED_NULL ) {
-			return __xrtTextValueWriterNull(pWriter->Core);
+			return __xrtTextValueWriterNull(&pWriter->Core);
 		}
 		return __xrtTextValueWriterFail(
-			pWriter->Core,
+			&pWriter->Core,
 			XERR_UNSUPPORTED,
 			XTEXT_VALUE_WRITE_ERROR_UNSUPPORTED,
 			"extended Value container requires JSON compatibility mapping"
@@ -307136,7 +308304,7 @@ static bool __xrtJsonWriterTree(
 	}
 	if ( iDepth >= pWriter->Config.MaxDepth ) {
 		return __xrtTextValueWriterFail(
-			pWriter->Core,
+			&pWriter->Core,
 			XERR_RANGE,
 			XTEXT_VALUE_WRITE_ERROR_LIMIT,
 			"JSON Value nesting exceeds configured depth"
@@ -307146,7 +308314,7 @@ static bool __xrtJsonWriterTree(
 	for ( size_t i = 0; i < iDepth; i++ ) {
 		if ( arrActive[i] == pIdentity ) {
 			return __xrtTextValueWriterFail(
-				pWriter->Core,
+				&pWriter->Core,
 				XERR_VALUE,
 				XTEXT_VALUE_WRITE_ERROR_STATE,
 				"cyclic Value graph cannot be written as JSON"
@@ -307202,7 +308370,7 @@ XRT_API xjsonwriter* xrtJsonWriterCreate(
 	const xjsonwriteconfig* pConfig
 )
 {
-	return __xrtJsonWriterCreate(pConfig, NULL, NULL, true);
+	return __xrtJsonWriterOpen(NULL, pConfig, NULL, NULL, true);
 }
 
 
@@ -307214,7 +308382,7 @@ XRT_API xjsonwriter* xrtJsonWriterCreateSink(
 	ptr pUserData
 )
 {
-	return __xrtJsonWriterCreate(pConfig, pWrite, pUserData, false);
+	return __xrtJsonWriterOpen(NULL, pConfig, pWrite, pUserData, false);
 }
 
 
@@ -307238,7 +308406,7 @@ XRT_API bool xrtJsonWriterObject(xjsonwriter* pWriter)
 		return false;
 	}
 	return __xrtTextValueWriterBegin(
-		pWriter->Core,
+		&pWriter->Core,
 		XTEXT_VALUE_CONTAINER_OBJECT
 	);
 }
@@ -307252,7 +308420,7 @@ XRT_API bool xrtJsonWriterArray(xjsonwriter* pWriter)
 		return false;
 	}
 	return __xrtTextValueWriterBegin(
-		pWriter->Core,
+		&pWriter->Core,
 		XTEXT_VALUE_CONTAINER_ARRAY
 	);
 }
@@ -307265,7 +308433,7 @@ XRT_API bool xrtJsonWriterEnd(xjsonwriter* pWriter)
 	if ( !__xrtJsonWriterValid(pWriter) ) {
 		return false;
 	}
-	return __xrtTextValueWriterEnd(pWriter->Core);
+	return __xrtTextValueWriterEnd(&pWriter->Core);
 }
 
 
@@ -307276,7 +308444,7 @@ XRT_API bool xrtJsonWriterName(xjsonwriter* pWriter, xstrview Name)
 	if ( !__xrtJsonWriterValid(pWriter) ) {
 		return false;
 	}
-	return __xrtTextValueWriterName(pWriter->Core, Name);
+	return __xrtTextValueWriterName(&pWriter->Core, Name);
 }
 
 
@@ -307287,7 +308455,7 @@ XRT_API bool xrtJsonWriterNull(xjsonwriter* pWriter)
 	if ( !__xrtJsonWriterValid(pWriter) ) {
 		return false;
 	}
-	return __xrtTextValueWriterNull(pWriter->Core);
+	return __xrtTextValueWriterNull(&pWriter->Core);
 }
 
 
@@ -307298,7 +308466,7 @@ XRT_API bool xrtJsonWriterBool(xjsonwriter* pWriter, bool bValue)
 	if ( !__xrtJsonWriterValid(pWriter) ) {
 		return false;
 	}
-	return __xrtTextValueWriterBool(pWriter->Core, bValue);
+	return __xrtTextValueWriterBool(&pWriter->Core, bValue);
 }
 
 
@@ -307309,7 +308477,7 @@ XRT_API bool xrtJsonWriterInt(xjsonwriter* pWriter, int64 iValue)
 	if ( !__xrtJsonWriterValid(pWriter) ) {
 		return false;
 	}
-	return __xrtTextValueWriterInt(pWriter->Core, iValue);
+	return __xrtTextValueWriterInt(&pWriter->Core, iValue);
 }
 
 
@@ -307320,7 +308488,7 @@ XRT_API bool xrtJsonWriterUInt(xjsonwriter* pWriter, uint64 iValue)
 	if ( !__xrtJsonWriterValid(pWriter) ) {
 		return false;
 	}
-	return __xrtTextValueWriterUInt(pWriter->Core, iValue);
+	return __xrtTextValueWriterUInt(&pWriter->Core, iValue);
 }
 
 
@@ -307342,7 +308510,7 @@ XRT_API bool xrtJsonWriterString(xjsonwriter* pWriter, xstrview Text)
 	if ( !__xrtJsonWriterValid(pWriter) ) {
 		return false;
 	}
-	return __xrtTextValueWriterString(pWriter->Core, Text);
+	return __xrtTextValueWriterString(&pWriter->Core, Text);
 }
 
 
@@ -307361,7 +308529,7 @@ XRT_API bool xrtJsonWriterValue(
 	}
 	if ( __xrtJsonWriterSkipValue(pWriter, pValue) ) {
 		return __xrtTextValueWriterFail(
-			pWriter->Core,
+			&pWriter->Core,
 			XERR_UNSUPPORTED,
 			XTEXT_VALUE_WRITE_ERROR_UNSUPPORTED,
 			"root or direct JSON value cannot be skipped"
@@ -307369,7 +308537,7 @@ XRT_API bool xrtJsonWriterValue(
 	}
 	bResult = __xrtJsonWriterTree(pWriter, pValue, 0, arrActive);
 	if ( !bResult ) {
-		__xrtTextValueWriterPoison(pWriter->Core);
+		__xrtTextValueWriterPoison(&pWriter->Core);
 	}
 	return bResult;
 }
@@ -307382,7 +308550,7 @@ XRT_API bool xrtJsonWriterFinish(xjsonwriter* pWriter)
 	if ( !__xrtJsonWriterValid(pWriter) ) {
 		return false;
 	}
-	return __xrtTextValueWriterFinish(pWriter->Core);
+	return __xrtTextValueWriterFinish(&pWriter->Core);
 }
 
 
@@ -307393,7 +308561,7 @@ XRT_API str xrtJsonWriterTake(xjsonwriter* pWriter, size_t* pSize)
 	if ( !__xrtJsonWriterValid(pWriter) ) {
 		return NULL;
 	}
-	return __xrtTextValueWriterTake(pWriter->Core, pSize);
+	return __xrtTextValueWriterTake(&pWriter->Core, pSize);
 }
 
 
@@ -307404,7 +308572,7 @@ XRT_API void xrtJsonWriterFree(xjsonwriter* pWriter)
 	if ( pWriter == NULL ) {
 		return;
 	}
-	if ( __xrtTextValueWriterFree(pWriter->Core) ) {
+	if ( __xrtTextValueWriterUnit(&pWriter->Core) ) {
 		xrtFree(pWriter);
 	}
 }
@@ -307419,17 +308587,14 @@ XRT_API bool xrtJsonWrite(
 	ptr pUserData
 )
 {
-	xjsonwriter* pWriter;
+	xjsonwriter Writer;
 	bool bResult;
 
-	pWriter = xrtJsonWriterCreateSink(pConfig, pWrite, pUserData);
-	if ( pWriter == NULL ) {
+	if ( !__xrtJsonWriterOpen(&Writer, pConfig, pWrite, pUserData, false) ) {
 		return false;
 	}
-	bResult =
-		xrtJsonWriterValue(pWriter, pValue) &&
-		xrtJsonWriterFinish(pWriter);
-	xrtJsonWriterFree(pWriter);
+	bResult = xrtJsonWriterValue(&Writer, pValue) && xrtJsonWriterFinish(&Writer);
+	(void)__xrtTextValueWriterUnit(&Writer.Core);
 	return bResult;
 }
 
@@ -307443,26 +308608,20 @@ XRT_API str xrtJsonStringify(
 )
 {
 	xjsonwriteconfig Config;
-	xjsonwriter* pWriter;
-	str sText;
+	xjsonwriter Writer;
+	str sText = NULL;
 
 	xrtJsonWriteConfigInit(&Config);
 	if ( bPretty ) {
 		Config.Flags |= XJSON_WRITE_PRETTY;
 	}
-	pWriter = xrtJsonWriterCreate(&Config);
-	if ( pWriter == NULL ) {
+	if ( !__xrtJsonWriterOpen(&Writer, &Config, NULL, NULL, true) ) {
 		return NULL;
 	}
-	if (
-		!xrtJsonWriterValue(pWriter, pValue) ||
-		!xrtJsonWriterFinish(pWriter)
-	) {
-		xrtJsonWriterFree(pWriter);
-		return NULL;
+	if ( xrtJsonWriterValue(&Writer, pValue) && xrtJsonWriterFinish(&Writer) ) {
+		sText = xrtJsonWriterTake(&Writer, pSize);
 	}
-	sText = xrtJsonWriterTake(pWriter, pSize);
-	xrtJsonWriterFree(pWriter);
+	(void)__xrtTextValueWriterUnit(&Writer.Core);
 	return sText;
 }
 
@@ -307741,37 +308900,31 @@ XRT_API bool xrtXlonErrorLocation(
 /* source: src/data/xlon_read.c */
 /* ========================================================================== */
 
-#if defined(XRT_FEATURE_XLON_READ)
+#if defined(XRT_FEATURE_XLON_SCAN)
 
 #include <math.h>
 
 
 
+#if defined(XRT_FEATURE_XLON_SCAN)
+
 #if defined(XRT_FEATURE_XLON_READ)
-
-/* DOM 栈帧只拥有因 KEEP 策略未挂入父容器的临时子树。 */
-typedef struct xlondomframe {
-	xvalue* Value;
-	bool Owned;
-} xlondomframe;
-
-
-
 /* DOM 构建器保存重复策略、自定义解码器和复用的二进制缓冲。 */
 typedef struct xlondombuilder {
 	xxlonreadconfig Config;
 	xtextvaluebudget* Budget;
-	bool Validate;
 	xvalue* Root;
-	xlondomframe Frames[XRT_VALUE_DEPTH_MAX];
+	xtextdomstack Stack;
 	xbuffer Bytes;
 } xlondombuilder;
+#endif
 
 
 
 /* 公开访问器适配器复用一个二进制缓冲，事件返回后即可覆盖。 */
 typedef struct xlonvisitadapter {
 	const xxlonreadconfig* Config;
+	xtextvaluebudget* Budget;
 	xxlonvisitproc Visitor;
 	ptr UserData;
 	xbuffer Bytes;
@@ -308166,28 +309319,16 @@ static xtextvaluereadconfig __xrtXlonReadTextConfig(
 
 
 
-/* 返回当前 DOM 事件的父容器。 */
-static xvalue* __xrtXlonDomParent(
-	xlondombuilder* pBuilder,
-	const xxlonevent* pEvent
-)
-{
-	if ( pEvent->Depth == 0 ) {
-		return NULL;
-	}
-	return pBuilder->Frames[pEvent->Depth - 1u].Value;
-}
-
-
-
-/* 按父容器类型挂入值，并执行对象与整数映射重复键策略。 */
+#if defined(XRT_FEATURE_XLON_READ)
+/* 返回 0 时将新值移交给根、数组或映射。返回 1 时调用者仍有一份引用
+ * （KEEP 丢弃的子树，或按值去重的集合元素）。失败返回 -1，不移交。 */
 static int __xrtXlonDomAttach(
 	xlondombuilder* pBuilder,
 	const xxlonevent* pEvent,
 	xvalue* pValue
 )
 {
-	xvalue* pParent = __xrtXlonDomParent(pBuilder, pEvent);
+	xvalue* pParent = __xrtTextDomParent(&pBuilder->Stack, pEvent->Depth);
 	xvaluetype Type;
 
 	if ( pEvent->Depth == 0 ) {
@@ -308218,7 +309359,7 @@ static int __xrtXlonDomAttach(
 	if ( Type == XVALUE_ARRAY ) {
 		return
 			(pEvent->Key.Type == XVALUE_KEY_INDEX) &&
-			xrtValueArrayAppend(pParent, pValue)
+			xrtValueArrayAppendTake(pParent, &pValue)
 			? 0
 			: -1;
 	}
@@ -308226,7 +309367,7 @@ static int __xrtXlonDomAttach(
 		return
 			(pEvent->Key.Type == XVALUE_KEY_NONE) &&
 			xrtValueSetAdd(pParent, pValue)
-			? 0
+			? 1
 			: -1;
 	}
 	if ( Type == XVALUE_INT_MAP ) {
@@ -308248,7 +309389,7 @@ static int __xrtXlonDomAttach(
 				return 1;
 			}
 		}
-		return xrtValueIntMapSet(pParent, pEvent->Key.Integer, pValue)
+		return xrtValueIntMapSetTake(pParent, pEvent->Key.Integer, &pValue)
 			? 0
 			: -1;
 	}
@@ -308273,7 +309414,7 @@ static int __xrtXlonDomAttach(
 			return 1;
 		}
 	}
-	return xrtValueObjectSet(pParent, pEvent->Key.String, pValue) ? 0 : -1;
+	return xrtValueObjectSetTake(pParent, pEvent->Key.String, &pValue) ? 0 : -1;
 }
 
 
@@ -308371,7 +309512,6 @@ static xtextvaluevisitaction __xrtXlonDomVisit(
 {
 	xlondombuilder* pBuilder = (xlondombuilder*)pUserData;
 	xxlonevent Event;
-	xlondomframe* pFrame;
 	xvalue* pValue;
 	int iAttach;
 	bool bBegin;
@@ -308386,9 +309526,6 @@ static xtextvaluevisitaction __xrtXlonDomVisit(
 	) ) {
 		return XTEXT_VALUE_VISIT_FAIL;
 	}
-	if ( pBuilder->Validate ) {
-		return XTEXT_VALUE_VISIT_NEXT;
-	}
 	bBegin =
 		(Event.Type == XXLON_EVENT_ARRAY_BEGIN) ||
 		(Event.Type == XXLON_EVENT_INT_MAP_BEGIN) ||
@@ -308400,8 +309537,7 @@ static xtextvaluevisitaction __xrtXlonDomVisit(
 		(Event.Type == XXLON_EVENT_SET_END) ||
 		(Event.Type == XXLON_EVENT_OBJECT_END);
 	if ( bEnd ) {
-		pFrame = &pBuilder->Frames[Event.Depth];
-		if ( pFrame->Value == NULL ) {
+		if ( !__xrtTextDomPop(&pBuilder->Stack, Event.Depth) ) {
 			__xrtXlonError(
 				XERR_STATE,
 				XXLON_ERROR_STATE,
@@ -308411,10 +309547,6 @@ static xtextvaluevisitaction __xrtXlonDomVisit(
 			);
 			return XTEXT_VALUE_VISIT_FAIL;
 		}
-		if ( pFrame->Owned ) {
-			xrtValueRelease(pFrame->Value);
-		}
-		memset(pFrame, 0, sizeof(*pFrame));
 		return XTEXT_VALUE_VISIT_NEXT;
 	}
 	if ( Event.Type == XXLON_EVENT_ARRAY_BEGIN ) {
@@ -308437,14 +309569,7 @@ static xtextvaluevisitaction __xrtXlonDomVisit(
 		return XTEXT_VALUE_VISIT_FAIL;
 	}
 	if ( bBegin ) {
-		pFrame = &pBuilder->Frames[Event.Depth];
-		pFrame->Value = pValue;
-		pFrame->Owned = iAttach > 0;
-		if ( (Event.Depth > 0) && (iAttach == 0) ) {
-			xrtValueRelease(pValue);
-		}
-	} else if ( Event.Depth > 0 ) {
-		xrtValueRelease(pValue);
+		__xrtTextDomPush(&pBuilder->Stack, pValue, iAttach > 0);
 	} else if ( iAttach > 0 ) {
 		xrtValueRelease(pValue);
 	}
@@ -308453,18 +309578,7 @@ static xtextvaluevisitaction __xrtXlonDomVisit(
 
 
 
-/* 释放失败解析留下的根、栈所有权和临时二进制缓冲。 */
-static void __xrtXlonDomCleanup(xlondombuilder* pBuilder)
-{
-	for ( size_t i = 0; i < XRT_VALUE_DEPTH_MAX; i++ ) {
-		if ( pBuilder->Frames[i].Owned ) {
-			xrtValueRelease(pBuilder->Frames[i].Value);
-		}
-	}
-	xrtValueRelease(pBuilder->Root);
-	pBuilder->Root = NULL;
-	xrtBufferUnit(&pBuilder->Bytes);
-}
+#endif
 
 
 
@@ -308493,15 +309607,16 @@ static xtextvaluevisitaction __xrtXlonVisitAdapter(
 
 
 
-/* 验证路径只消费事件，内建标签仍会完成严格语义校验。 */
-static xxlonvisitaction __xrtXlonValidateVisit(
-	const xxlonevent* pEvent,
+/* 只验证事件语义，保留标签解码与累计预算的处理。 */
+static xtextvaluevisitaction __xrtXlonValidateEvent(
+	const xtextvalueevent* pSource,
 	ptr pUserData
 )
 {
-	(void)pEvent;
-	(void)pUserData;
-	return XXLON_VISIT_NEXT;
+	xlonvisitadapter* pAdapter = (xlonvisitadapter*)pUserData;
+	xxlonevent Event;
+	return __xrtXlonMakeEvent(pSource, pAdapter->Config, pAdapter->Budget, &pAdapter->Bytes, &Event)
+		? XTEXT_VALUE_VISIT_NEXT : XTEXT_VALUE_VISIT_FAIL;
 }
 
 
@@ -308526,12 +309641,12 @@ XRT_API void xrtXlonReadConfigInit(xxlonreadconfig* pConfig)
 
 
 
+#if defined(XRT_FEATURE_XLON_READ)
 /* 使用高级配置解析完整 XLON 文本。 */
 xvalue* __xrtXlonReadBudget(
 	xstrview Text,
 	const xxlonreadconfig* pConfig,
-	xtextvaluebudget* pBudget,
-	bool bValidate
+	xtextvaluebudget* pBudget
 )
 {
 	xlondombuilder Builder;
@@ -308541,10 +309656,10 @@ xvalue* __xrtXlonReadBudget(
 	if ( !__xrtXlonReadConfigValid(pConfig) ) {
 		return NULL;
 	}
-	memset(&Builder, 0, sizeof(Builder));
+	Builder.Root = NULL;
+	Builder.Stack.Depth = 0;
 	Builder.Config = *pConfig;
 	Builder.Budget = pBudget;
-	Builder.Validate = bValidate;
 	if ( !xrtBufferInit(&Builder.Bytes) ) {
 		return NULL;
 	}
@@ -308561,12 +309676,13 @@ xvalue* __xrtXlonReadBudget(
 	);
 	if ( Result != XTEXT_VALUE_VISIT_DONE ) {
 		xerror* pError = xrtTakeError();
-		__xrtXlonDomCleanup(&Builder);
+		__xrtTextDomCleanup(&Builder.Stack, Builder.Root);
+		xrtBufferUnit(&Builder.Bytes);
 		xrtSetErrorTake(pError);
 		return NULL;
 	}
 	xrtBufferUnit(&Builder.Bytes);
-	return bValidate ? xrtValueNull() : Builder.Root;
+	return Builder.Root;
 }
 
 
@@ -308574,7 +309690,7 @@ xvalue* __xrtXlonReadBudget(
 /* 使用高级配置解析完整 XLON 文本。 */
 XRT_API xvalue* xrtXlonRead(xstrview Text, const xxlonreadconfig* pConfig)
 {
-	return __xrtXlonReadBudget(Text, pConfig, NULL, false);
+	return __xrtXlonReadBudget(Text, pConfig, NULL);
 }
 
 
@@ -308587,6 +309703,31 @@ XRT_API xvalue* xrtXlonParse(xstrview Text)
 	xrtXlonReadConfigInit(&Config);
 	return xrtXlonRead(Text, &Config);
 }
+#endif
+
+
+
+static xtextvaluevisitresult __xrtXlonWalk(
+	xstrview Text, xlonvisitadapter* pAdapter, xtextvaluevisitproc Visit
+)
+{
+	if ( !xrtBufferInit(&pAdapter->Bytes) ) {
+		return XTEXT_VALUE_VISIT_ERROR;
+	}
+	xtextvaluereadconfig TextConfig = __xrtXlonReadTextConfig(pAdapter->Config);
+	TextConfig.Budget = pAdapter->Budget;
+	xtextvaluevisitresult Result = __xrtTextValueRead(Text, &TextConfig, Visit, pAdapter,
+		__xrtXlonReadError, NULL, true);
+	xrtBufferUnit(&pAdapter->Bytes);
+	return Result;
+}
+
+bool __xrtXlonValidateBudget(xstrview Text, const xxlonreadconfig* pConfig, xtextvaluebudget* pBudget)
+{
+	xlonvisitadapter Adapter = { .Config = pConfig, .Budget = pBudget };
+	return __xrtXlonReadConfigValid(pConfig) &&
+		__xrtXlonWalk(Text, &Adapter, __xrtXlonValidateEvent) == XTEXT_VALUE_VISIT_DONE;
+}
 
 
 
@@ -308596,12 +309737,7 @@ XRT_API bool xrtXlonValid(xstrview Text)
 	xxlonreadconfig Config;
 
 	xrtXlonReadConfigInit(&Config);
-	return xrtXlonVisit(
-		Text,
-		&Config,
-		__xrtXlonValidateVisit,
-		NULL
-	) == XXLON_VISIT_DONE;
+	return __xrtXlonValidateBudget(Text, &Config, NULL);
 }
 
 
@@ -308614,35 +309750,14 @@ XRT_API xxlonvisitresult xrtXlonVisit(
 	ptr pUserData
 )
 {
-	xlonvisitadapter Adapter;
-	xtextvaluereadconfig TextConfig;
-	xtextvaluevisitresult Result;
-
 	if ( (pVisitor == NULL) || !__xrtXlonReadConfigValid(pConfig) ) {
 		if ( pVisitor == NULL ) {
 			__xrtErrorSetInvalidArgument();
 		}
 		return XXLON_VISIT_ERROR;
 	}
-	memset(&Adapter, 0, sizeof(Adapter));
-	Adapter.Config = pConfig;
-	Adapter.Visitor = pVisitor;
-	Adapter.UserData = pUserData;
-	if ( !xrtBufferInit(&Adapter.Bytes) ) {
-		return XXLON_VISIT_ERROR;
-	}
-	TextConfig = __xrtXlonReadTextConfig(pConfig);
-	Result = __xrtTextValueRead(
-		Text,
-		&TextConfig,
-		__xrtXlonVisitAdapter,
-		&Adapter,
-		__xrtXlonReadError,
-		NULL,
-		true
-	);
-	xrtBufferUnit(&Adapter.Bytes);
-	return (xxlonvisitresult)Result;
+	xlonvisitadapter Adapter = { .Config = pConfig, .Visitor = pVisitor, .UserData = pUserData };
+	return (xxlonvisitresult)__xrtXlonWalk(Text, &Adapter, __xrtXlonVisitAdapter);
 }
 
 #endif
@@ -308664,9 +309779,7 @@ XRT_API xxlonvisitresult xrtXlonVisit(
 /* XLON writer 保存格式策略、用户 sink 和共享状态机。 */
 struct xxlonwriter {
 	xxlonwriteconfig Config;
-	xxlonwriteproc Write;
-	ptr UserData;
-	xtextvaluewriter* Core;
+	xtextvaluewriter Core;
 };
 
 
@@ -308675,13 +309788,11 @@ struct xxlonwriter {
 static void __xrtXlonWriteError(
 	xerrkind Kind,
 	xtextvaluewriteerror Code,
-	cstr sMessage,
-	ptr pUserData
+	cstr sMessage
 )
 {
 	xxlonerror XlonCode;
 
-	(void)pUserData;
 	if ( Code == XTEXT_VALUE_WRITE_ERROR_LIMIT ) {
 		XlonCode = XXLON_ERROR_LIMIT;
 	} else if ( Code == XTEXT_VALUE_WRITE_ERROR_STATE ) {
@@ -308692,16 +309803,6 @@ static void __xrtXlonWriteError(
 		XlonCode = XXLON_ERROR_OUTPUT;
 	}
 	__xrtXlonError(Kind, XlonCode, "write", sMessage, NULL);
-}
-
-
-
-/* 用户 sink 桥接器保持错误传播和回调重入检查。 */
-static bool __xrtXlonWriteSink(xbytesview Data, ptr pUserData)
-{
-	xxlonwriter* pWriter = (xxlonwriter*)pUserData;
-
-	return pWriter->Write(Data, pWriter->UserData);
 }
 
 
@@ -308770,17 +309871,15 @@ static xtextvaluewriteconfig __xrtXlonWriteTextConfig(
 
 
 
-/* 创建内存或 sink 模式 XLON writer。 */
-static xxlonwriter* __xrtXlonWriterCreate(
+/* 同步调用传入局部存储。只有返回给用户的增量 writer 需要分配。 */
+static xxlonwriter* __xrtXlonWriterOpen(
+	xxlonwriter* pWriter,
 	const xxlonwriteconfig* pConfig,
 	xxlonwriteproc pWrite,
 	ptr pUserData,
 	bool bMemory
 )
 {
-	xtextvaluewriteconfig TextConfig;
-	xxlonwriter* pWriter;
-
 	if ( !__xrtXlonWriteConfigValid(pConfig) ) {
 		return NULL;
 	}
@@ -308788,26 +309887,17 @@ static xxlonwriter* __xrtXlonWriterCreate(
 		__xrtErrorSetInvalidArgument();
 		return NULL;
 	}
-	pWriter = (xxlonwriter*)xrtCalloc(1, sizeof(xxlonwriter));
 	if ( pWriter == NULL ) {
-		return NULL;
+		pWriter = (xxlonwriter*)xrtMalloc(sizeof(xxlonwriter));
+		if ( pWriter == NULL ) {
+			return NULL;
+		}
 	}
 	pWriter->Config = *pConfig;
-	pWriter->Write = pWrite;
-	pWriter->UserData = pUserData;
-	TextConfig = __xrtXlonWriteTextConfig(pConfig);
-	pWriter->Core = __xrtTextValueWriterCreate(
-		&TextConfig,
-		bMemory ? NULL : __xrtXlonWriteSink,
-		pWriter,
-		bMemory,
-		__xrtXlonWriteError,
-		NULL
+	__xrtTextValueWriterInit(
+		&pWriter->Core, __xrtXlonWriteTextConfig(pConfig),
+		pWrite, pUserData, __xrtXlonWriteError
 	);
-	if ( pWriter->Core == NULL ) {
-		xrtFree(pWriter);
-		return NULL;
-	}
 	return pWriter;
 }
 
@@ -308863,17 +309953,17 @@ static bool __xrtXlonWriterFloatValue(
 )
 {
 	if ( isfinite(fValue) ) {
-		return __xrtTextValueWriterFloat(pWriter->Core, fValue);
+		return __xrtTextValueWriterFloat(&pWriter->Core, fValue);
 	}
 	if ( isnan(fValue) ) {
 		return __xrtTextValueWriterTag(
-			pWriter->Core,
+			&pWriter->Core,
 			XRT_STR_LITERAL("float"),
 			XRT_STR_LITERAL("nan")
 		);
 	}
 	return __xrtTextValueWriterTag(
-		pWriter->Core,
+		&pWriter->Core,
 		XRT_STR_LITERAL("float"),
 		signbit(fValue)
 			? XRT_STR_LITERAL("-inf")
@@ -308890,7 +309980,7 @@ static bool __xrtXlonWriterBytesValue(
 )
 {
 	return __xrtTextValueWriterBase64Tag(
-		pWriter->Core,
+		&pWriter->Core,
 		XRT_STR_LITERAL("bytes"),
 		Data
 	);
@@ -308909,14 +309999,14 @@ static bool __xrtXlonWriterCharValue(
 
 	if ( iSize == 0 ) {
 		return __xrtTextValueWriterFail(
-			pWriter->Core,
+			&pWriter->Core,
 			XERR_VALUE,
 			XTEXT_VALUE_WRITE_ERROR_UNSUPPORTED,
 			"character is not a Unicode scalar"
 		);
 	}
 	return __xrtTextValueWriterTag(
-		pWriter->Core,
+		&pWriter->Core,
 		XRT_STR_LITERAL("char"),
 		(xstrview){ arrText, iSize }
 	);
@@ -308939,11 +310029,11 @@ static bool __xrtXlonWriterTimeValue(
 	);
 
 	if ( iSize == XRT_NPOS ) {
-		__xrtTextValueWriterPoison(pWriter->Core);
+		__xrtTextValueWriterPoison(&pWriter->Core);
 		return false;
 	}
 	return __xrtTextValueWriterTag(
-		pWriter->Core,
+		&pWriter->Core,
 		XRT_STR_LITERAL("time"),
 		(xstrview){ sText, iSize }
 	);
@@ -308968,14 +310058,14 @@ static bool __xrtXlonWriterCustomValue(
 
 	if ( pWriter->Config.Encode == NULL ) {
 		return __xrtTextValueWriterFail(
-			pWriter->Core,
+			&pWriter->Core,
 			XERR_UNSUPPORTED,
 			XTEXT_VALUE_WRITE_ERROR_UNSUPPORTED,
 			"Value type has no XLON representation"
 		);
 	}
 	if ( !__xrtValueCallbackProtect(arrValues, 1u) ) {
-		__xrtTextValueWriterPoison(pWriter->Core);
+		__xrtTextValueWriterPoison(&pWriter->Core);
 		return false;
 	}
 	Snapshot = *pValue;
@@ -308984,7 +310074,7 @@ static bool __xrtXlonWriterCustomValue(
 	Snapshot.Flags |= XRT_VALUE_FLAG_STATIC;
 	pPrevious = xrtGetError();
 	pHeld = xrtErrorRef(pPrevious);
-	if ( !__xrtTextValueWriterCallbackEnter(pWriter->Core) ) {
+	if ( !__xrtTextValueWriterCallbackEnter(&pWriter->Core) ) {
 		xrtErrorFree(pHeld);
 		__xrtValueCallbackUnprotect(arrValues, 1u);
 		return false;
@@ -308995,19 +310085,19 @@ static bool __xrtXlonWriterCustomValue(
 		&Payload,
 		pWriter->Config.EncodeData
 	);
-	if ( !__xrtTextValueWriterCallbackLeave(pWriter->Core) ) {
+	if ( !__xrtTextValueWriterCallbackLeave(&pWriter->Core) ) {
 		bWritten = false;
 	} else if ( Result == XXLON_CODE_OK ) {
 		if ( __xrtXlonReservedTag(Tag) ) {
 			bWritten = __xrtTextValueWriterFail(
-				pWriter->Core,
+				&pWriter->Core,
 				XERR_VALUE,
 				XTEXT_VALUE_WRITE_ERROR_UNSUPPORTED,
 				"custom encoder returned a reserved XLON tag"
 			);
 		} else {
 			bWritten = __xrtTextValueWriterTag(
-				pWriter->Core,
+				&pWriter->Core,
 				Tag,
 				Payload
 			);
@@ -309015,24 +310105,24 @@ static bool __xrtXlonWriterCustomValue(
 	} else if ( Result == XXLON_CODE_ERROR ) {
 		if ( xrtGetError() == pPrevious ) {
 			bWritten = __xrtTextValueWriterFail(
-				pWriter->Core,
+				&pWriter->Core,
 				XERR_VALUE,
 				XTEXT_VALUE_WRITE_ERROR_UNSUPPORTED,
 				"custom XLON encoder failed"
 			);
 		} else {
-			__xrtTextValueWriterPoison(pWriter->Core);
+			__xrtTextValueWriterPoison(&pWriter->Core);
 		}
 	} else if ( Result == XXLON_CODE_UNSUPPORTED ) {
 		bWritten = __xrtTextValueWriterFail(
-			pWriter->Core,
+			&pWriter->Core,
 			XERR_UNSUPPORTED,
 			XTEXT_VALUE_WRITE_ERROR_UNSUPPORTED,
 			"custom XLON encoder did not handle Value"
 		);
 	} else {
 		bWritten = __xrtTextValueWriterFail(
-			pWriter->Core,
+			&pWriter->Core,
 			XERR_STATE,
 			XTEXT_VALUE_WRITE_ERROR_STATE,
 			"custom XLON encoder returned an invalid result"
@@ -309067,11 +310157,11 @@ static bool __xrtXlonWriterSequence(
 	xvalueiter Iterator;
 	xvaluekey Key;
 	xvalue* pItem;
-	bool bResult = __xrtTextValueWriterBegin(pWriter->Core, Container);
+	bool bResult = __xrtTextValueWriterBegin(&pWriter->Core, Container);
 
 	memset(&Iterator, 0, sizeof(Iterator));
 	if ( bResult && !xrtValueIterBegin(pValue, &Iterator) ) {
-		__xrtTextValueWriterPoison(pWriter->Core);
+		__xrtTextValueWriterPoison(&pWriter->Core);
 		return false;
 	}
 	while ( bResult && ((pItem = xrtValueIterNext(&Iterator, &Key)) != NULL) ) {
@@ -309086,7 +310176,7 @@ static bool __xrtXlonWriterSequence(
 		);
 	}
 	xrtValueIterEnd(&Iterator);
-	return bResult && __xrtTextValueWriterEnd(pWriter->Core);
+	return bResult && __xrtTextValueWriterEnd(&pWriter->Core);
 }
 
 
@@ -309103,13 +310193,13 @@ static bool __xrtXlonWriterObjectValue(
 	xvaluekey Key;
 	xvalue* pItem;
 	bool bResult = __xrtTextValueWriterBegin(
-		pWriter->Core,
+		&pWriter->Core,
 		XTEXT_VALUE_CONTAINER_OBJECT
 	);
 
 	memset(&Iterator, 0, sizeof(Iterator));
 	if ( bResult && !xrtValueIterBegin(pValue, &Iterator) ) {
-		__xrtTextValueWriterPoison(pWriter->Core);
+		__xrtTextValueWriterPoison(&pWriter->Core);
 		return false;
 	}
 	while ( bResult && ((pItem = xrtValueIterNext(&Iterator, &Key)) != NULL) ) {
@@ -309117,7 +310207,7 @@ static bool __xrtXlonWriterObjectValue(
 			continue;
 		}
 		bResult =
-			__xrtTextValueWriterName(pWriter->Core, Key.String) &&
+			__xrtTextValueWriterName(&pWriter->Core, Key.String) &&
 			__xrtXlonWriterTree(
 				pWriter,
 				pItem,
@@ -309126,7 +310216,7 @@ static bool __xrtXlonWriterObjectValue(
 			);
 	}
 	xrtValueIterEnd(&Iterator);
-	return bResult && __xrtTextValueWriterEnd(pWriter->Core);
+	return bResult && __xrtTextValueWriterEnd(&pWriter->Core);
 }
 
 
@@ -309143,13 +310233,13 @@ static bool __xrtXlonWriterIntMapValue(
 	xvaluekey Key;
 	xvalue* pItem;
 	bool bResult = __xrtTextValueWriterBegin(
-		pWriter->Core,
+		&pWriter->Core,
 		XTEXT_VALUE_CONTAINER_INT_MAP
 	);
 
 	memset(&Iterator, 0, sizeof(Iterator));
 	if ( bResult && !xrtValueIterBegin(pValue, &Iterator) ) {
-		__xrtTextValueWriterPoison(pWriter->Core);
+		__xrtTextValueWriterPoison(&pWriter->Core);
 		return false;
 	}
 	while ( bResult && ((pItem = xrtValueIterNext(&Iterator, &Key)) != NULL) ) {
@@ -309157,7 +310247,7 @@ static bool __xrtXlonWriterIntMapValue(
 			continue;
 		}
 		bResult =
-			__xrtTextValueWriterKey(pWriter->Core, Key.Integer) &&
+			__xrtTextValueWriterKey(&pWriter->Core, Key.Integer) &&
 			__xrtXlonWriterTree(
 				pWriter,
 				pItem,
@@ -309166,7 +310256,7 @@ static bool __xrtXlonWriterIntMapValue(
 			);
 	}
 	xrtValueIterEnd(&Iterator);
-	return bResult && __xrtTextValueWriterEnd(pWriter->Core);
+	return bResult && __xrtTextValueWriterEnd(&pWriter->Core);
 }
 
 
@@ -309191,7 +310281,7 @@ static bool __xrtXlonWriterTree(
 
 	if ( pValue == NULL ) {
 		return __xrtTextValueWriterFail(
-			pWriter->Core,
+			&pWriter->Core,
 			XERR_ARGUMENT,
 			XTEXT_VALUE_WRITE_ERROR_UNSUPPORTED,
 			"cannot write a null Value pointer as XLON"
@@ -309199,62 +310289,62 @@ static bool __xrtXlonWriterTree(
 	}
 	Type = xrtValueType(pValue);
 	if ( Type == XVALUE_NULL ) {
-		return __xrtTextValueWriterNull(pWriter->Core);
+		return __xrtTextValueWriterNull(&pWriter->Core);
 	}
 	if ( Type == XVALUE_BOOL ) {
 		if ( !xrtValueGetBool(pValue, &bValue) ) {
-			__xrtTextValueWriterPoison(pWriter->Core);
+			__xrtTextValueWriterPoison(&pWriter->Core);
 			return false;
 		}
-		return __xrtTextValueWriterBool(pWriter->Core, bValue);
+		return __xrtTextValueWriterBool(&pWriter->Core, bValue);
 	}
 	if ( Type == XVALUE_INT ) {
 		if ( !xrtValueGetInt(pValue, &iInteger) ) {
-			__xrtTextValueWriterPoison(pWriter->Core);
+			__xrtTextValueWriterPoison(&pWriter->Core);
 			return false;
 		}
-		return __xrtTextValueWriterInt(pWriter->Core, iInteger);
+		return __xrtTextValueWriterInt(&pWriter->Core, iInteger);
 	}
 	if ( Type == XVALUE_UINT ) {
 		if ( !xrtValueGetUInt(pValue, &iUnsigned) ) {
-			__xrtTextValueWriterPoison(pWriter->Core);
+			__xrtTextValueWriterPoison(&pWriter->Core);
 			return false;
 		}
-		return __xrtTextValueWriterUInt(pWriter->Core, iUnsigned);
+		return __xrtTextValueWriterUInt(&pWriter->Core, iUnsigned);
 	}
 	if ( Type == XVALUE_CHAR ) {
 		uint32 iCharacter;
 
 		if ( !xrtValueGetChar(pValue, &iCharacter) ) {
-			__xrtTextValueWriterPoison(pWriter->Core);
+			__xrtTextValueWriterPoison(&pWriter->Core);
 			return false;
 		}
 		return __xrtXlonWriterCharValue(pWriter, iCharacter);
 	}
 	if ( Type == XVALUE_FLOAT ) {
 		if ( !xrtValueGetFloat(pValue, &fValue) ) {
-			__xrtTextValueWriterPoison(pWriter->Core);
+			__xrtTextValueWriterPoison(&pWriter->Core);
 			return false;
 		}
 		return __xrtXlonWriterFloatValue(pWriter, fValue);
 	}
 	if ( Type == XVALUE_STRING ) {
 		if ( !xrtValueGetString(pValue, &Text) ) {
-			__xrtTextValueWriterPoison(pWriter->Core);
+			__xrtTextValueWriterPoison(&pWriter->Core);
 			return false;
 		}
-		return __xrtTextValueWriterString(pWriter->Core, Text);
+		return __xrtTextValueWriterString(&pWriter->Core, Text);
 	}
 	if ( Type == XVALUE_BYTES ) {
 		if ( !xrtValueGetBytes(pValue, &Data) ) {
-			__xrtTextValueWriterPoison(pWriter->Core);
+			__xrtTextValueWriterPoison(&pWriter->Core);
 			return false;
 		}
 		return __xrtXlonWriterBytesValue(pWriter, Data);
 	}
 	if ( Type == XVALUE_TIME ) {
 		if ( !xrtValueGetTime(pValue, &Time) ) {
-			__xrtTextValueWriterPoison(pWriter->Core);
+			__xrtTextValueWriterPoison(&pWriter->Core);
 			return false;
 		}
 		return __xrtXlonWriterTimeValue(pWriter, Time);
@@ -309263,7 +310353,7 @@ static bool __xrtXlonWriterTree(
 		xcurrency Value;
 
 		if ( !xrtValueGetCurrency(pValue, &Value) ) {
-			__xrtTextValueWriterPoison(pWriter->Core);
+			__xrtTextValueWriterPoison(&pWriter->Core);
 			return false;
 		}
 		return xrtXlonWriterCurrency(pWriter, Value);
@@ -309271,7 +310361,7 @@ static bool __xrtXlonWriterTree(
 	if ( Type == XVALUE_INT128 ) {
 		xint128 Value;
 		if ( !xrtValueGetInt128(pValue, &Value) ) {
-			__xrtTextValueWriterPoison(pWriter->Core);
+			__xrtTextValueWriterPoison(&pWriter->Core);
 			return false;
 		}
 		return xrtXlonWriterInt128(pWriter, &Value);
@@ -309279,7 +310369,7 @@ static bool __xrtXlonWriterTree(
 	if ( Type == XVALUE_UINT128 ) {
 		xuint128 Value;
 		if ( !xrtValueGetUInt128(pValue, &Value) ) {
-			__xrtTextValueWriterPoison(pWriter->Core);
+			__xrtTextValueWriterPoison(&pWriter->Core);
 			return false;
 		}
 		return xrtXlonWriterUInt128(pWriter, &Value);
@@ -309287,7 +310377,7 @@ static bool __xrtXlonWriterTree(
 	if ( Type == XVALUE_LONG_CURRENCY ) {
 		xlongcurrency Value;
 		if ( !xrtValueGetLongCurrency(pValue, &Value) ) {
-			__xrtTextValueWriterPoison(pWriter->Core);
+			__xrtTextValueWriterPoison(&pWriter->Core);
 			return false;
 		}
 		return xrtXlonWriterLongCurrency(pWriter, &Value);
@@ -309300,7 +310390,7 @@ static bool __xrtXlonWriterTree(
 		(Type != XVALUE_SET) && (Type != XVALUE_OBJECT)
 	) {
 		return __xrtTextValueWriterFail(
-			pWriter->Core,
+			&pWriter->Core,
 			XERR_UNSUPPORTED,
 			XTEXT_VALUE_WRITE_ERROR_UNSUPPORTED,
 			"Value type has no XLON representation"
@@ -309308,7 +310398,7 @@ static bool __xrtXlonWriterTree(
 	}
 	if ( iDepth >= pWriter->Config.MaxDepth ) {
 		return __xrtTextValueWriterFail(
-			pWriter->Core,
+			&pWriter->Core,
 			XERR_RANGE,
 			XTEXT_VALUE_WRITE_ERROR_LIMIT,
 			"XLON Value nesting exceeds configured depth"
@@ -309318,7 +310408,7 @@ static bool __xrtXlonWriterTree(
 	for ( size_t i = 0; i < iDepth; i++ ) {
 		if ( arrActive[i] == pIdentity ) {
 			return __xrtTextValueWriterFail(
-				pWriter->Core,
+				&pWriter->Core,
 				XERR_VALUE,
 				XTEXT_VALUE_WRITE_ERROR_STATE,
 				"cyclic Value graph cannot be written as XLON"
@@ -309383,7 +310473,7 @@ XRT_API xxlonwriter* xrtXlonWriterCreate(
 	const xxlonwriteconfig* pConfig
 )
 {
-	return __xrtXlonWriterCreate(pConfig, NULL, NULL, true);
+	return __xrtXlonWriterOpen(NULL, pConfig, NULL, NULL, true);
 }
 
 
@@ -309395,7 +310485,7 @@ XRT_API xxlonwriter* xrtXlonWriterCreateSink(
 	ptr pUserData
 )
 {
-	return __xrtXlonWriterCreate(pConfig, pWrite, pUserData, false);
+	return __xrtXlonWriterOpen(NULL, pConfig, pWrite, pUserData, false);
 }
 
 
@@ -309408,7 +310498,7 @@ XRT_API bool xrtXlonWriterObject(xxlonwriter* pWriter)
 		return false;
 	}
 	return __xrtTextValueWriterBegin(
-		pWriter->Core,
+		&pWriter->Core,
 		XTEXT_VALUE_CONTAINER_OBJECT
 	);
 }
@@ -309423,7 +310513,7 @@ XRT_API bool xrtXlonWriterArray(xxlonwriter* pWriter)
 		return false;
 	}
 	return __xrtTextValueWriterBegin(
-		pWriter->Core,
+		&pWriter->Core,
 		XTEXT_VALUE_CONTAINER_ARRAY
 	);
 }
@@ -309438,7 +310528,7 @@ XRT_API bool xrtXlonWriterIntMap(xxlonwriter* pWriter)
 		return false;
 	}
 	return __xrtTextValueWriterBegin(
-		pWriter->Core,
+		&pWriter->Core,
 		XTEXT_VALUE_CONTAINER_INT_MAP
 	);
 }
@@ -309453,7 +310543,7 @@ XRT_API bool xrtXlonWriterSet(xxlonwriter* pWriter)
 		return false;
 	}
 	return __xrtTextValueWriterBegin(
-		pWriter->Core,
+		&pWriter->Core,
 		XTEXT_VALUE_CONTAINER_SET
 	);
 }
@@ -309467,7 +310557,7 @@ XRT_API bool xrtXlonWriterEnd(xxlonwriter* pWriter)
 		__xrtErrorSetInvalidArgument();
 		return false;
 	}
-	return __xrtTextValueWriterEnd(pWriter->Core);
+	return __xrtTextValueWriterEnd(&pWriter->Core);
 }
 
 
@@ -309479,7 +310569,7 @@ XRT_API bool xrtXlonWriterName(xxlonwriter* pWriter, xstrview Name)
 		__xrtErrorSetInvalidArgument();
 		return false;
 	}
-	return __xrtTextValueWriterName(pWriter->Core, Name);
+	return __xrtTextValueWriterName(&pWriter->Core, Name);
 }
 
 
@@ -309491,7 +310581,7 @@ XRT_API bool xrtXlonWriterKey(xxlonwriter* pWriter, int64 iKey)
 		__xrtErrorSetInvalidArgument();
 		return false;
 	}
-	return __xrtTextValueWriterKey(pWriter->Core, iKey);
+	return __xrtTextValueWriterKey(&pWriter->Core, iKey);
 }
 
 
@@ -309503,7 +310593,7 @@ XRT_API bool xrtXlonWriterNull(xxlonwriter* pWriter)
 		__xrtErrorSetInvalidArgument();
 		return false;
 	}
-	return __xrtTextValueWriterNull(pWriter->Core);
+	return __xrtTextValueWriterNull(&pWriter->Core);
 }
 
 
@@ -309515,7 +310605,7 @@ XRT_API bool xrtXlonWriterBool(xxlonwriter* pWriter, bool bValue)
 		__xrtErrorSetInvalidArgument();
 		return false;
 	}
-	return __xrtTextValueWriterBool(pWriter->Core, bValue);
+	return __xrtTextValueWriterBool(&pWriter->Core, bValue);
 }
 
 
@@ -309527,7 +310617,7 @@ XRT_API bool xrtXlonWriterInt(xxlonwriter* pWriter, int64 iValue)
 		__xrtErrorSetInvalidArgument();
 		return false;
 	}
-	return __xrtTextValueWriterInt(pWriter->Core, iValue);
+	return __xrtTextValueWriterInt(&pWriter->Core, iValue);
 }
 
 
@@ -309539,7 +310629,7 @@ XRT_API bool xrtXlonWriterUInt(xxlonwriter* pWriter, uint64 iValue)
 		__xrtErrorSetInvalidArgument();
 		return false;
 	}
-	return __xrtTextValueWriterUInt(pWriter->Core, iValue);
+	return __xrtTextValueWriterUInt(&pWriter->Core, iValue);
 }
 
 
@@ -309575,7 +310665,7 @@ XRT_API bool xrtXlonWriterString(xxlonwriter* pWriter, xstrview Text)
 		__xrtErrorSetInvalidArgument();
 		return false;
 	}
-	return __xrtTextValueWriterString(pWriter->Core, Text);
+	return __xrtTextValueWriterString(&pWriter->Core, Text);
 }
 
 
@@ -309615,10 +310705,10 @@ XRT_API bool xrtXlonWriterCurrency(xxlonwriter* pWriter, xcurrency Value)
 		return false;
 	}
 	if ( !xrtCurrencyWrite(Value, sText, sizeof(sText), &iSize) ) {
-		__xrtTextValueWriterPoison(pWriter->Core);
+		__xrtTextValueWriterPoison(&pWriter->Core);
 		return false;
 	}
-	return __xrtTextValueWriterTag(pWriter->Core,
+	return __xrtTextValueWriterTag(&pWriter->Core,
 		XRT_STR_LITERAL("currency"), (xstrview){ sText, iSize });
 }
 
@@ -309630,10 +310720,10 @@ XRT_API bool xrtXlonWriterInt128(xxlonwriter* pWriter, const xint128* pValue)
 	size_t Size;
 	if ( !pWriter || !pValue ) { __xrtErrorSetInvalidArgument(); return false; }
 	if ( !xrtInt128Write(pValue, 10, Text, sizeof(Text), &Size, 0) ) {
-		__xrtTextValueWriterPoison(pWriter->Core);
+		__xrtTextValueWriterPoison(&pWriter->Core);
 		return false;
 	}
-	return __xrtTextValueWriterTag(pWriter->Core,
+	return __xrtTextValueWriterTag(&pWriter->Core,
 		XRT_STR_LITERAL("int128"), (xstrview){ Text, Size });
 }
 
@@ -309643,10 +310733,10 @@ XRT_API bool xrtXlonWriterUInt128(xxlonwriter* pWriter, const xuint128* pValue)
 	size_t Size;
 	if ( !pWriter || !pValue ) { __xrtErrorSetInvalidArgument(); return false; }
 	if ( !xrtUInt128Write(pValue, 10, Text, sizeof(Text), &Size, 0) ) {
-		__xrtTextValueWriterPoison(pWriter->Core);
+		__xrtTextValueWriterPoison(&pWriter->Core);
 		return false;
 	}
-	return __xrtTextValueWriterTag(pWriter->Core,
+	return __xrtTextValueWriterTag(&pWriter->Core,
 		XRT_STR_LITERAL("uint128"), (xstrview){ Text, Size });
 }
 
@@ -309656,10 +310746,10 @@ XRT_API bool xrtXlonWriterLongCurrency(xxlonwriter* pWriter, const xlongcurrency
 	size_t Size;
 	if ( !pWriter || !pValue ) { __xrtErrorSetInvalidArgument(); return false; }
 	if ( !xrtLongCurrencyWrite(pValue, Text, sizeof(Text), &Size) ) {
-		__xrtTextValueWriterPoison(pWriter->Core);
+		__xrtTextValueWriterPoison(&pWriter->Core);
 		return false;
 	}
-	return __xrtTextValueWriterTag(pWriter->Core,
+	return __xrtTextValueWriterTag(&pWriter->Core,
 		XRT_STR_LITERAL("longcurrency"), (xstrview){ Text, Size });
 }
 
@@ -309676,13 +310766,13 @@ XRT_API bool xrtXlonWriterTag(
 	}
 	if ( __xrtXlonReservedTag(Tag) ) {
 		return __xrtTextValueWriterFail(
-			pWriter->Core,
+			&pWriter->Core,
 			XERR_ARGUMENT,
 			XTEXT_VALUE_WRITE_ERROR_UNSUPPORTED,
 			"custom XLON tag uses a reserved name"
 		);
 	}
-	return __xrtTextValueWriterTag(pWriter->Core, Tag, Payload);
+	return __xrtTextValueWriterTag(&pWriter->Core, Tag, Payload);
 }
 
 
@@ -309702,7 +310792,7 @@ XRT_API bool xrtXlonWriterValue(
 	}
 	if ( __xrtXlonWriterSkipValue(pWriter, pValue) ) {
 		return __xrtTextValueWriterFail(
-			pWriter->Core,
+			&pWriter->Core,
 			XERR_UNSUPPORTED,
 			XTEXT_VALUE_WRITE_ERROR_UNSUPPORTED,
 			"root or direct XLON value cannot be skipped"
@@ -309710,7 +310800,7 @@ XRT_API bool xrtXlonWriterValue(
 	}
 	bResult = __xrtXlonWriterTree(pWriter, pValue, 0, arrActive);
 	if ( !bResult ) {
-		__xrtTextValueWriterPoison(pWriter->Core);
+		__xrtTextValueWriterPoison(&pWriter->Core);
 	}
 	return bResult;
 }
@@ -309724,7 +310814,7 @@ XRT_API bool xrtXlonWriterFinish(xxlonwriter* pWriter)
 		__xrtErrorSetInvalidArgument();
 		return false;
 	}
-	return __xrtTextValueWriterFinish(pWriter->Core);
+	return __xrtTextValueWriterFinish(&pWriter->Core);
 }
 
 
@@ -309736,7 +310826,7 @@ XRT_API str xrtXlonWriterTake(xxlonwriter* pWriter, size_t* pSize)
 		__xrtErrorSetInvalidArgument();
 		return NULL;
 	}
-	return __xrtTextValueWriterTake(pWriter->Core, pSize);
+	return __xrtTextValueWriterTake(&pWriter->Core, pSize);
 }
 
 
@@ -309747,7 +310837,7 @@ XRT_API void xrtXlonWriterFree(xxlonwriter* pWriter)
 	if ( pWriter == NULL ) {
 		return;
 	}
-	if ( __xrtTextValueWriterFree(pWriter->Core) ) {
+	if ( __xrtTextValueWriterUnit(&pWriter->Core) ) {
 		xrtFree(pWriter);
 	}
 }
@@ -309762,17 +310852,14 @@ XRT_API bool xrtXlonWrite(
 	ptr pUserData
 )
 {
-	xxlonwriter* pWriter;
+	xxlonwriter Writer;
 	bool bResult;
 
-	pWriter = xrtXlonWriterCreateSink(pConfig, pWrite, pUserData);
-	if ( pWriter == NULL ) {
+	if ( !__xrtXlonWriterOpen(&Writer, pConfig, pWrite, pUserData, false) ) {
 		return false;
 	}
-	bResult =
-		xrtXlonWriterValue(pWriter, pValue) &&
-		xrtXlonWriterFinish(pWriter);
-	xrtXlonWriterFree(pWriter);
+	bResult = xrtXlonWriterValue(&Writer, pValue) && xrtXlonWriterFinish(&Writer);
+	(void)__xrtTextValueWriterUnit(&Writer.Core);
 	return bResult;
 }
 
@@ -309786,26 +310873,20 @@ XRT_API str xrtXlonStringify(
 )
 {
 	xxlonwriteconfig Config;
-	xxlonwriter* pWriter;
-	str sText;
+	xxlonwriter Writer;
+	str sText = NULL;
 
 	xrtXlonWriteConfigInit(&Config);
 	if ( bPretty ) {
 		Config.Flags |= XXLON_WRITE_PRETTY;
 	}
-	pWriter = xrtXlonWriterCreate(&Config);
-	if ( pWriter == NULL ) {
+	if ( !__xrtXlonWriterOpen(&Writer, &Config, NULL, NULL, true) ) {
 		return NULL;
 	}
-	if (
-		!xrtXlonWriterValue(pWriter, pValue) ||
-		!xrtXlonWriterFinish(pWriter)
-	) {
-		xrtXlonWriterFree(pWriter);
-		return NULL;
+	if ( xrtXlonWriterValue(&Writer, pValue) && xrtXlonWriterFinish(&Writer) ) {
+		sText = xrtXlonWriterTake(&Writer, pSize);
 	}
-	sText = xrtXlonWriterTake(pWriter, pSize);
-	xrtXlonWriterFree(pWriter);
+	(void)__xrtTextValueWriterUnit(&Writer.Core);
 	return sText;
 }
 
@@ -310042,10 +311123,10 @@ XRT_API bool xrtJsonlErrorLocation(const xerror* pError, xjsonllocation* pLocati
 /* source: src/data/text_lines_read.c */
 /* ========================================================================== */
 
-#if defined(XRT_FEATURE_JSONL_READ) || \
-	defined(XRT_FEATURE_XLONL_READ)
+#if defined(XRT_FEATURE_JSONL_SCAN) || \
+	defined(XRT_FEATURE_XLONL_SCAN)
 
-#if defined(XRT_FEATURE_JSONL_READ) || defined(XRT_FEATURE_XLONL_READ)
+#if defined(XRT_FEATURE_JSONL_SCAN) || defined(XRT_FEATURE_XLONL_SCAN)
 
 /* 分隔符由扫描器处理；空白只接受 JSON 的 ASCII 空格、Tab、CR。 */
 static bool __xrtTextLinesBlank(xstrview Text)
@@ -310058,31 +311139,33 @@ static bool __xrtTextLinesBlank(xstrview Text)
 	return true;
 }
 
-/* 借用每个物理行，并在成功前保持汇总 Array 私有。 */
-xvalue* __xrtTextLinesRead(
+static bool __xrtTextLinesInputValid(
 	xstrview Text, const xtextlinesreadconfig* pConfig,
-	const xtextlinesformat* pFormat, bool bValidate
+	const xtextlinesformat* pFormat
 )
 {
-	xvalue* pArray;
-	xvalue* pItem = NULL;
-	size_t iStart = 0;
-	xtextlineslocation Location = { 0, 1, 1, 0 };
-	xtextvaluebudget Budget = { pConfig->MaxTotalValues, pConfig->MaxTotalDecodedBytes };
-
 	if ( (Text.Data == NULL) && (Text.Size != 0) ) {
 		__xrtErrorSetInvalidArgument();
-		return NULL;
+		return false;
 	}
 	if ( Text.Size > pConfig->MaxInputBytes ) {
 		__xrtTextLinesError(pFormat, XTEXT_LINES_LIMIT, XERR_RANGE,
 			"read", "input exceeds total byte limit", NULL, false);
-		return NULL;
+		return false;
 	}
-	pArray = bValidate ? xrtValueNull() : xrtValueArray();
-	if ( pArray == NULL ) {
-		return NULL;
-	}
+	return true;
+}
+
+/* 逐行借用输入；扫描器负责累计预算、错误位置与原因链。 */
+static bool __xrtTextLinesVisit(
+	xstrview Text, const xtextlinesreadconfig* pConfig, const xtextlinesformat* pFormat,
+	xtextlinesrecordproc Visit, ptr pState
+)
+{
+	size_t iStart = 0;
+	xtextlineslocation Location = { 0, 1, 1, 0 };
+	xtextvaluebudget Budget = { pConfig->MaxTotalValues, pConfig->MaxTotalDecodedBytes };
+
 	while ( iStart < Text.Size ) {
 		const char* pLf = (const char*)memchr(Text.Data + iStart, '\n', Text.Size - iStart);
 		size_t iEnd = pLf != NULL ? (size_t)(pLf - Text.Data) : Text.Size;
@@ -310097,22 +311180,22 @@ xvalue* __xrtTextLinesRead(
 		if ( iSize > pConfig->MaxLineBytes ) {
 			__xrtTextLinesError(pFormat, XTEXT_LINES_LIMIT, XERR_RANGE,
 				"read", "line exceeds record byte limit", &Location, false);
-			goto fail;
+			return false;
 		}
 		if ( __xrtTextLinesBlank(Record) ) {
 			if ( pConfig->RejectEmpty ) {
 				__xrtTextLinesError(pFormat, XTEXT_LINES_SYNTAX, XERR_PROTOCOL,
 					"read", "empty lines are rejected by configuration", &Location, false);
-				goto fail;
+				return false;
 			}
 		} else {
 			if ( Location.RecordIndex >= pConfig->MaxRecords ) {
 				__xrtTextLinesError(pFormat, XTEXT_LINES_LIMIT, XERR_RANGE,
 					"read", "record count exceeds configured limit", &Location, false);
-				goto fail;
+				return false;
 			}
-			pItem = pConfig->Read(Record, pConfig->Record, &Budget, bValidate);
-			if ( pItem == NULL ) {
+			xtextlinesrecordresult Result = Visit(Record, pConfig->Record, &Budget, pState);
+			if ( Result == XTEXT_LINES_RECORD_INVALID ) {
 				size_t iOffset, iLine, iColumn;
 				const xerror* pError = xrtGetError();
 				if ( (pError != NULL) && __xrtTextValueErrorLocation(pError, pFormat->RecordDomain,
@@ -310124,15 +311207,13 @@ xvalue* __xrtTextLinesRead(
 					(pError != NULL && xrtErrorKind(pError) == XERR_RANGE)
 						? XTEXT_LINES_LIMIT : XTEXT_LINES_RECORD,
 					XERR_PROTOCOL, "read", "record could not be decoded", &Location, true);
-				goto fail;
+				return false;
 			}
-			if ( !bValidate && !xrtValueArrayAppendTake(pArray, &pItem) ) {
+			if ( Result == XTEXT_LINES_RECORD_APPEND_FAILED ) {
 				__xrtTextLinesError(pFormat, XTEXT_LINES_RECORD, XERR_STATE,
 					"read", "record could not be added to array", &Location, true);
-				goto fail;
+				return false;
 			}
-			xrtValueRelease(pItem);
-			pItem = NULL;
 			Location.RecordIndex++;
 		}
 		if ( pLf == NULL ) {
@@ -310141,16 +311222,41 @@ xvalue* __xrtTextLinesRead(
 		iStart = iEnd + 1;
 		Location.Line++;
 	}
-	return pArray;
+	return true;
+}
 
-fail:
-	{
-		xerror* pError = xrtTakeError();
-		xrtValueRelease(pItem);
-		xrtValueRelease(pArray);
-		xrtSetErrorTake(pError);
+bool __xrtTextLinesValidate(
+	xstrview Text, const xtextlinesreadconfig* pConfig,
+	const xtextlinesformat* pFormat, xtextlinesrecordproc Visit
+)
+{
+	return __xrtTextLinesInputValid(Text, pConfig, pFormat) &&
+		__xrtTextLinesVisit(Text, pConfig, pFormat, Visit, NULL);
+}
+#endif
+
+#if defined(XRT_FEATURE_JSONL_READ) || defined(XRT_FEATURE_XLONL_READ)
+xvalue* __xrtTextLinesRead(
+	xstrview Text, const xtextlinesreadconfig* pConfig,
+	const xtextlinesformat* pFormat, xtextlinesrecordproc Visit
+)
+{
+	xtextlinesdom Dom = { 0 };
+	if ( !__xrtTextLinesInputValid(Text, pConfig, pFormat) ) {
+		return NULL;
 	}
-	return NULL;
+	Dom.Array = xrtValueArray();
+	if ( Dom.Array == NULL ) {
+		return NULL;
+	}
+	if ( !__xrtTextLinesVisit(Text, pConfig, pFormat, Visit, &Dom) ) {
+		xerror* pError = xrtTakeError();
+		xrtValueRelease(Dom.Item);
+		xrtValueRelease(Dom.Array);
+		xrtSetErrorTake(pError);
+		return NULL;
+	}
+	return Dom.Array;
 }
 #endif
 #endif
@@ -310160,7 +311266,7 @@ fail:
 /* source: src/data/jsonl_read.c */
 /* ========================================================================== */
 
-#if defined(XRT_FEATURE_JSONL_READ)
+#if defined(XRT_FEATURE_JSONL_SCAN)
 
 #if defined(XRT_FEATURE_JSONL_READ)
 
@@ -310187,7 +311293,9 @@ bool __xrtJsonlReadConfigValid(const xjsonlreadconfig* pConfig)
 	}
 	return true;
 }
+#endif
 
+#if defined(XRT_FEATURE_JSONL_SCAN)
 XRT_API void xrtJsonlReadConfigInit(xjsonlreadconfig* pConfig)
 {
 	if ( pConfig == NULL ) {
@@ -310201,15 +311309,48 @@ XRT_API void xrtJsonlReadConfigInit(xjsonlreadconfig* pConfig)
 	pConfig->MaxTotalValues = XJSON_VALUES_DEFAULT;
 }
 
-static xvalue* __xrtJsonlRecordRead(
-	xstrview Text, const void* pConfig, xtextvaluebudget* pBudget, bool bValidate
-)
+static xtextlinesreadconfig __xrtJsonlTextConfig(const xjsonlreadconfig* pConfig)
 {
-	return __xrtJsonReadBudget(Text, (const xjsonreadconfig*)pConfig, pBudget, bValidate);
+	return (xtextlinesreadconfig){
+		.RejectEmpty = (pConfig->Flags & XJSONL_READ_REJECT_EMPTY_LINES) != 0,
+		.MaxInputBytes = pConfig->MaxInputBytes,
+		.MaxLineBytes = pConfig->Record.MaxInputBytes,
+		.MaxRecords = pConfig->MaxRecords,
+		.MaxTotalValues = pConfig->MaxTotalValues,
+		.MaxTotalDecodedBytes = SIZE_MAX,
+		.Record = &pConfig->Record
+	};
 }
 
-static xvalue* __xrtJsonlRead(
-	xstrview Text, const xjsonlreadconfig* pConfig, bool bValidate
+static xtextlinesrecordresult __xrtJsonlRecordValidate(
+	xstrview Text, const void* pConfig, xtextvaluebudget* pBudget, ptr pState
+)
+{
+	(void)pState;
+	return __xrtJsonValidateBudget(Text, (const xjsonreadconfig*)pConfig, pBudget)
+		? XTEXT_LINES_RECORD_OK : XTEXT_LINES_RECORD_INVALID;
+}
+
+XRT_API bool xrtJsonlValid(xstrview Text)
+{
+	xjsonlreadconfig Config;
+	xrtJsonlReadConfigInit(&Config);
+	xtextlinesreadconfig Lines = __xrtJsonlTextConfig(&Config);
+	return __xrtTextLinesValidate(Text, &Lines, &__xrtJsonlFormat, __xrtJsonlRecordValidate);
+}
+#endif
+
+#if defined(XRT_FEATURE_JSONL_READ)
+static xtextlinesrecordresult __xrtJsonlRecordRead(
+	xstrview Text, const void* pConfig, xtextvaluebudget* pBudget, ptr pState
+)
+{
+	xvalue* pItem = __xrtJsonReadBudget(Text, (const xjsonreadconfig*)pConfig, pBudget);
+	return __xrtTextLinesAppend((xtextlinesdom*)pState, pItem);
+}
+
+XRT_API xvalue* xrtJsonlRead(
+	xstrview Text, const xjsonlreadconfig* pConfig
 )
 {
 	xjsonlreadconfig Snapshot;
@@ -310218,21 +311359,8 @@ static xvalue* __xrtJsonlRead(
 		return NULL;
 	}
 	Snapshot = *pConfig;
-	memset(&Config, 0, sizeof(Config));
-	Config.RejectEmpty = (Snapshot.Flags & XJSONL_READ_REJECT_EMPTY_LINES) != 0;
-	Config.MaxInputBytes = Snapshot.MaxInputBytes;
-	Config.MaxLineBytes = Snapshot.Record.MaxInputBytes;
-	Config.MaxRecords = Snapshot.MaxRecords;
-	Config.MaxTotalValues = Snapshot.MaxTotalValues;
-	Config.MaxTotalDecodedBytes = SIZE_MAX;
-	Config.Record = &Snapshot.Record;
-	Config.Read = __xrtJsonlRecordRead;
-	return __xrtTextLinesRead(Text, &Config, &__xrtJsonlFormat, bValidate);
-}
-
-XRT_API xvalue* xrtJsonlRead(xstrview Text, const xjsonlreadconfig* pConfig)
-{
-	return __xrtJsonlRead(Text, pConfig, false);
+	Config = __xrtJsonlTextConfig(&Snapshot);
+	return __xrtTextLinesRead(Text, &Config, &__xrtJsonlFormat, __xrtJsonlRecordRead);
 }
 
 XRT_API xvalue* xrtJsonlParse(xstrview Text)
@@ -310242,15 +311370,6 @@ XRT_API xvalue* xrtJsonlParse(xstrview Text)
 	return xrtJsonlRead(Text, &Config);
 }
 
-XRT_API bool xrtJsonlValid(xstrview Text)
-{
-	xjsonlreadconfig Config;
-	xvalue* pResult;
-	xrtJsonlReadConfigInit(&Config);
-	pResult = __xrtJsonlRead(Text, &Config, true);
-	xrtValueRelease(pResult);
-	return pResult != NULL;
-}
 #endif
 #endif
 
@@ -310586,7 +311705,7 @@ XRT_API bool xrtXlonlErrorLocation(const xerror* pError, xxlonllocation* pLocati
 /* source: src/data/xlonl_read.c */
 /* ========================================================================== */
 
-#if defined(XRT_FEATURE_XLONL_READ)
+#if defined(XRT_FEATURE_XLONL_SCAN)
 
 #if defined(XRT_FEATURE_XLONL_READ)
 
@@ -310614,7 +311733,9 @@ bool __xrtXlonlReadConfigValid(const xxlonlreadconfig* pConfig)
 	}
 	return true;
 }
+#endif
 
+#if defined(XRT_FEATURE_XLONL_SCAN)
 XRT_API void xrtXlonlReadConfigInit(xxlonlreadconfig* pConfig)
 {
 	if ( pConfig == NULL ) {
@@ -310629,15 +311750,48 @@ XRT_API void xrtXlonlReadConfigInit(xxlonlreadconfig* pConfig)
 	pConfig->MaxTotalDecodedBytes = XXLON_DECODED_DEFAULT;
 }
 
-static xvalue* __xrtXlonlRecordRead(
-	xstrview Text, const void* pConfig, xtextvaluebudget* pBudget, bool bValidate
-)
+static xtextlinesreadconfig __xrtXlonlTextConfig(const xxlonlreadconfig* pConfig)
 {
-	return __xrtXlonReadBudget(Text, (const xxlonreadconfig*)pConfig, pBudget, bValidate);
+	return (xtextlinesreadconfig){
+		.RejectEmpty = (pConfig->Flags & XXLONL_READ_REJECT_EMPTY_LINES) != 0,
+		.MaxInputBytes = pConfig->MaxInputBytes,
+		.MaxLineBytes = pConfig->Record.MaxInputBytes,
+		.MaxRecords = pConfig->MaxRecords,
+		.MaxTotalValues = pConfig->MaxTotalValues,
+		.MaxTotalDecodedBytes = pConfig->MaxTotalDecodedBytes,
+		.Record = &pConfig->Record
+	};
 }
 
-static xvalue* __xrtXlonlRead(
-	xstrview Text, const xxlonlreadconfig* pConfig, bool bValidate
+static xtextlinesrecordresult __xrtXlonlRecordValidate(
+	xstrview Text, const void* pConfig, xtextvaluebudget* pBudget, ptr pState
+)
+{
+	(void)pState;
+	return __xrtXlonValidateBudget(Text, (const xxlonreadconfig*)pConfig, pBudget)
+		? XTEXT_LINES_RECORD_OK : XTEXT_LINES_RECORD_INVALID;
+}
+
+XRT_API bool xrtXlonlValid(xstrview Text)
+{
+	xxlonlreadconfig Config;
+	xrtXlonlReadConfigInit(&Config);
+	xtextlinesreadconfig Lines = __xrtXlonlTextConfig(&Config);
+	return __xrtTextLinesValidate(Text, &Lines, &__xrtXlonlFormat, __xrtXlonlRecordValidate);
+}
+#endif
+
+#if defined(XRT_FEATURE_XLONL_READ)
+static xtextlinesrecordresult __xrtXlonlRecordRead(
+	xstrview Text, const void* pConfig, xtextvaluebudget* pBudget, ptr pState
+)
+{
+	xvalue* pItem = __xrtXlonReadBudget(Text, (const xxlonreadconfig*)pConfig, pBudget);
+	return __xrtTextLinesAppend((xtextlinesdom*)pState, pItem);
+}
+
+XRT_API xvalue* xrtXlonlRead(
+	xstrview Text, const xxlonlreadconfig* pConfig
 )
 {
 	xxlonlreadconfig Snapshot;
@@ -310646,21 +311800,8 @@ static xvalue* __xrtXlonlRead(
 		return NULL;
 	}
 	Snapshot = *pConfig;
-	memset(&Config, 0, sizeof(Config));
-	Config.RejectEmpty = (Snapshot.Flags & XXLONL_READ_REJECT_EMPTY_LINES) != 0;
-	Config.MaxInputBytes = Snapshot.MaxInputBytes;
-	Config.MaxLineBytes = Snapshot.Record.MaxInputBytes;
-	Config.MaxRecords = Snapshot.MaxRecords;
-	Config.MaxTotalValues = Snapshot.MaxTotalValues;
-	Config.MaxTotalDecodedBytes = Snapshot.MaxTotalDecodedBytes;
-	Config.Record = &Snapshot.Record;
-	Config.Read = __xrtXlonlRecordRead;
-	return __xrtTextLinesRead(Text, &Config, &__xrtXlonlFormat, bValidate);
-}
-
-XRT_API xvalue* xrtXlonlRead(xstrview Text, const xxlonlreadconfig* pConfig)
-{
-	return __xrtXlonlRead(Text, pConfig, false);
+	Config = __xrtXlonlTextConfig(&Snapshot);
+	return __xrtTextLinesRead(Text, &Config, &__xrtXlonlFormat, __xrtXlonlRecordRead);
 }
 
 XRT_API xvalue* xrtXlonlParse(xstrview Text)
@@ -310670,15 +311811,6 @@ XRT_API xvalue* xrtXlonlParse(xstrview Text)
 	return xrtXlonlRead(Text, &Config);
 }
 
-XRT_API bool xrtXlonlValid(xstrview Text)
-{
-	xxlonlreadconfig Config;
-	xvalue* pResult;
-	xrtXlonlReadConfigInit(&Config);
-	pResult = __xrtXlonlRead(Text, &Config, true);
-	xrtValueRelease(pResult);
-	return pResult != NULL;
-}
 #endif
 #endif
 
@@ -326920,6 +328052,15 @@ xsignalstate __xrtSignalState;
 
 static xonce __xrtSignalOnce = XRT_ONCE_INIT;
 
+/* Protected by Lock. The admission gate stays closed through restoration and
+ * teardown; Stopping only tells the dispatcher to exit after restoration. */
+static enum {
+	XRT_SIGNAL_SHUTDOWN_OPEN,
+	XRT_SIGNAL_SHUTDOWN_DRAINING,
+	XRT_SIGNAL_SHUTDOWN_RETRY
+} __xrtSignalShutdownPhase;
+static uint64 __xrtSignalShutdownGeneration;
+
 
 
 /* 返回跨平台信号表中的槽下标。 */
@@ -327202,21 +328343,35 @@ static bool __xrtSignalRestoreUnusedLocked(int iSlot);
 
 
 
+/* Reject new watches and native disposition changes while shutdown owns
+ * them, or while a failed shutdown still needs to be retried. */
+static bool __xrtSignalAdmissionLocked(cstr sOperation)
+{
+	if ( __xrtSignalShutdownPhase == XRT_SIGNAL_SHUTDOWN_OPEN ) {
+		return true;
+	}
+	__xrtSignalSetError(
+		XERR_STATE,
+		XSIGNAL_ERROR_STATE,
+		sOperation,
+		__xrtSignalShutdownPhase == XRT_SIGNAL_SHUTDOWN_DRAINING ?
+			"signal shutdown is in progress" :
+			"signal shutdown must be retried"
+	);
+	return false;
+}
+
+
+
 /* 在持锁状态下惰性创建平台唤醒资源与唯一调度线程。 */
 static bool __xrtSignalStartLocked(void)
 {
+	if ( !__xrtSignalAdmissionLocked("start") ) {
+		return false;
+	}
 	if ( __xrtSignalState.Running &&
 		!__xrtSignalState.DispatchFailed ) {
 		return true;
-	}
-	if ( __xrtSignalState.Stopping ) {
-		__xrtSignalSetError(
-			XERR_STATE,
-			XSIGNAL_ERROR_STATE,
-			"start",
-			"signal dispatcher is stopping"
-		);
-		return false;
 	}
 	if ( __xrtSignalState.DispatchFailed ) {
 		__xrtSignalSetSystemError(
@@ -327465,6 +328620,9 @@ static int32 __xrtSignalDispatchThread(ptr pData)
 				bReport = true;
 				__xrtSignalState.DispatchFailed = true;
 				__xrtSignalState.DispatchSystemCode = iSystemCode;
+			}
+			if ( bReport &&
+				__xrtSignalShutdownPhase == XRT_SIGNAL_SHUTDOWN_OPEN ) {
 				pRelease = __xrtSignalDetachLocked(XSIGNAL_NONE);
 				for ( uint32 i = 0; i < XRT_SIGNAL_SLOT_COUNT; i++ ) {
 					int iRestoreCode = 0;
@@ -327760,7 +328918,7 @@ XRT_API bool xrtSignalOff(xsignalwatch* pWatch)
 	while ( pWatch->CallbackActive && !bSelf ) {
 		(void)xrtCondWait(&__xrtSignalState.Idle, &__xrtSignalState.Lock);
 	}
-	if ( iSlot >= 0 ) {
+	if ( iSlot >= 0 && __xrtSignalShutdownPhase == XRT_SIGNAL_SHUTDOWN_OPEN ) {
 		bResult = __xrtSignalRestoreUnusedLocked(iSlot);
 	}
 	(void)xrtMutexUnlock(&__xrtSignalState.Lock);
@@ -327846,16 +329004,33 @@ static bool __xrtSignalSetMode(xsignal Code, xsignalslotmode Mode)
 	bool bResult;
 	int iSystemCode = 0;
 	int iSlot = __xrtSignalRequire(Code, true);
+	cstr sOperation = Mode == XRT_SIGNAL_SLOT_IGNORE ? "ignore" : "restore";
+	uint64 iGeneration;
 
 	if ( iSlot < 0 ) {
 		return false;
 	}
 	pSlot = &__xrtSignalState.Slots[iSlot];
 	(void)xrtMutexLock(&__xrtSignalState.Lock);
+	if ( !__xrtSignalAdmissionLocked(sOperation) ) {
+		(void)xrtMutexUnlock(&__xrtSignalState.Lock);
+		return false;
+	}
+	iGeneration = __xrtSignalShutdownGeneration;
 	pRelease = __xrtSignalDetachLocked(Code);
 	bSelf = __xrtSignalIsDispatcherLocked();
 	while ( __xrtSignalHasCallbackLocked(Code) && !bSelf ) {
 		(void)xrtCondWait(&__xrtSignalState.Idle, &__xrtSignalState.Lock);
+	}
+	/* Shutdown may have taken admission, even completed and restarted,
+	 * while the callback wait released Lock. Do not alter the new state. */
+	if ( __xrtSignalShutdownPhase != XRT_SIGNAL_SHUTDOWN_OPEN ||
+		iGeneration != __xrtSignalShutdownGeneration ) {
+		(void)xrtMutexUnlock(&__xrtSignalState.Lock);
+		__xrtSignalReleaseList(pRelease);
+		__xrtSignalSetError(XERR_STATE, XSIGNAL_ERROR_STATE, sOperation,
+			"signal disposition change interrupted by shutdown");
+		return false;
 	}
 	if ( Mode == XRT_SIGNAL_SLOT_DEFAULT ) {
 		bResult = __xrtSignalPlatformRestore((uint32)iSlot, &iSystemCode);
@@ -327869,7 +329044,7 @@ static bool __xrtSignalSetMode(xsignal Code, xsignalslotmode Mode)
 	__xrtSignalReleaseList(pRelease);
 	if ( !bResult ) {
 		__xrtSignalSetSystemError(
-			Mode == XRT_SIGNAL_SLOT_IGNORE ? "ignore" : "restore",
+			sOperation,
 			iSystemCode,
 			Mode == XRT_SIGNAL_SLOT_IGNORE ?
 				"native signal ignore failed" :
@@ -328063,9 +329238,20 @@ XRT_API bool xrtSignalShutdown(void)
 		);
 		return false;
 	}
+	/* Other shutdown callers (including cleanup reentry) must not wait on
+	 * or take ownership from the caller already draining. */
+	if ( __xrtSignalShutdownPhase == XRT_SIGNAL_SHUTDOWN_DRAINING ) {
+		(void)__xrtSignalAdmissionLocked("shutdown");
+		(void)xrtMutexUnlock(&__xrtSignalState.Lock);
+		return false;
+	}
+	__xrtSignalShutdownPhase = XRT_SIGNAL_SHUTDOWN_DRAINING;
 	pRelease = __xrtSignalDetachLocked(XSIGNAL_NONE);
 	while ( __xrtSignalHasCallbackLocked(XSIGNAL_NONE) ) {
-		(void)xrtCondWait(&__xrtSignalState.Idle, &__xrtSignalState.Lock);
+		if ( xrtCondWait(&__xrtSignalState.Idle, &__xrtSignalState.Lock) != XWAIT_OK ) {
+			pFirst = xrtTakeError();
+			goto RetryLocked;
+		}
 	}
 	for ( uint32 i = 0; i < XRT_SIGNAL_SLOT_COUNT; i++ ) {
 		int iSystemCode = 0;
@@ -328094,13 +329280,7 @@ XRT_API bool xrtSignalShutdown(void)
 		}
 	}
 	if ( !bRestore ) {
-		(void)xrtMutexUnlock(&__xrtSignalState.Lock);
-		__xrtSignalReleaseList(pRelease);
-		if ( pFirst != NULL ) {
-			xrtSetError(pFirst);
-			xrtErrorFree(pFirst);
-		}
-		return false;
+		goto RetryLocked;
 	}
 	__xrtSignalState.Stopping = true;
 	pDispatcher = __xrtSignalState.Dispatcher;
@@ -328109,9 +329289,14 @@ XRT_API bool xrtSignalShutdown(void)
 	}
 	(void)xrtMutexUnlock(&__xrtSignalState.Lock);
 	__xrtSignalReleaseList(pRelease);
+	pRelease = NULL;
 
 	if ( pDispatcher != NULL ) {
-		(void)xrtThreadWait(pDispatcher);
+		if ( xrtThreadWait(pDispatcher) != XWAIT_OK ) {
+			pFirst = xrtTakeError();
+			(void)xrtMutexLock(&__xrtSignalState.Lock);
+			goto RetryLocked;
+		}
 		xrtThreadDestroy(pDispatcher);
 	}
 	while ( xrtAtomic32Load(
@@ -328140,9 +329325,24 @@ XRT_API bool xrtSignalShutdown(void)
 			XMEMORY_ACQ_REL
 		);
 	}
+	++__xrtSignalShutdownGeneration;
+	__xrtSignalShutdownPhase = XRT_SIGNAL_SHUTDOWN_OPEN;
 	(void)xrtCondBroadcast(&__xrtSignalState.Idle);
 	(void)xrtMutexUnlock(&__xrtSignalState.Lock);
 	return true;
+
+RetryLocked:
+	/* Keep native resources live and admission closed on failure. Let a
+	 * later shutdown retry restoration or join from the retained state. */
+	(void)xrtMutexUnlock(&__xrtSignalState.Lock);
+	__xrtSignalReleaseList(pRelease);
+	(void)xrtMutexLock(&__xrtSignalState.Lock);
+	__xrtSignalShutdownPhase = XRT_SIGNAL_SHUTDOWN_RETRY;
+	(void)xrtMutexUnlock(&__xrtSignalState.Lock);
+	if ( pFirst != NULL ) {
+		xrtSetErrorTake(pFirst);
+	}
+	return false;
 }
 
 #endif
@@ -329083,6 +330283,11 @@ static int32 __xrtProcessWaiter(ptr pData)
 	#if defined(XRT_FEATURE_PROCESS_FUTURE)
 		__xrtProcessFutureComplete(pProcess);
 	#endif
+	#if (defined(_WIN32) || defined(_WIN64)) && defined(XRT_FEATURE_PROCESS_RUN) && defined(XRT_FEATURE_PROCESS_TERMINAL)
+		/* Publish direct exit before older ConPTY implementations wait for
+		 * the last output. The collector still joins this waiter. */
+		__xrtProcessCaptureTerminalRetire(pProcess);
+	#endif
 
 	__xrtProcessRelease(pProcess);
 	return bOk ? 0 : -1;
@@ -329134,7 +330339,7 @@ XRT_API bool xrtProcessShellConfigInit(
 
 
 /* 分配对象、启动平台进程并建立唯一后台等待者。 */
-static xprocess* __xrtOwnershipBody_ProcessSpawn(const xprocessconfig* pConfig)
+static xprocess* __xrtOwnershipBody_ProcessSpawn(const xprocessconfig* pConfig, bool bCaptureIo)
 {
 	xprocess* pProcess;
 	xprocessstatus Status;
@@ -329154,6 +330359,7 @@ static xprocess* __xrtOwnershipBody_ProcessSpawn(const xprocessconfig* pConfig)
 	pProcess->Status.Code = -1;
 	pProcess->NewGroup = pConfig->NewGroup;
 	pProcess->Terminal = pConfig->Terminal;
+	pProcess->CaptureIo = bCaptureIo;
 	#if defined(_WIN32) || defined(_WIN64)
 		#if defined(XRT_FEATURE_PROCESS_TERMINAL)
 			pProcess->TerminalHandle = NULL;
@@ -329211,6 +330417,9 @@ fail_running:
 	xerror* pFailure = xrtTakeError();
 	(void)__xrtProcessPlatformKillTree(pProcess);
 	(void)__xrtProcessPlatformKill(pProcess);
+	/* There is no reader on this failure path. Older ConPTY closes can
+	 * block on a full output pipe, so retire our read end before waiting. */
+	(void)__xrtProcessPlatformClose(pProcess, XPROCESS_STDOUT);
 	memset(&Status, 0, sizeof(Status));
 	(void)__xrtProcessPlatformWait(pProcess, &Status);
 	__xrtProcessPlatformUnit(pProcess);
@@ -329225,8 +330434,15 @@ fail_running:
 
 XRT_API xprocess* xrtProcessSpawn(const xprocessconfig* pConfig)
 {
-	XRT_OWNERSHIP_MUTATION_RETURN(xprocess*, NULL, __xrtOwnershipBody_ProcessSpawn(pConfig));
+	XRT_OWNERSHIP_MUTATION_RETURN(xprocess*, NULL, __xrtOwnershipBody_ProcessSpawn(pConfig, false));
 }
+
+#if defined(XRT_FEATURE_PROCESS_RUN)
+xprocess* __xrtProcessSpawnCapture(const xprocessconfig* pConfig)
+{
+	XRT_OWNERSHIP_MUTATION_RETURN(xprocess*, NULL, __xrtOwnershipBody_ProcessSpawn(pConfig, true));
+}
+#endif
 
 
 
@@ -329712,6 +330928,17 @@ XRT_API bool xrtProcessKillTree(xprocess* pProcess)
 
 #if defined(XRT_FEATURE_PROCESS) && \
 	(defined(_WIN32) || defined(_WIN64))
+
+#if defined(XRT_FEATURE_PROCESS_RUN) || defined(XRT_FEATURE_PROCESS_PIPE)
+	#include <stdio.h>
+	#ifndef PIPE_REJECT_REMOTE_CLIENTS
+		#define PIPE_REJECT_REMOTE_CLIENTS 0x00000008u
+	#endif
+	#if defined(__TINYC__)
+		BOOL WINAPI GetNamedPipeClientProcessId(HANDLE Pipe, PULONG ProcessId);
+		BOOL WINAPI CancelIoEx(HANDLE File, LPOVERLAPPED Operation);
+	#endif
+#endif
 
 #if !defined(EXTENDED_STARTUPINFO_PRESENT)
 	#define EXTENDED_STARTUPINFO_PRESENT 0x00080000u
@@ -330570,10 +331797,49 @@ static HANDLE __xrtProcessHandleDuplicate(HANDLE hSource)
 
 
 
+#if defined(XRT_FEATURE_PROCESS_RUN) || defined(XRT_FEATURE_PROCESS_PIPE)
+bool __xrtProcessWinPipePair(bool bParentReads, HANDLE* pRead, HANDLE* pWrite)
+{
+	static volatile LONG Sequence;
+	char Name[96];
+	DWORD iPid = GetCurrentProcessId();
+	DWORD iSequence = (DWORD)InterlockedIncrement(&Sequence);
+	int iLength = snprintf(Name, sizeof(Name), "\\\\.\\pipe\\xrt.process.%08lx.%08lx",
+		(unsigned long)iPid, (unsigned long)iSequence);
+	if ( iLength < 0 || (size_t)iLength >= sizeof(Name) ) {
+		SetLastError(ERROR_INVALID_NAME);
+		return false;
+	}
+	DWORD iAccess = PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE;
+	if ( bParentReads ) iAccess |= FILE_FLAG_OVERLAPPED;
+	HANDLE hRead = CreateNamedPipeA(Name, iAccess, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE |
+		PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 0, 16384, 0, NULL);
+	if ( hRead == INVALID_HANDLE_VALUE ) return false;
+	HANDLE hWrite = CreateFileA(Name, GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+		bParentReads ? 0 : FILE_FLAG_OVERLAPPED, NULL);
+	DWORD iError = hWrite == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+	if ( !iError ) {
+		ULONG iPeer;
+		if ( !GetNamedPipeClientProcessId(hRead, &iPeer) ) iError = GetLastError();
+		else if ( iPeer != iPid ) iError = ERROR_ACCESS_DENIED;
+	}
+	if ( iError ) {
+		if ( hWrite != INVALID_HANDLE_VALUE ) (void)CloseHandle(hWrite);
+		(void)CloseHandle(hRead);
+		SetLastError(iError);
+		return false;
+	}
+	*pRead = hRead;
+	*pWrite = hWrite;
+	return true;
+}
+#endif
+
 /* 为一个标准流创建子端句柄和可选父端管道。 */
 static bool __xrtProcessStdioPrepare(
 	xprocessstream Stream,
 	xprocessio Io,
+	bool bCaptureIo,
 	HANDLE* pChild,
 	HANDLE* pParent
 )
@@ -330590,6 +331856,24 @@ static bool __xrtProcessStdioPrepare(
 	Security.nLength = sizeof(Security);
 	Security.bInheritHandle = TRUE;
 	if ( Io.Mode == XPROCESS_IO_PIPE ) {
+		#if defined(XRT_FEATURE_PROCESS_RUN)
+		if ( bCaptureIo ) {
+			if ( !__xrtProcessWinPipePair(Stream != XPROCESS_STDIN, &hRead, &hWrite) ) return false;
+			HANDLE hChild = Stream == XPROCESS_STDIN ? hRead : hWrite;
+			if ( !SetHandleInformation(hChild, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) ) {
+				DWORD iError = GetLastError();
+				(void)CloseHandle(hRead);
+				(void)CloseHandle(hWrite);
+				SetLastError(iError);
+				return false;
+			}
+			*pChild = hChild;
+			*pParent = Stream == XPROCESS_STDIN ? hWrite : hRead;
+			return true;
+		}
+		#else
+			(void)bCaptureIo;
+		#endif
 		if ( !CreatePipe(&hRead, &hWrite, &Security, 0u) ) {
 			return false;
 		}
@@ -330784,8 +332068,18 @@ bool __xrtProcessTerminalSpawnWindows(
 		);
 		goto cleanup;
 	}
-	if ( !CreatePipe(&hInputRead, &hInputWrite, NULL, 0u) ||
-		!CreatePipe(&hOutputRead, &hOutputWrite, NULL, 0u) ) {
+	bool bPipes;
+	#if defined(XRT_FEATURE_PROCESS_RUN)
+	if ( pProcess->CaptureIo ) {
+		bPipes = __xrtProcessWinPipePair(false, &hInputRead, &hInputWrite) &&
+			__xrtProcessWinPipePair(true, &hOutputRead, &hOutputWrite);
+	} else
+	#endif
+	{
+		bPipes = CreatePipe(&hInputRead, &hInputWrite, NULL, 0u) &&
+			CreatePipe(&hOutputRead, &hOutputWrite, NULL, 0u);
+	}
+	if ( !bPipes ) {
 		iError = (int)GetLastError();
 		__xrtProcessErrorSet(
 			__xrtSystemErrorKind(iError),
@@ -330949,11 +332243,10 @@ bool __xrtProcessTerminalSpawnWindows(
 
 cleanup:
 	if ( bCreated && !bOk ) {
-		if ( hJob != NULL ) {
-			(void)TerminateJobObject(hJob, 1u);
-		} else if ( Info.hProcess != NULL ) {
-			(void)TerminateProcess(Info.hProcess, 1u);
-		}
+		/* Assignment to the job can itself be the failure. Always stop the
+		 * direct process before waiting, even if a job already exists. */
+		if ( hJob != NULL ) (void)TerminateJobObject(hJob, 1u);
+		if ( Info.hProcess != NULL ) (void)TerminateProcess(Info.hProcess, 1u);
 		if ( Info.hProcess != NULL ) {
 			(void)WaitForSingleObject(Info.hProcess, INFINITE);
 		}
@@ -330963,6 +332256,10 @@ cleanup:
 	}
 	xrtFree(pAttributes);
 	if ( hTerminal != NULL ) {
+		/* A failed spawn has no output reader. Break the pipe before the
+		 * possibly synchronous ConPTY close on Windows versions before 24H2. */
+		__xrtProcessHandleClose(&hOutputRead);
+		__xrtProcessHandleClose(&hInputWrite);
 		Api.Close(hTerminal);
 	}
 	__xrtProcessHandleClose(&hInputRead);
@@ -331040,6 +332337,7 @@ bool __xrtProcessPlatformSpawn(
 	if ( !__xrtProcessStdioPrepare(
 		XPROCESS_STDIN,
 		pConfig->Stdin,
+		pProcess->CaptureIo,
 		&hChildIn,
 		&hParentIn
 	) ) {
@@ -331056,6 +332354,7 @@ bool __xrtProcessPlatformSpawn(
 	if ( !__xrtProcessStdioPrepare(
 		XPROCESS_STDOUT,
 		pConfig->Stdout,
+		pProcess->CaptureIo,
 		&hChildOut,
 		&hParentOut
 	) ) {
@@ -331074,6 +332373,7 @@ bool __xrtProcessPlatformSpawn(
 	} else if ( !__xrtProcessStdioPrepare(
 		XPROCESS_STDERR,
 		pConfig->Stderr,
+		pProcess->CaptureIo,
 		&hChildErr,
 		&hParentErr
 	) ) {
@@ -331221,11 +332521,10 @@ bool __xrtProcessPlatformSpawn(
 
 cleanup:
 	if ( bCreated && !bOk ) {
-		if ( hJob != NULL ) {
-			(void)TerminateJobObject(hJob, 1u);
-		} else if ( Info.hProcess != NULL ) {
-			(void)TerminateProcess(Info.hProcess, 1u);
-		}
+		/* Assignment to the job can itself be the failure. Always stop the
+		 * direct process before waiting, even if a job already exists. */
+		if ( hJob != NULL ) (void)TerminateJobObject(hJob, 1u);
+		if ( Info.hProcess != NULL ) (void)TerminateProcess(Info.hProcess, 1u);
 		if ( Info.hProcess != NULL ) {
 			(void)WaitForSingleObject(Info.hProcess, INFINITE);
 		}
@@ -331297,18 +332596,23 @@ bool __xrtProcessPlatformWait(
 	pStatus->Kind = XPROCESS_EXIT_CODE;
 	pStatus->Code = (int32)iCode;
 	#if defined(XRT_FEATURE_PROCESS_TERMINAL)
-		if ( pProcess->Terminal ) {
+		if ( pProcess->Terminal && !pProcess->CaptureIo ) {
 			__xrtProcessTerminalClose(pProcess);
 		}
 	#endif
 	return true;
 }
 
-
+#if defined(XRT_FEATURE_PROCESS_RUN) && defined(XRT_FEATURE_PROCESS_TERMINAL)
+void __xrtProcessCaptureTerminalRetire(xprocess* pProcess)
+{
+	if ( pProcess->CaptureIo && pProcess->Terminal ) __xrtProcessTerminalClose(pProcess);
+}
+#endif
 
 /* Acquire an operation-owned, non-inheritable handle while the slot is
  * protected. Close may retire the slot afterwards, never this private loan. */
-static HANDLE __xrtProcessIoAcquire(xprocess* pProcess, xprocessstream Stream)
+static HANDLE __xrtProcessIoAcquire(xprocess* pProcess, xprocessstream Stream, bool* pClosed)
 {
 	HANDLE hSource;
 	HANDLE hCopy = INVALID_HANDLE_VALUE;
@@ -331329,6 +332633,10 @@ static HANDLE __xrtProcessIoAcquire(xprocess* pProcess, xprocessstream Stream)
 		return INVALID_HANDLE_VALUE;
 	}
 	if ( (hSource == NULL) || (hSource == INVALID_HANDLE_VALUE) ) {
+		if ( pClosed ) {
+			*pClosed = true;
+			return hCopy;
+		}
 		__xrtProcessErrorSet(XERR_CLOSED,
 			bWrite ? XPROCESS_ERROR_WRITE : XPROCESS_ERROR_READ,
 			bWrite ? "write" : "read", "process pipe is closed", 0);
@@ -331362,7 +332670,7 @@ int64 __xrtProcessPlatformRead(
 	size_t iSize
 )
 {
-	HANDLE hHandle = __xrtProcessIoAcquire(pProcess, Stream);
+	HANDLE hHandle = __xrtProcessIoAcquire(pProcess, Stream, NULL);
 	DWORD iRead = 0u;
 	DWORD iChunk = iSize > UINT32_MAX ? UINT32_MAX : (DWORD)iSize;
 	bool bRead, bEof, bReleased;
@@ -331386,7 +332694,7 @@ int64 __xrtProcessPlatformWrite(
 	size_t iSize
 )
 {
-	HANDLE hHandle = __xrtProcessIoAcquire(pProcess, XPROCESS_STDIN);
+	HANDLE hHandle = __xrtProcessIoAcquire(pProcess, XPROCESS_STDIN, NULL);
 	DWORD iWritten = 0u;
 	DWORD iChunk = iSize > UINT32_MAX ? UINT32_MAX : (DWORD)iSize;
 	bool bWritten, bReleased;
@@ -331403,6 +332711,115 @@ int64 __xrtProcessPlatformWrite(
 }
 
 
+
+#if defined(XRT_FEATURE_PROCESS_RUN)
+bool __xrtProcessRunIoWakeInit(xprocessruniowake* pWake)
+{
+	pWake->Event = CreateEventW(NULL, TRUE, FALSE, NULL);
+	if ( pWake->Event ) return true;
+	int iError = (int)GetLastError();
+	__xrtProcessErrorSet(__xrtSystemErrorKind(iError), XPROCESS_ERROR_PIPE,
+		"capture.wake", "process capture wake event could not be created", iError);
+	return false;
+}
+
+void __xrtProcessRunIoWakeSignal(xprocessruniowake* pWake)
+{
+	(void)SetEvent(pWake->Event);
+}
+
+void __xrtProcessRunIoWakeUnit(xprocessruniowake* pWake)
+{
+	if ( pWake->Event ) (void)CloseHandle(pWake->Event);
+}
+
+xwaitresult __xrtProcessRunTransfer(xprocess* pProcess, xprocessstream Stream,
+	void* pRead, const void* pWrite, size_t iSize, size_t* pCount,
+	xprocessruniowake* pWake, double Deadline)
+{
+	int64 iRemaining;
+	xwaitresult Result = __xrtProcessRunIoBudget(pWake, Deadline, &iRemaining);
+	*pCount = 0;
+	if ( Result != XWAIT_OK ) return Result;
+	bool bClosed = false;
+	HANDLE hPipe = __xrtProcessIoAcquire(pProcess, Stream, &bClosed);
+	if ( hPipe == INVALID_HANDLE_VALUE ) return bClosed ? XWAIT_CLOSED : XWAIT_ERROR;
+
+	OVERLAPPED Operation = {0};
+	Operation.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+	DWORD iDone = 0, iError = Operation.hEvent ? 0 : GetLastError();
+	bool bPending = false;
+	if ( Operation.hEvent ) {
+		HANDLE hEvent = Operation.hEvent;
+		/* A zero-byte WriteFile by the peer is not pipe closure. */
+		for ( ;; ) {
+			Result = __xrtProcessRunIoBudget(pWake, Deadline, &iRemaining);
+			if ( Result != XWAIT_OK ) break;
+			Operation = (OVERLAPPED){0};
+			Operation.hEvent = hEvent;
+			iDone = 0;
+			iError = 0;
+			/* The corresponding child (including ConPTY) sees a synchronous handle. */
+			DWORD iChunk = iSize > 16384u ? 16384u : (DWORD)iSize;
+			BOOL bOk = pRead ? ReadFile(hPipe, pRead, iChunk, &iDone, &Operation) :
+				WriteFile(hPipe, pWrite, iChunk, &iDone, &Operation);
+			if ( !bOk ) iError = GetLastError();
+			/* Query the kernel count for both synchronous completion of an
+			 * overlapped call and for an operation that completed later. */
+			bPending = bOk || iError == ERROR_IO_PENDING;
+			while ( bPending ) {
+				/* Observe a completed operation first, including EOF racing the deadline. */
+				if ( GetOverlappedResult(hPipe, &Operation, &iDone, FALSE) ) {
+					iError = 0;
+					bPending = false;
+					break;
+				}
+				iError = GetLastError();
+				if ( iError != ERROR_IO_INCOMPLETE ) {
+					bPending = false;
+					break;
+				}
+				Result = __xrtProcessRunIoBudget(pWake, Deadline, &iRemaining);
+				if ( Result != XWAIT_OK ) break;
+				HANDLE Events[2] = {Operation.hEvent, pWake->Event};
+				/* Also bound the wait if cancel dispatch is delayed by another observer. */
+				DWORD iDelay = iRemaining < 0 || iRemaining > XRT_PROCESS_IO_TOKEN_CHECK_MS ?
+					XRT_PROCESS_IO_TOKEN_CHECK_MS : (DWORD)iRemaining;
+				DWORD iWait = WaitForMultipleObjects(2, Events, FALSE, iDelay);
+				if ( iWait == WAIT_FAILED ) {
+					iError = GetLastError();
+					break;
+				}
+			}
+			if ( bPending || iError || iDone || !pRead ) break;
+		}
+	}
+	if ( bPending ) {
+		/* CancelIoEx is a request, not a join. Always retire the exact request
+		 * while its buffer, OVERLAPPED, event and handle are still alive. */
+		(void)CancelIoEx(hPipe, &Operation);
+		BOOL bCompleted = GetOverlappedResult(hPipe, &Operation, &iDone, TRUE);
+		if ( Result != XWAIT_OK && bCompleted ) *pCount = (size_t)iDone;
+	}
+	if ( Operation.hEvent ) (void)CloseHandle(Operation.hEvent);
+	if ( Result != XWAIT_OK ) {
+		bool bReportRelease = Result != XWAIT_ERROR;
+		if ( !__xrtProcessIoRelease(hPipe, bReportRelease) && bReportRelease ) return XWAIT_ERROR;
+		return Result;
+	}
+	if ( !iError || iError == ERROR_BROKEN_PIPE || iError == ERROR_HANDLE_EOF ||
+		 iError == ERROR_PIPE_NOT_CONNECTED || iError == ERROR_NO_DATA ) {
+		if ( !__xrtProcessIoRelease(hPipe, true) ) return XWAIT_ERROR;
+		if ( !iError ) *pCount = (size_t)iDone;
+		return !pRead && !*pCount ? XWAIT_CLOSED : XWAIT_OK;
+	}
+	(void)__xrtProcessIoRelease(hPipe, false);
+	__xrtProcessErrorSet(__xrtSystemErrorKind((int)iError),
+		pRead ? XPROCESS_ERROR_READ : XPROCESS_ERROR_WRITE,
+		pRead ? "capture.read" : "capture.write", "process capture transfer failed", (int)iError);
+	return XWAIT_ERROR;
+}
+#endif
 
 /* 在 Process 锁下取走一个句柄，再在锁外关闭。 */
 bool __xrtProcessPlatformClose(
@@ -331449,12 +332866,12 @@ bool __xrtProcessPlatformClose(
 /* 释放全部 Windows 句柄；调用时对象已经没有并发访问者。 */
 void __xrtProcessPlatformUnit(xprocess* pProcess)
 {
-	#if defined(XRT_FEATURE_PROCESS_TERMINAL)
-		__xrtProcessTerminalClose(pProcess);
-	#endif
 	__xrtProcessHandleClose(&pProcess->Stdin);
 	__xrtProcessHandleClose(&pProcess->Stdout);
 	__xrtProcessHandleClose(&pProcess->Stderr);
+	#if defined(XRT_FEATURE_PROCESS_TERMINAL)
+		__xrtProcessTerminalClose(pProcess);
+	#endif
 	if ( pProcess->Process != NULL ) {
 		(void)CloseHandle(pProcess->Process);
 		pProcess->Process = NULL;
@@ -331620,6 +333037,9 @@ bool __xrtProcessPlatformKillTree(xprocess* pProcess)
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#if defined(XRT_FEATURE_PROCESS_RUN)
+	#include <poll.h>
+#endif
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -331745,6 +333165,25 @@ static bool __xrtProcessPipe(int pPipe[2])
 }
 
 
+
+#if defined(XRT_FEATURE_PROCESS_RUN)
+static bool __xrtProcessCaptureNonblocking(int iFd)
+{
+	if ( iFd < 0 ) return true;
+	int iFlags = fcntl(iFd, F_GETFL, 0);
+	return iFlags >= 0 && fcntl(iFd, F_SETFL, iFlags | O_NONBLOCK) == 0;
+}
+
+static bool __xrtProcessCapturePrepare(int iIn, int iOut, int iErr)
+{
+	if ( __xrtProcessCaptureNonblocking(iIn) &&
+		 __xrtProcessCaptureNonblocking(iOut) && __xrtProcessCaptureNonblocking(iErr) ) return true;
+	int iError = errno;
+	__xrtProcessErrorSet(__xrtSystemErrorKind(iError), XPROCESS_ERROR_PIPE,
+		"capture.pipe", "process capture endpoints could not be made nonblocking", iError);
+	return false;
+}
+#endif
 
 /* stdin 使用 socketpair，使写端可以通过 MSG_NOSIGNAL 避免终止父进程。 */
 static bool __xrtProcessInputPipe(int pPipe[2])
@@ -332402,6 +333841,10 @@ static bool __xrtProcessTerminalSpawnPosix(
 		);
 		goto cleanup;
 	}
+	#if defined(XRT_FEATURE_PROCESS_RUN)
+		/* The PTY slave is opened separately and remains blocking. */
+		if ( pProcess->CaptureIo && !__xrtProcessCapturePrepare(-1, iMaster, -1) ) goto cleanup;
+	#endif
 	/* 窗口尺寸只在 slave 上设置；Darwin 不接受 master 的 TIOCSWINSZ。 */
 	Size.ws_col = (unsigned short)pConfig->Columns;
 	Size.ws_row = (unsigned short)pConfig->Rows;
@@ -332642,6 +334085,9 @@ bool __xrtProcessPlatformSpawn(
 		);
 		goto cleanup;
 	}
+	#if defined(XRT_FEATURE_PROCESS_RUN)
+		if ( pProcess->CaptureIo && !__xrtProcessCapturePrepare(iParentIn, iParentOut, iParentErr) ) goto cleanup;
+	#endif
 	iPid = fork();
 	if ( iPid < 0 ) {
 		iError = errno;
@@ -332834,7 +334280,7 @@ bool __xrtProcessPlatformWait(
 
 /* Acquire an operation-owned close-on-exec fd under the slot lock. A
  * concurrent Close retires future operations, not this operation's endpoint. */
-static int __xrtProcessIoAcquire(xprocess* pProcess, xprocessstream Stream)
+static int __xrtProcessIoAcquire(xprocess* pProcess, xprocessstream Stream, bool* pClosed)
 {
 	int iSource, iCopy = -1, iError = 0;
 	bool bWrite = Stream == XPROCESS_STDIN;
@@ -332847,7 +334293,9 @@ static int __xrtProcessIoAcquire(xprocess* pProcess, xprocessstream Stream)
 		if (iCopy >= 0) (void)close(iCopy);
 		return -1;
 	}
-	if (iSource < 0) {
+	if (iSource < 0 && pClosed) {
+		*pClosed = true;
+	} else if (iSource < 0) {
 		__xrtProcessErrorSet(XERR_CLOSED,
 			bWrite ? XPROCESS_ERROR_WRITE : XPROCESS_ERROR_READ,
 			bWrite ? "write" : "read", "process pipe is closed", 0);
@@ -332881,7 +334329,7 @@ int64 __xrtProcessPlatformRead(
 	size_t iSize
 )
 {
-	int iFd = __xrtProcessIoAcquire(pProcess, Stream), iError;
+	int iFd = __xrtProcessIoAcquire(pProcess, Stream, NULL), iError;
 	ssize_t iRead;
 	bool bEof = false, bReleased;
 	size_t iChunk = iSize > (size_t)SSIZE_MAX ? (size_t)SSIZE_MAX : iSize;
@@ -332908,7 +334356,7 @@ int64 __xrtProcessPlatformWrite(
 	size_t iSize
 )
 {
-	int iFd = __xrtProcessIoAcquire(pProcess, XPROCESS_STDIN), iError;
+	int iFd = __xrtProcessIoAcquire(pProcess, XPROCESS_STDIN, NULL), iError;
 	ssize_t iWritten;
 	bool bReleased;
 	size_t iChunk = iSize > (size_t)SSIZE_MAX ? (size_t)SSIZE_MAX : iSize;
@@ -332937,6 +334385,102 @@ int64 __xrtProcessPlatformWrite(
 }
 
 
+
+#if defined(XRT_FEATURE_PROCESS_RUN)
+bool __xrtProcessRunIoWakeInit(xprocessruniowake* pWake)
+{
+	if ( __xrtProcessPipe(pWake->Fds) && __xrtProcessCaptureNonblocking(pWake->Fds[1]) ) return true;
+	int iError = errno;
+	__xrtProcessRunIoWakeUnit(pWake);
+	__xrtProcessErrorSet(__xrtSystemErrorKind(iError), XPROCESS_ERROR_PIPE,
+		"capture.wake", "process capture wake pipe could not be created", iError);
+	return false;
+}
+
+void __xrtProcessRunIoWakeSignal(xprocessruniowake* pWake)
+{
+	/* Never consume the byte: every current or later poll must see cancellation. */
+	int iSaved = errno;
+	unsigned char iByte = 1;
+	ssize_t iResult;
+	do { iResult = write(pWake->Fds[1], &iByte, 1); }
+	while ( iResult < 0 && errno == EINTR );
+	errno = iSaved;
+}
+
+void __xrtProcessRunIoWakeUnit(xprocessruniowake* pWake)
+{
+	__xrtProcessFdClose(&pWake->Fds[1]);
+	__xrtProcessFdClose(&pWake->Fds[0]);
+}
+
+xwaitresult __xrtProcessRunTransfer(xprocess* pProcess, xprocessstream Stream,
+	void* pRead, const void* pWrite, size_t iSize, size_t* pCount,
+	xprocessruniowake* pWake, double Deadline)
+{
+	int64 iRemaining;
+	xwaitresult Result = __xrtProcessRunIoBudget(pWake, Deadline, &iRemaining);
+	*pCount = 0;
+	if ( Result != XWAIT_OK ) return Result;
+
+	bool bClosed = false;
+	int iFd = __xrtProcessIoAcquire(pProcess, Stream, &bClosed);
+	if ( iFd < 0 ) return bClosed ? XWAIT_CLOSED : XWAIT_ERROR;
+	struct pollfd Fds[2] = {{pWake->Fds[0], POLLIN, 0}, {iFd, pRead ? POLLIN : POLLOUT, 0}};
+	/* Bound each operation as well as the poll; no borrowed buffer remains
+	 * in a kernel operation once the function returns. */
+	if ( iSize > 16384u ) iSize = 16384u;
+	for ( ;; ) {
+		Result = __xrtProcessRunIoBudget(pWake, Deadline, &iRemaining);
+		if ( Result != XWAIT_OK ) break;
+		/* Recheck the token periodically even if its notifier has not yet run. */
+		int iDelay = iRemaining < 0 || iRemaining > XRT_PROCESS_IO_TOKEN_CHECK_MS ?
+			XRT_PROCESS_IO_TOKEN_CHECK_MS : (int)iRemaining;
+		int iReady = poll(Fds, 2, iDelay);
+		if ( iReady == 0 || (iReady < 0 && errno == EINTR) ) continue;
+		int iError = iReady < 0 ? errno : 0;
+		if ( iReady > 0 && !(Fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) &&
+			 !(Fds[1].revents & POLLNVAL) ) {
+			Result = __xrtProcessRunIoBudget(pWake, Deadline, &iRemaining);
+			if ( Result != XWAIT_OK ) break;
+			if ( !Fds[1].revents ) continue;
+			ssize_t iDone;
+			if ( pRead ) iDone = read(iFd, pRead, iSize);
+			else if ( pProcess->Terminal ) iDone = write(iFd, pWrite, iSize);
+			else {
+				#if defined(MSG_NOSIGNAL)
+					iDone = send(iFd, pWrite, iSize, MSG_NOSIGNAL);
+				#else
+					iDone = send(iFd, pWrite, iSize, 0);
+				#endif
+			}
+			if ( iDone >= 0 ) {
+				*pCount = (size_t)iDone;
+				Result = !pRead && iDone == 0 ? XWAIT_CLOSED : XWAIT_OK;
+				break;
+			}
+			iError = errno;
+			if ( iError == EINTR || iError == EAGAIN || iError == EWOULDBLOCK ) continue;
+			if ( pProcess->Terminal && iError == EIO ) {
+				Result = pRead ? XWAIT_OK : XWAIT_CLOSED;
+				break;
+			}
+			if ( !pRead && (iError == EPIPE || iError == ECONNRESET) ) {
+				Result = XWAIT_CLOSED;
+				break;
+			}
+		} else if ( iReady > 0 ) iError = EBADF;
+		__xrtProcessErrorSet(__xrtSystemErrorKind(iError),
+			pRead ? XPROCESS_ERROR_READ : XPROCESS_ERROR_WRITE,
+			pRead ? "capture.read" : "capture.write", "process capture transfer failed", iError);
+		Result = XWAIT_ERROR;
+		break;
+	}
+	bool bReportRelease = Result != XWAIT_ERROR;
+	if ( !__xrtProcessIoRelease(iFd, bReportRelease) && bReportRelease ) return XWAIT_ERROR;
+	return Result;
+}
+#endif
 
 /* 在锁下取走 fd，再在锁外关闭。 */
 bool __xrtProcessPlatformClose(
@@ -333126,14 +334670,7 @@ bool __xrtProcessPlatformKillTree(xprocess* pProcess)
 #if defined(XRT_FEATURE_PROCESS_PIPE)
 
 #if defined(_WIN32) || defined(_WIN64)
-#include <stdio.h>
-#ifndef PIPE_REJECT_REMOTE_CLIENTS
-#define PIPE_REJECT_REMOTE_CLIENTS 0x00000008u
-#endif
-
-/* This API is present on the same Windows versions as CancelIoEx. */
 #if defined(__TINYC__)
-BOOL WINAPI GetNamedPipeClientProcessId(HANDLE Pipe,PULONG ProcessId);
 BOOL WINAPI CancelIoEx(HANDLE File,LPOVERLAPPED Operation);
 #endif
 
@@ -333177,38 +334714,6 @@ static void __xrtProcessPipeUnit(xprocesspipe* P)
     __xrtProcessPipeCloseWin(P->Wake);
 }
 
-static bool __xrtProcessPipePair(bool ParentReads,HANDLE* Read,HANDLE* Write)
-{
-    static xatomic32 Sequence=XRT_ATOMIC32_INIT(0);
-    char Name[96];
-    DWORD ProcessId=GetCurrentProcessId();
-    uint32 Number=xrtAtomic32FetchAdd(&Sequence,1,XMEMORY_RELAXED);
-    int Length=snprintf(Name,sizeof(Name),"\\\\.\\pipe\\xrt.process.%08lx.%08lx",
-        (unsigned long)ProcessId,(unsigned long)Number);
-    if(Length<0 || (size_t)Length>=sizeof(Name)){
-        SetLastError(ERROR_INVALID_NAME);
-        return false;
-    }
-    /* The parent owns the overlapped end. The child's CRT uses ordinary
-     * blocking handles. Neither end is inheritable until ProcessSpawn. */
-    DWORD Access=PIPE_ACCESS_INBOUND|FILE_FLAG_FIRST_PIPE_INSTANCE;
-    if(ParentReads)Access|=FILE_FLAG_OVERLAPPED;
-    *Read=CreateNamedPipeA(Name,Access,PIPE_TYPE_BYTE|PIPE_READMODE_BYTE|
-        PIPE_WAIT|PIPE_REJECT_REMOTE_CLIENTS,1,0,16384,0,NULL);
-    if(*Read==INVALID_HANDLE_VALUE)return false;
-    *Write=CreateFileA(Name,GENERIC_WRITE,0,NULL,OPEN_EXISTING,
-        ParentReads?0:FILE_FLAG_OVERLAPPED,NULL);
-    if(*Write==INVALID_HANDLE_VALUE)return false;
-
-    /* Opening the client endpoint connects the instance. Accept only the
-     * connection made by this parent, before any payload enters the pipe. */
-    ULONG Client;
-    if(!GetNamedPipeClientProcessId(*Read,&Client))return false;
-    if(Client==ProcessId)return true;
-    SetLastError(ERROR_ACCESS_DENIED);
-    return false;
-}
-
 static int __xrtProcessPipePrepare(xprocesspipe* P,intptr_t Child[2])
 {
     HANDLE In=NULL,Out=NULL;
@@ -333218,8 +334723,8 @@ static int __xrtProcessPipePrepare(xprocesspipe* P,intptr_t Child[2])
     if(!P->Read.Native.hEvent)return (int)GetLastError();
     P->Write.Native.hEvent=CreateEventW(NULL,TRUE,FALSE,NULL);
     if(!P->Write.Native.hEvent)return (int)GetLastError();
-    bool OK=__xrtProcessPipePair(false,&In,&P->Write.File) &&
-            __xrtProcessPipePair(true,&P->Read.File,&Out);
+    bool OK=__xrtProcessWinPipePair(false,&In,&P->Write.File) &&
+            __xrtProcessWinPipePair(true,&P->Read.File,&Out);
     Child[0]=(intptr_t)In;
     Child[1]=(intptr_t)Out;
     return OK?0:(int)GetLastError();
@@ -333639,6 +335144,9 @@ typedef struct xprocessrunstate {
 	xmutex Lock;
 	xprocess* Process;
 	xcancel* Control;
+	xprocessruniowake Io;
+	double Deadline;
+	xwaitresult IoStop;
 	xprocessrunoptions Options;
 	xerror* Error;
 	bool Failed;
@@ -333703,6 +335211,9 @@ XRT_API xwaitresult __xrtProcessWaitUntilCancel(
 			&pProcess->Lock,
 			iDeadline
 		);
+		if ( Result == XWAIT_TIMEOUT && pProcess->State == XPROCESS_EXITED ) {
+			Result = XWAIT_OK;
+		}
 		if ( Result != XWAIT_OK ) {
 			break;
 		}
@@ -333722,6 +335233,62 @@ XRT_API xwaitresult __xrtProcessWaitUntilCancel(
 }
 
 
+
+/* The callback only wakes native I/O. It never runs a pump or user callback. */
+static void __xrtProcessRunIoNotify(ptr pData)
+{
+	__xrtProcessRunIoWakeSignal((xprocessruniowake*)pData);
+}
+
+bool __xrtProcessRunIoInit(xprocessruniowake* pWake, xcancel* pCancel)
+{
+	if ( !__xrtProcessRunIoWakeInit(pWake) ) return false;
+	pWake->Cancel = pCancel;
+	pWake->Watch = xrtCancelWatch(pCancel, __xrtProcessRunIoNotify, pWake);
+	if ( pWake->Watch ) return true;
+	__xrtProcessRunIoWakeUnit(pWake);
+	return false;
+}
+
+void __xrtProcessRunIoUnit(xprocessruniowake* pWake)
+{
+	if ( !pWake->Watch ) return;
+	/* Storage is borrowed by the callback. A failed unwatch cannot authorize
+	 * release of the wake source or return of the containing stack frame. */
+	if ( !xrtCancelUnwatchChecked(pWake->Watch) ) abort();
+	pWake->Watch = NULL;
+	__xrtProcessRunIoWakeUnit(pWake);
+}
+
+void __xrtProcessRunIoStopped(xmutex* pLock, xwaitresult* pFirst,
+	xcancel* pCancel, xwaitresult Result)
+{
+	if ( Result != XWAIT_TIMEOUT && Result != XWAIT_CANCELLED ) return;
+	(void)xrtMutexLock(pLock);
+	if ( *pFirst == XWAIT_OK ) *pFirst = Result;
+	(void)xrtMutexUnlock(pLock);
+	(void)xrtCancelRequest(pCancel);
+}
+
+bool __xrtProcessRunWaitThread(xthread* pThread)
+{
+	bool bOk = xrtThreadWait(pThread) == XWAIT_OK;
+	/* A wait error does not prove the owner released the borrowed state. */
+	if ( !bOk ) {
+		while ( xrtThreadState(pThread) != XTHREAD_FINISHED ) xrtThreadYield();
+	}
+	return bOk;
+}
+
+bool __xrtProcessRunJoinPump(xthread** ppThread)
+{
+	xthread* pThread = *ppThread;
+	if ( !pThread ) return true;
+	bool bOk = __xrtProcessRunWaitThread(pThread);
+	xrtThreadDestroy(pThread);
+	*ppThread = NULL;
+	return bOk;
+}
 
 /* 初始化空 Result，并把退出码设为尚不可用。 */
 static void __xrtProcessResultInit(xprocessresult* pResult)
@@ -333846,24 +335413,24 @@ static int32 __xrtProcessRunOutput(ptr pData)
 	unsigned char pDataBuffer[16384];
 
 	while ( true ) {
-		int64 iRead = xrtProcessRead(
-			pPump->State->Process,
-			pPump->Stream,
-			pDataBuffer,
-			sizeof(pDataBuffer)
-		);
-		xbytesview Data;
-
-		if ( iRead == 0 ) {
+		size_t iRead;
+		xprocessrunstate* pState = pPump->State;
+		xwaitresult Status = __xrtProcessRunTransfer(pState->Process, pPump->Stream,
+			pDataBuffer, NULL, sizeof(pDataBuffer), &iRead, &pState->Io, pState->Deadline);
+		if ( Status == XWAIT_ERROR ) {
+			__xrtProcessRunFail(pState, xrtTakeError());
 			break;
 		}
-		if ( iRead < 0 ) {
-			__xrtProcessRunFail(pPump->State, xrtTakeError());
-			break;
+		if ( Status == XWAIT_CLOSED || (Status == XWAIT_OK && !iRead) ) break;
+		if ( Status != XWAIT_OK ) {
+			pPump->Truncated = true;
+			__xrtProcessRunIoStopped(&pState->Lock, &pState->IoStop, pState->Control, Status);
+			if ( !iRead ) break;
 		}
-		Data.Data = pDataBuffer;
-		Data.Size = (size_t)iRead;
-		if ( (pPump->State->Options.Output != NULL) &&
+		xbytesview Data = {pDataBuffer, iRead};
+		/* Preserve data completed by the OS while cancellation retired the
+		 * transfer, without initiating another callback for that late chunk. */
+		if ( Status == XWAIT_OK && (pPump->State->Options.Output != NULL) &&
 			!pPump->State->Options.Output(
 				pPump->Stream,
 				Data,
@@ -333889,8 +335456,11 @@ static int32 __xrtProcessRunOutput(ptr pData)
 			__xrtProcessRunFail(pPump->State, xrtTakeError());
 			break;
 		}
+		if ( Status != XWAIT_OK ) break;
 	}
-	(void)xrtProcessClose(pPump->State->Process, pPump->Stream);
+	if ( !xrtProcessClose(pPump->State->Process, pPump->Stream) ) {
+		__xrtProcessRunFail(pPump->State, xrtTakeError());
+	}
 	return __xrtProcessRunFailed(pPump->State) ? -1 : 0;
 }
 
@@ -333923,24 +335493,15 @@ static void __xrtProcessRunTerminalEof(xprocessruninput* pInput)
 		}
 	#endif
 	while ( iOffset < iEofSize ) {
-		int64 iWrite = xrtProcessWrite(
-			pInput->State->Process,
-			pEof + iOffset,
-			iEofSize - iOffset
-		);
-
-		if ( iWrite <= 0 ) {
-			xrtClearError();
-			break;
-		}
-		iOffset += (size_t)iWrite;
+		size_t iWrite;
+		xprocessrunstate* pState = pInput->State;
+		xwaitresult Status = __xrtProcessRunTransfer(pState->Process, XPROCESS_STDIN,
+			NULL, pEof + iOffset, iEofSize - iOffset, &iWrite, &pState->Io, pState->Deadline);
+		if ( Status == XWAIT_ERROR ) __xrtProcessRunFail(pState, xrtTakeError());
+		else __xrtProcessRunIoStopped(&pState->Lock, &pState->IoStop, pState->Control, Status);
+		if ( Status != XWAIT_OK ) break;
+		iOffset += iWrite;
 	}
-	#if !defined(_WIN32) && !defined(_WIN64)
-		(void)xrtProcessClose(
-			pInput->State->Process,
-			XPROCESS_STDIN
-		);
-	#endif
 }
 
 
@@ -333950,23 +335511,28 @@ static int32 __xrtProcessRunInput(ptr pData)
 {
 	xprocessruninput* pInput = (xprocessruninput*)pData;
 
+	xprocessrunstate* pState = pInput->State;
 	while ( pInput->Written < pInput->Input.Size ) {
-		int64 iWrite = xrtProcessWrite(
-			pInput->State->Process,
-			pInput->Input.Data + pInput->Written,
-			pInput->Input.Size - pInput->Written
-		);
-
-		if ( iWrite <= 0 ) {
-			xrtClearError();
-			break;
-		}
-		pInput->Written += (size_t)iWrite;
+		size_t iWrite;
+		xwaitresult Status = __xrtProcessRunTransfer(pState->Process, XPROCESS_STDIN,
+			NULL, pInput->Input.Data + pInput->Written, pInput->Input.Size - pInput->Written,
+			&iWrite, &pState->Io, pState->Deadline);
+		pInput->Written += iWrite;
+		if ( Status == XWAIT_ERROR ) __xrtProcessRunFail(pState, xrtTakeError());
+		else __xrtProcessRunIoStopped(&pState->Lock, &pState->IoStop, pState->Control, Status);
+		if ( Status != XWAIT_OK ) break;
 	}
-	if ( pInput->State->Terminal ) {
+	if ( pState->Terminal && !xrtCancelRequested(pState->Control) ) {
 		__xrtProcessRunTerminalEof(pInput);
-	} else {
-		(void)xrtProcessClose(pInput->State->Process, XPROCESS_STDIN);
+	}
+	/* On Windows leave a normal ConPTY input open for its waiter; on
+	 * cancellation there is no further console input to preserve. */
+	bool bClose = true;
+	#if defined(_WIN32) || defined(_WIN64)
+		bClose = !pState->Terminal || xrtCancelRequested(pState->Control);
+	#endif
+	if ( bClose && !xrtProcessClose(pState->Process, XPROCESS_STDIN) ) {
+		__xrtProcessRunFail(pState, xrtTakeError());
 	}
 	return 0;
 }
@@ -334019,24 +335585,9 @@ bool __xrtProcessRunStop(
 static bool __xrtProcessRunThreadsJoin(xprocessrunstate* pState)
 {
 	bool bOk = true;
-	xthread* pThreads[] = {
-		pState->Stdin.Thread,
-		pState->Stdout.Thread,
-		pState->Stderr.Thread
-	};
-
-	for ( size_t i = 0u; i < 3u; i++ ) {
-		if ( pThreads[i] == NULL ) {
-			continue;
-		}
-		if ( xrtThreadWait(pThreads[i]) != XWAIT_OK ) {
-			bOk = false;
-		}
-		xrtThreadDestroy(pThreads[i]);
-	}
-	pState->Stdin.Thread = NULL;
-	pState->Stdout.Thread = NULL;
-	pState->Stderr.Thread = NULL;
+	if ( !__xrtProcessRunJoinPump(&pState->Stdin.Thread) ) bOk = false;
+	if ( !__xrtProcessRunJoinPump(&pState->Stdout.Thread) ) bOk = false;
+	if ( !__xrtProcessRunJoinPump(&pState->Stderr.Thread) ) bOk = false;
 	return bOk;
 }
 
@@ -334105,7 +335656,7 @@ XRT_API bool xrtProcessRun(
 	bool bNeedInput;
 	bool bOk = false;
 	bool bLockReady = false;
-	bool bThreadsReady = false;
+
 
 	if ( pResult != NULL ) {
 		__xrtProcessResultInit(pResult);
@@ -334137,12 +335688,19 @@ XRT_API bool xrtProcessRun(
 		);
 		return false;
 	}
+	if ( !__xrtProcessRunValidateWait(Options.Timeout, Options.StopGrace, "run.config") ) {
+		return false;
+	}
 	if ( (Options.Cancel != NULL) && xrtCancelRequested(Options.Cancel) ) {
 		pResult->Wait = XWAIT_CANCELLED;
 		return true;
 	}
+	if ( !__xrtProcessRunDeadline(Options.Timeout, &iStart, &Limit) ) {
+		return false;
+	}
 	memset(&State, 0, sizeof(State));
 	State.Options = Options;
+	State.Deadline = Limit;
 	State.Stdout.State = &State;
 	State.Stdout.Stream = XPROCESS_STDOUT;
 	State.Stdout.Limit = Options.StdoutLimit;
@@ -334158,7 +335716,7 @@ XRT_API bool xrtProcessRun(
 	(void)xrtBufferInit(&State.Stdout.Buffer);
 	(void)xrtBufferInit(&State.Stderr.Buffer);
 	State.Control = xrtCancelChild(Options.Cancel);
-	if ( State.Control == NULL ) {
+	if ( State.Control == NULL || !__xrtProcessRunIoInit(&State.Io, State.Control) ) {
 		goto cleanup;
 	}
 	Config = *pConfig;
@@ -334175,11 +335733,7 @@ XRT_API bool xrtProcessRun(
 	if ( bNeedInput ) {
 		Config.Stdin.Mode = XPROCESS_IO_PIPE;
 	}
-	Limit = __xrtWaitAfter(Options.Timeout);
-	if ( !__xrtWaitValid(Limit) || Options.StopGrace < 0 ) { return false; }
-	iStart = xrtTimer();
-	if (!isfinite(iStart)) return false;
-	pProcess = xrtProcessSpawn(&Config);
+	pProcess = __xrtProcessSpawnCapture(&Config);
 	if ( pProcess == NULL ) {
 		goto cleanup;
 	}
@@ -334213,7 +335767,6 @@ XRT_API bool xrtProcessRun(
 			goto stop_failed;
 		}
 	}
-	bThreadsReady = true;
 	Wait = __xrtProcessWaitUntilCancel(
 		pProcess,
 		Limit,
@@ -334223,6 +335776,7 @@ XRT_API bool xrtProcessRun(
 		__xrtProcessRunFail(&State, xrtTakeError());
 	}
 	if ( Wait != XWAIT_OK ) {
+		__xrtProcessRunIoStopped(&State.Lock, &State.IoStop, State.Control, Wait);
 		if ( !__xrtProcessRunStop(pProcess, Options.StopGrace) ) {
 			__xrtProcessRunFail(&State, xrtTakeError());
 		}
@@ -334233,7 +335787,7 @@ XRT_API bool xrtProcessRun(
 	if ( !xrtProcessStatus(pProcess, &pResult->Status) ) {
 		__xrtProcessRunFail(&State, xrtTakeError());
 	}
-	pResult->Wait = __xrtProcessRunFailed(&State) ? XWAIT_ERROR : Wait;
+	pResult->Wait = __xrtProcessRunFailed(&State) ? XWAIT_ERROR : State.IoStop;
 	pResult->InputWritten = State.Stdin.Written;
 	pResult->Stdout = xrtBufferTake(
 		&State.Stdout.Buffer,
@@ -334253,6 +335807,8 @@ XRT_API bool xrtProcessRun(
 
 stop_failed:
 	__xrtProcessRunFail(&State, xrtTakeError());
+	/* ConPTY must not wait for a reader that was never started. */
+	if ( State.Stdout.Thread == NULL ) (void)xrtProcessClose(pProcess, XPROCESS_STDOUT);
 	(void)__xrtProcessRunStop(pProcess, Options.StopGrace);
 	(void)__xrtProcessRunThreadsJoin(&State);
 	goto cleanup;
@@ -334272,16 +335828,14 @@ cleanup:
 		/* ProcessWait publishes the exit status before the private waiter
 		 * retires its process reference and thread context. A synchronous Run
 		 * must join that owner too, not leave a detached cleanup tail. */
-		if ( xrtThreadWait(pProcess->Waiter) != XWAIT_OK ) {
+		if ( !__xrtProcessRunWaitThread(pProcess->Waiter) ) {
 			if ( pFailure == NULL ) pFailure = xrtTakeError();
 			else xrtClearError();
 			bOk = false;
 		}
 		xrtProcessDestroy(pProcess);
 	}
-	if ( !bThreadsReady ) {
-		(void)__xrtProcessRunThreadsJoin(&State);
-	}
+	__xrtProcessRunIoUnit(&State.Io);
 	xrtCancelDestroy(State.Control);
 	xrtBufferUnit(&State.Stdout.Buffer);
 	xrtBufferUnit(&State.Stderr.Buffer);
@@ -334542,6 +336096,9 @@ typedef struct xprocesspipelineinput {
 typedef struct xprocesspipelinestate {
 	xmutex Lock;
 	xcancel* Control;
+	xprocessruniowake Io;
+	double Deadline;
+	xwaitresult IoStop;
 	xprocesspipelineoptions Options;
 	xerror* Error;
 	bool Failed;
@@ -334617,24 +336174,22 @@ static int32 __xrtProcessPipelineOutput(ptr pData)
 		pPump->State->Options.StderrLimit;
 
 	while ( true ) {
-		int64 iRead = xrtProcessRead(
-			pPump->Process,
-			pPump->Stream,
-			pDataBuffer,
-			sizeof(pDataBuffer)
-		);
-		xbytesview Data;
-
-		if ( iRead == 0 ) {
+		size_t iRead;
+		xprocesspipelinestate* pState = pPump->State;
+		xwaitresult Status = __xrtProcessRunTransfer(pPump->Process, pPump->Stream,
+			pDataBuffer, NULL, sizeof(pDataBuffer), &iRead, &pState->Io, pState->Deadline);
+		if ( Status == XWAIT_ERROR ) {
+			__xrtProcessPipelineFail(pState, xrtTakeError());
 			break;
 		}
-		if ( iRead < 0 ) {
-			__xrtProcessPipelineFail(pPump->State, xrtTakeError());
-			break;
+		if ( Status == XWAIT_CLOSED || (Status == XWAIT_OK && !iRead) ) break;
+		if ( Status != XWAIT_OK ) {
+			pPump->Truncated = true;
+			__xrtProcessRunIoStopped(&pState->Lock, &pState->IoStop, pState->Control, Status);
+			if ( !iRead ) break;
 		}
-		Data.Data = pDataBuffer;
-		Data.Size = (size_t)iRead;
-		if ( (pPump->State->Options.Output != NULL) &&
+		xbytesview Data = {pDataBuffer, iRead};
+		if ( Status == XWAIT_OK && (pPump->State->Options.Output != NULL) &&
 			!pPump->State->Options.Output(
 				pPump->Stage,
 				pPump->Stream,
@@ -334661,8 +336216,11 @@ static int32 __xrtProcessPipelineOutput(ptr pData)
 			__xrtProcessPipelineFail(pPump->State, xrtTakeError());
 			break;
 		}
+		if ( Status != XWAIT_OK ) break;
 	}
-	(void)xrtProcessClose(pPump->Process, pPump->Stream);
+	if ( !xrtProcessClose(pPump->Process, pPump->Stream) ) {
+		__xrtProcessPipelineFail(pPump->State, xrtTakeError());
+	}
 	return __xrtProcessPipelineFailed(pPump->State) ? -1 : 0;
 }
 
@@ -334673,20 +336231,20 @@ static int32 __xrtProcessPipelineInput(ptr pData)
 {
 	xprocesspipelineinput* pInput = (xprocesspipelineinput*)pData;
 
+	xprocesspipelinestate* pState = pInput->State;
 	while ( pInput->Written < pInput->Input.Size ) {
-		int64 iWrite = xrtProcessWrite(
-			pInput->Process,
-			pInput->Input.Data + pInput->Written,
-			pInput->Input.Size - pInput->Written
-		);
-
-		if ( iWrite <= 0 ) {
-			xrtClearError();
-			break;
-		}
-		pInput->Written += (size_t)iWrite;
+		size_t iWrite;
+		xwaitresult Status = __xrtProcessRunTransfer(pInput->Process, XPROCESS_STDIN,
+			NULL, pInput->Input.Data + pInput->Written, pInput->Input.Size - pInput->Written,
+			&iWrite, &pState->Io, pState->Deadline);
+		pInput->Written += iWrite;
+		if ( Status == XWAIT_ERROR ) __xrtProcessPipelineFail(pState, xrtTakeError());
+		else __xrtProcessRunIoStopped(&pState->Lock, &pState->IoStop, pState->Control, Status);
+		if ( Status != XWAIT_OK ) break;
 	}
-	(void)xrtProcessClose(pInput->Process, XPROCESS_STDIN);
+	if ( !xrtProcessClose(pInput->Process, XPROCESS_STDIN) ) {
+		__xrtProcessPipelineFail(pState, xrtTakeError());
+	}
 	return 0;
 }
 
@@ -334820,22 +336378,9 @@ static bool __xrtProcessPipelineThreadsJoin(
 {
 	bool bOk = true;
 
-	if ( pInput->Thread != NULL ) {
-		if ( xrtThreadWait(pInput->Thread) != XWAIT_OK ) {
-			bOk = false;
-		}
-		xrtThreadDestroy(pInput->Thread);
-		pInput->Thread = NULL;
-	}
+	if ( !__xrtProcessRunJoinPump(&pInput->Thread) ) bOk = false;
 	for ( size_t i = 0u; i < iPumpCount; i++ ) {
-		if ( pPumps[i].Thread == NULL ) {
-			continue;
-		}
-		if ( xrtThreadWait(pPumps[i].Thread) != XWAIT_OK ) {
-			bOk = false;
-		}
-		xrtThreadDestroy(pPumps[i].Thread);
-		pPumps[i].Thread = NULL;
+		if ( !__xrtProcessRunJoinPump(&pPumps[i].Thread) ) bOk = false;
 	}
 	return bOk;
 }
@@ -334959,6 +336504,9 @@ XRT_API bool xrtProcessPipeline(
 		);
 		return false;
 	}
+	if ( !__xrtProcessRunValidateWait(Options.Timeout, Options.StopGrace, "pipeline.config") ) {
+		return false;
+	}
 	for ( size_t i = 0u; i < iStageCount; i++ ) {
 		if ( pStages[i].Terminal ) {
 			__xrtProcessErrorSet(
@@ -334976,15 +336524,19 @@ XRT_API bool xrtProcessPipeline(
 		return true;
 	}
 
+	if ( !__xrtProcessRunDeadline(Options.Timeout, &iStart, &Limit) ) {
+		return false;
+	}
 	memset(&State, 0, sizeof(State));
 	memset(&Input, 0, sizeof(Input));
 	State.Options = Options;
+	State.Deadline = Limit;
 	if ( !xrtMutexInit(&State.Lock) ) {
 		goto cleanup;
 	}
 	bLockReady = true;
 	State.Control = xrtCancelChild(Options.Cancel);
-	if ( State.Control == NULL ) {
+	if ( State.Control == NULL || !__xrtProcessRunIoInit(&State.Io, State.Control) ) {
 		goto cleanup;
 	}
 	iPumpCount = iStageCount + 1u;
@@ -335023,10 +336575,6 @@ XRT_API bool xrtProcessPipeline(
 		}
 	}
 
-	Limit = __xrtWaitAfter(Options.Timeout);
-	if ( !__xrtWaitValid(Limit) || Options.StopGrace < 0 ) { return false; }
-	iStart = xrtTimer();
-	if (!isfinite(iStart)) return false;
 	for ( size_t i = 0u; i < iStageCount; i++ ) {
 		xprocessconfig Config = pStages[i];
 
@@ -335050,7 +336598,7 @@ XRT_API bool xrtProcessPipeline(
 		if ( Config.Stderr.Mode != XPROCESS_IO_MERGE ) {
 			Config.Stderr.Mode = XPROCESS_IO_PIPE;
 		}
-		pProcesses[i] = xrtProcessSpawn(&Config);
+		pProcesses[i] = __xrtProcessSpawnCapture(&Config);
 		if ( pProcesses[i] == NULL ) {
 			__xrtProcessPipelineFail(&State, xrtTakeError());
 			goto stop_failed;
@@ -335123,6 +336671,7 @@ XRT_API bool xrtProcessPipeline(
 		}
 	}
 	if ( Wait != XWAIT_OK ) {
+		__xrtProcessRunIoStopped(&State.Lock, &State.IoStop, State.Control, Wait);
 		if ( !__xrtProcessPipelineStopAll(
 			pProcesses,
 			iStageCount,
@@ -335161,13 +336710,15 @@ XRT_API bool xrtProcessPipeline(
 		NULL
 	);
 	pResult->StdoutTruncated = pPumps[0].Truncated;
-	pResult->Wait = __xrtProcessPipelineFailed(&State) ? XWAIT_ERROR : Wait;
+	pResult->Wait = __xrtProcessPipelineFailed(&State) ? XWAIT_ERROR : State.IoStop;
 	pResult->Duration = __xrtWaitElapsedMs(iStart);
 	pStageResults = NULL;
 	bOk = !__xrtProcessPipelineFailed(&State);
 	goto cleanup;
 
 stop_failed:
+	/* No later stage can acquire these ends after a partial setup failure. */
+	for ( size_t i = 0u; i + 1u < iStageCount; ++i ) __xrtProcessPipeClose(&pPipes[i]);
 	(void)__xrtProcessPipelineStopAll(
 		pProcesses,
 		iStageCount,
@@ -335203,7 +336754,7 @@ cleanup:
 			/* Exit publication precedes the private waiter's last reference
 			 * and context retirement. A synchronous collector must join it,
 			 * just as ProcessRun does; public ProcessWait remains unchanged. */
-			if ( xrtThreadWait(pProcesses[i]->Waiter) != XWAIT_OK ) {
+			if ( !__xrtProcessRunWaitThread(pProcesses[i]->Waiter) ) {
 				if ( pFailure == NULL ) pFailure = xrtTakeError();
 				else xrtClearError();
 				bOk = false;
@@ -335220,6 +336771,7 @@ cleanup:
 	xrtFree(pPumps);
 	xrtFree(pProcesses);
 	xrtFree(pPipes);
+	__xrtProcessRunIoUnit(&State.Io);
 	xrtCancelDestroy(State.Control);
 	xrtErrorFree(State.Error);
 	if ( bLockReady ) {

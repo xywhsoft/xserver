@@ -455,6 +455,9 @@
 #if (defined(XRT_MODULE_ALL) || defined(XRT_MODULE_JSONL_READ)) && !defined(XRT_FEATURE_JSONL_READ)
 #define XRT_FEATURE_JSONL_READ
 #endif
+#if (defined(XRT_MODULE_ALL) || defined(XRT_MODULE_JSONL_SCAN)) && !defined(XRT_FEATURE_JSONL_SCAN)
+#define XRT_FEATURE_JSONL_SCAN
+#endif
 #if (defined(XRT_MODULE_ALL) || defined(XRT_MODULE_JSONL_WRITE)) && !defined(XRT_FEATURE_JSONL_WRITE)
 #define XRT_FEATURE_JSONL_WRITE
 #endif
@@ -469,6 +472,9 @@
 #endif
 #if (defined(XRT_MODULE_ALL) || defined(XRT_MODULE_JSON_READ)) && !defined(XRT_FEATURE_JSON_READ)
 #define XRT_FEATURE_JSON_READ
+#endif
+#if (defined(XRT_MODULE_ALL) || defined(XRT_MODULE_JSON_SCAN)) && !defined(XRT_FEATURE_JSON_SCAN)
+#define XRT_FEATURE_JSON_SCAN
 #endif
 #if (defined(XRT_MODULE_ALL) || defined(XRT_MODULE_JSON_WRITE)) && !defined(XRT_FEATURE_JSON_WRITE)
 #define XRT_FEATURE_JSON_WRITE
@@ -670,6 +676,12 @@
 #endif
 #if (defined(XRT_MODULE_ALL) || defined(XRT_MODULE_NUMBER_FORMAT)) && !defined(XRT_FEATURE_NUMBER_FORMAT)
 #define XRT_FEATURE_NUMBER_FORMAT
+#endif
+#if (defined(XRT_MODULE_ALL) || defined(XRT_MODULE_NUMBER_FORMAT_FLOAT)) && !defined(XRT_FEATURE_NUMBER_FORMAT_FLOAT)
+#define XRT_FEATURE_NUMBER_FORMAT_FLOAT
+#endif
+#if (defined(XRT_MODULE_ALL) || defined(XRT_MODULE_NUMBER_FORMAT_INTEGER)) && !defined(XRT_FEATURE_NUMBER_FORMAT_INTEGER)
+#define XRT_FEATURE_NUMBER_FORMAT_INTEGER
 #endif
 #if (defined(XRT_MODULE_ALL) || defined(XRT_MODULE_NUMBER_INTEGER)) && !defined(XRT_FEATURE_NUMBER_INTEGER)
 #define XRT_FEATURE_NUMBER_INTEGER
@@ -1205,6 +1217,9 @@
 #if (defined(XRT_MODULE_ALL) || defined(XRT_MODULE_XLONL_READ)) && !defined(XRT_FEATURE_XLONL_READ)
 #define XRT_FEATURE_XLONL_READ
 #endif
+#if (defined(XRT_MODULE_ALL) || defined(XRT_MODULE_XLONL_SCAN)) && !defined(XRT_FEATURE_XLONL_SCAN)
+#define XRT_FEATURE_XLONL_SCAN
+#endif
 #if (defined(XRT_MODULE_ALL) || defined(XRT_MODULE_XLONL_WRITE)) && !defined(XRT_FEATURE_XLONL_WRITE)
 #define XRT_FEATURE_XLONL_WRITE
 #endif
@@ -1216,6 +1231,9 @@
 #endif
 #if (defined(XRT_MODULE_ALL) || defined(XRT_MODULE_XLON_READ)) && !defined(XRT_FEATURE_XLON_READ)
 #define XRT_FEATURE_XLON_READ
+#endif
+#if (defined(XRT_MODULE_ALL) || defined(XRT_MODULE_XLON_SCAN)) && !defined(XRT_FEATURE_XLON_SCAN)
+#define XRT_FEATURE_XLON_SCAN
 #endif
 #if (defined(XRT_MODULE_ALL) || defined(XRT_MODULE_XLON_WRITE)) && !defined(XRT_FEATURE_XLON_WRITE)
 #define XRT_FEATURE_XLON_WRITE
