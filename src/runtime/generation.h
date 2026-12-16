@@ -47,6 +47,7 @@ struct XS_ServerGeneration {
 	xatomic32		tRetired;	/* 0 active；1 正在发布终态；2 已完整发布 */
 	xatomic32		tConnections;	/* 仅用于状态/测试；安全性由引用决定 */
 	uint32			iConnectionLimit;
+	uint64			iStreamBytes;
 	xatomic32		tActivities;	/* 会进入脚本的连接/UDP 回调/lifecycle timer */
 	xatomic32		tQuiesced;	/* 0 未排队，1 reaper 中，2 已通知 */
 	xmutex*			pTimerLock;
@@ -78,12 +79,13 @@ typedef struct XS_GenerationReaper {
 static XS_GenerationReaper g_XS_GenerationReaper;
 static xatomic64 g_XS_ServerGenerationCookie;
 static xatomic32 g_XS_RetiredGenerations;
+static uint32 g_XS_RetiredLimit = XS_RETIRED_GENERATIONS_LIMIT;
 
 static bool XS_GenerationRetirementFits(uint32 iAdditional)
 {
 	uint32 iCurrent = xrtAtomic32Load(&g_XS_RetiredGenerations, XMEMORY_ACQUIRE);
-	return iCurrent <= XS_RETIRED_GENERATIONS_LIMIT &&
-		iAdditional <= XS_RETIRED_GENERATIONS_LIMIT - iCurrent;
+	return iCurrent <= g_XS_RetiredLimit &&
+		iAdditional <= g_XS_RetiredLimit - iCurrent;
 }
 
 static void XS_GenerationRelease(XS_ServerGeneration* pGeneration);
@@ -247,6 +249,9 @@ static XS_ServerGeneration* XS_GenerationCreate(XS_ServerInfo* pServer)
 		return NULL;
 	}
 	pGeneration->iReferences = 1;
+	xnetstreamconfig defaults;
+	xrtNetStreamConfigInit(&defaults);
+	pGeneration->iStreamBytes = (uint64)(pServer->RecvLimit ? pServer->RecvLimit : defaults.ReadLimit) + defaults.WriteLimit;
 	pGeneration->iConnectionLimit = XS_CONNECTIONS_LIMIT_DEFAULT;
 	if ( pServer->Custom != NULL ) {
 		xvalue* pLimit = xrtValueObjectGet(pServer->Custom, XRT_STR_LITERAL("connection_limit"));

@@ -132,13 +132,14 @@ static void check_config(const char* text, bool expected, const char* message)
 	XS_ConfigFree(&app);
 }
 
-static int32 race_cache(ptr unused)
+static int32 race_cache(ptr arg)
 {
-	(void)unused;
+	unsigned start = *(unsigned*)arg;
 	for ( unsigned i = 0; i < 500; i++ ) {
 		size_t size = 0;
-		const unsigned char* data = XS_VfsEntryData(0, &size);
-		assert(data != NULL && size == 1 && data[0] == 'X');
+		unsigned id = (start + i) % 8;
+		const unsigned char* data = XS_VfsEntryData((int)id, &size);
+		assert(data != NULL && size == 1 && data[0] == 'A' + id);
 	}
 	return 0;
 }
@@ -147,41 +148,50 @@ static void check_cache(void)
 {
 	str path = NULL;
 	size_t written = 0;
-	xthread* threads[4];
+	xthread* threads[8];
+	unsigned ids[8];
 	g_XS_Vfs.hSelf = xrtFileTemp(NULL, "xs-cache-", ".bin", &path);
 	assert(g_XS_Vfs.hSelf != NULL);
-	assert(xrtWriteFull(g_XS_Vfs.hSelf, "X", 1, &written));
+	assert(xrtWriteFull(g_XS_Vfs.hSelf, "ABCDEFGH", 8, &written));
 	g_XS_Vfs.pCacheLock = xrtMutexCreate();
-	g_XS_Vfs.pEntries = xrtCalloc(1, sizeof(XS_VfsEntry));
+	assert((g_XS_Vfs.pCacheReady = xrtCondCreate()) != NULL);
+	g_XS_Vfs.pEntries = xrtCalloc(8, sizeof(XS_VfsEntry));
 	assert(g_XS_Vfs.pCacheLock != NULL && g_XS_Vfs.pEntries != NULL);
-	g_XS_Vfs.Header.EntryCount = 1;
-	xrtAtomicPtrInit(&g_XS_Vfs.pEntries[0].pCached, NULL);
-	g_XS_Vfs.pEntries[0].OrigSize = 1;
-	g_XS_Vfs.pEntries[0].CompSize = 1;
-	g_XS_Vfs.pEntries[0].OrigCrc32 = XS_VfsCrc32(0, "X", 1);
+	g_XS_Vfs.Header.EntryCount = 8;
+	for ( unsigned i = 0; i < 8; ++i ) {
+		XS_VfsEntry* entry = &g_XS_Vfs.pEntries[i];
+		xrtAtomicPtrInit(&entry->pCached, NULL);
+		entry->DataOffset = i;
+		entry->OrigSize = entry->CompSize = 1;
+		entry->OrigCrc32 = XS_VfsCrc32(0, &"ABCDEFGH"[i], 1);
+		ids[i] = i / 2;
+	}
 	g_XS_Vfs.bActive = true;
 	assert(xrtMemDebugFailAfter(0));
 	size_t size = 0;
 	assert(XS_VfsEntryData(0, &size) == NULL);
 	xrtMemDebugFailClear();
 	assert(g_XS_Vfs.iCachedBytes == 0 && xrtAtomicPtrLoad(&g_XS_Vfs.pEntries[0].pCached, XMEMORY_ACQUIRE) == NULL);
-	for ( unsigned i = 0; i < 4; i++ ) {
-		threads[i] = xrtThreadCreate(race_cache, NULL, 0);
+	for ( unsigned i = 0; i < 8; i++ ) {
+		threads[i] = xrtThreadCreate(race_cache, &ids[i], 0);
 		assert(threads[i] != NULL);
 	}
-	for ( unsigned i = 0; i < 4; i++ ) {
+	for ( unsigned i = 0; i < 8; i++ ) {
 		assert(xrtThreadWait(threads[i]) == XWAIT_OK);
 		xrtThreadDestroy(threads[i]);
 	}
-	assert(g_XS_Vfs.iCachedBytes == 1);
-	xrtFree(xrtAtomicPtrLoad(&g_XS_Vfs.pEntries[0].pCached, XMEMORY_ACQUIRE));
-	xrtAtomicPtrStore(&g_XS_Vfs.pEntries[0].pCached, NULL, XMEMORY_RELEASE);
+	assert(g_XS_Vfs.iCachedBytes == 8 && !g_XS_Vfs.iLoading);
+	for ( unsigned i = 0; i < 8; ++i ) {
+		xrtFree(xrtAtomicPtrLoad(&g_XS_Vfs.pEntries[i].pCached, XMEMORY_ACQUIRE));
+		xrtAtomicPtrStore(&g_XS_Vfs.pEntries[i].pCached, NULL, XMEMORY_RELEASE);
+	}
 	g_XS_Vfs.iCachedBytes = XS_VFS_CACHE_BYTES_LIMIT;
 	bool full = false;
 	assert(XS_VfsEntryRead(0, &size, &full) == NULL && full);
 	assert(xrtClose(g_XS_Vfs.hSelf));
 	assert(xrtFileDelete(path));
 	xrtFree(path);
+	xrtCondDestroy(g_XS_Vfs.pCacheReady);
 	xrtMutexDestroy(g_XS_Vfs.pCacheLock);
 	xrtFree(g_XS_Vfs.pEntries);
 	memset(&g_XS_Vfs, 0, sizeof(g_XS_Vfs));
@@ -295,21 +305,25 @@ static void check_lzma_entry_read(void)
 		entry.OrigSize = original_size;
 		entry.OrigCrc32 = XS_VfsCrc32(0, original, original_size);
 		g_XS_Vfs.pEntries = &entry;
+		g_XS_Vfs.bActive = true;
+		g_XS_Vfs.Header.EntryCount = 1;
+		assert((g_XS_Vfs.pCacheLock = xrtMutexCreate()) != NULL);
+		assert((g_XS_Vfs.pCacheReady = xrtCondCreate()) != NULL);
 		size_t size = 0;
 		assert(xrtFileResize(g_XS_Vfs.hSelf, compressed_size));
 		assert(xrtWriteAtFull(g_XS_Vfs.hSelf, 0, compressed, compressed_size, &size));
-		runtime = (uint8_t*)XS_VfsEntryDataLocked(0, &size);
+		runtime = (uint8_t*)XS_VfsEntryData(0, &size);
 		assert(runtime != NULL && size == original_size && g_XS_Vfs.iCachedBytes == original_size);
-		assert(XS_VfsEntryDataLocked(0, &size) == runtime);
+		assert(XS_VfsEntryData(0, &size) == runtime);
 		xrtFree(xrtAtomicPtrLoad(&entry.pCached, XMEMORY_ACQUIRE)); xrtAtomicPtrStore(&entry.pCached, NULL, XMEMORY_RELEASE); g_XS_Vfs.iCachedBytes = 0;
 		entry.OrigCrc32 ^= 1;
-		assert(XS_VfsEntryDataLocked(0, &size) == NULL);
+		assert(XS_VfsEntryData(0, &size) == NULL);
 		assert(xrtAtomicPtrLoad(&entry.pCached, XMEMORY_ACQUIRE) == NULL && g_XS_Vfs.iCachedBytes == 0);
 		xmemdebugsnapshot baseline;
 		xrtClearError(); xrtMemDebugSnapshot(&baseline);
 		for ( unsigned failure = 0; failure < 3; failure++ ) {
 			assert(xrtMemDebugFailAfter(failure));
-			assert(XS_VfsEntryDataLocked(0, &size) == NULL);
+			assert(XS_VfsEntryData(0, &size) == NULL);
 			assert(xrtMemDebugFailTriggered());
 			xrtMemDebugFailClear(); xrtClearError(); xrtMemDebugSnapshot(&after);
 			assert(after.LiveBytes == baseline.LiveBytes && after.LiveCount == baseline.LiveCount);
@@ -317,7 +331,7 @@ static void check_lzma_entry_read(void)
 		}
 		/* A short entry read must release the temporary input buffer. */
 		assert(xrtFileResize(g_XS_Vfs.hSelf, compressed_size - 1u));
-		assert(XS_VfsEntryDataLocked(0, &size) == NULL);
+		assert(XS_VfsEntryData(0, &size) == NULL);
 		assert(xrtAtomicPtrLoad(&entry.pCached, XMEMORY_ACQUIRE) == NULL && g_XS_Vfs.iCachedBytes == 0);
 		xrtClearError(); xrtMemDebugSnapshot(&after);
 		assert(after.LiveBytes == baseline.LiveBytes && after.LiveCount == baseline.LiveCount);
@@ -325,6 +339,9 @@ static void check_lzma_entry_read(void)
 		compressed[compressed_size] = 0;
 		assert(decode_vfs_bytes(compressed, compressed_size + 1u, original_size) == NULL);
 		free(compressed);
+		assert(!entry.bLoading && !g_XS_Vfs.iLoading);
+		xrtCondDestroy(g_XS_Vfs.pCacheReady);
+		xrtMutexDestroy(g_XS_Vfs.pCacheLock);
 		g_XS_Vfs.pEntries = NULL;
 	}
 	assert(xrtClose(g_XS_Vfs.hSelf));

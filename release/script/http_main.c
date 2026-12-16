@@ -182,17 +182,24 @@ XS_RequestResult RequestProc(XS_HttpReq* pReq)
 
 		if ( ReloadStatusId(pReq, &iStatusId) ) {
 			XS_ReloadResult tResult;
-			char arrJson[256];
+			char arrJson[160 + 6 * sizeof(tResult.Message)];
+			xvalue* message;
+			str quoted;
 			int iLen;
 
 			if ( !xsReloadQuery(iStatusId, &tResult) ) {
 				return ReplyLit(pReq, 404, "application/json; charset=utf-8",
 					"{\"status\":\"unknown\"}");
 			}
+			message = xrtValueString(xrtStrView(tResult.Message));
+			quoted = message ? xrtJsonStringify(message, false, NULL) : NULL;
+			if ( message ) xrtValueRelease(message);
 			iLen = snprintf(arrJson, sizeof(arrJson),
-				"{\"reload_id\":%llu,\"status\":\"%s\",\"revision\":%llu}",
+				"{\"reload_id\":%llu,\"status\":\"%s\",\"revision\":%llu,\"message\":%s}",
 				(unsigned long long)tResult.Id, ReloadStateName(tResult.State),
-				(unsigned long long)tResult.Revision);
+				(unsigned long long)tResult.Revision, quoted ? quoted : "\"\"");
+			xrtFree(quoted);
+			if ( iLen < 0 || (size_t)iLen >= sizeof(arrJson) ) return XS_HTTP_ERROR;
 			return Reply(pReq, 200, "application/json; charset=utf-8",
 				arrJson, (size_t)iLen);
 		}

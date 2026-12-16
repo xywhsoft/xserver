@@ -42,6 +42,7 @@ typedef struct XS_HttpRuntime {
 	XS_ConnRegistry		tRegistry;
 	XS_ServerGeneration*	pGeneration;
 	xhttp1limits		tLimits;
+	uint64			iHeaderMs, iBodyMs, iSendMs;
 	uint64			iBodyLimit;	/* 0 = recv_limit（整体 body 回调模型的有界默认） */
 	size_t			iReceiveLimit;	/* 完整请求回调模型的线路硬边界 */
 	uint64			iPathLimit;	/* 0 = 默认 2048 */
@@ -79,6 +80,9 @@ typedef struct XS_HttpRecord {
 	unsigned char*		pHeadData;	/* pin 住 Head 借用的原始字节，覆盖 body 等待期 */
 	size_t			iHeadCapacity;
 	int			iPhase;		/* 0=HEAD 1=BODY_DRAIN 2=BODY_WAIT 3=FILE_SEND */
+	xatomic64		tReadDeadline;	/* worker 写，扫描线程只读 */
+	uint64			iSent, iBlockedSince; /* 只由扫描线程访问 */
+	bool			bQueued, bClosed, bEnd, bPaused;
 	bool			bWriteFailed;	/* 响应开始后任一写失败：禁止复用连接 */
 	/* 静态文件发送状态。TCP 持有文件和偏移；TLS 额外持有一个小的
 	 * 可重用明文块。状态随连接记录存活，Close 终态可统一回收。 */
@@ -153,6 +157,9 @@ static void XS_HttpConsume(XS_HttpRecord* pRec, size_t iSize)
 {
 	if ( pRec->tReg.pTls != NULL ) {
 		(void)xrtTlsStreamConsume(pRec->tReg.pTls, iSize);
+	} else if ( pRec->bPaused ) {
+		/* 续处理在 Read 回调外，需同步刷新 ReadBlocked 和可用字节快照。 */
+		(void)xrtNetStreamConsume(pRec->tReg.pTcp, iSize);
 	} else {
 		(void)xrtNetBufConsume((xnetbuf*)xrtNetStreamBuffer(pRec->tReg.pTcp), iSize);
 	}
@@ -464,6 +471,24 @@ static int XS_HttpPumpFileData(XS_HttpRecord* pRec)
 	return iResult;
 }
 
+/* IOCP 的下一次读取会预留缓冲尾块。续处理需要在可变缓冲上解析请求头，
+ * 因此明文流在离开 Read 前暂停，直到缓存数据处理完才恢复读取。 */
+static void XS_HttpPause(XS_HttpRecord* r)
+{
+	if ( r->tReg.pTcp && !r->bPaused ) {
+		xrtNetStreamPause(r->tReg.pTcp);
+		r->bPaused = true;
+	}
+}
+
+static void XS_HttpResume(XS_HttpRecord* r)
+{
+	if ( r->bPaused && !r->bQueued && !r->bClosed && r->iPhase != 3 ) {
+		r->bPaused = false;
+		(void)xrtNetStreamResume(r->tReg.pTcp);
+	}
+}
+
 /* 接管磁盘句柄，内存视图仍归 VFS。两类发送源共用 phase 3 和终态。 */
 static bool XS_HttpSendFileData(XS_HttpRecord* pRec, xfile hFile, const unsigned char* pMem, uint64 iSize)
 {
@@ -480,7 +505,7 @@ static bool XS_HttpSendFileData(XS_HttpRecord* pRec, xfile hFile, const unsigned
 	if ( iPump != 0 ) {
 		XS_HttpFileStateReset(pRec);
 		pRec->iPhase = iPreviousPhase;
-	}
+	} else XS_HttpPause(pRec);
 	return iPump >= 0;
 }
 
@@ -979,44 +1004,47 @@ static int XS_HttpDrainBody(XS_HttpRecord* pRec)
 /* TAKEOVER 后仍保留框架终态事件：应用负责最终 Close，框架在 Close 中 Destroy。
  * Read 必须为 NULL，否则 xrt 会进入 push 模式并拒绝应用的 pull/Future 读取。 */
 
-static void XS_HttpTakenOnEnd(xnetstream* pStream, ptr pData)
+static void XS_HttpOnEnd(xnetstream* stream, ptr data)
 {
-	(void)pData;
-	(void)xrtNetStreamClose(pStream);
+	XS_HttpRecord* r = data;
+	r->bEnd = true;
+	if ( !r->bQueued ) (void)xrtNetStreamClose(stream);
 }
 
-static void XS_HttpTakenOnClose(xnetstream* pStream, xnetresult iResult, const xerror* pError, ptr pData)
+static void XS_HttpTlsOnEnd(xtlsstream* stream, ptr data)
 {
-	XS_HttpRecord* pRec = (XS_HttpRecord*)pData;
+	XS_HttpRecord* r = data;
+	r->bEnd = true;
+	if ( !r->bQueued ) (void)xrtTlsStreamClose(stream);
+}
 
-	(void)iResult; (void)pError;
-	XS_RegistryRemove(pRec->tReg.pRegistry, &pRec->tReg);
-	xrtNetStreamDestroy(pStream);
-	XS_HttpRecordRelease(pRec);
+static void XS_HttpClosed(XS_HttpRecord* r)
+{
+	r->bClosed = true;
+	XS_RegistryRemove(r->tReg.pRegistry, &r->tReg);
+	if ( r->tReg.pTcp ) xrtNetStreamDestroy(r->tReg.pTcp);
+	else xrtTlsStreamDestroy(r->tReg.pTls);
+	XS_HttpRecordRelease(r);
+}
+
+static void XS_HttpOnClose(xnetstream* stream, xnetresult result, const xerror* error, ptr data)
+{
+	(void)stream; (void)result; (void)error;
+	XS_HttpClosed(data);
+}
+
+static void XS_HttpTlsOnClose(xtlsstream* stream, xnetresult result, const xerror* error, ptr data)
+{
+	(void)stream; (void)result; (void)error;
+	XS_HttpClosed(data);
 }
 
 static const xnetstreamevents g_XS_HttpTakenEvents = {
-	NULL, NULL, XS_HttpTakenOnEnd, NULL, NULL, NULL, XS_HttpTakenOnClose
+	NULL, NULL, XS_HttpOnEnd, NULL, NULL, NULL, XS_HttpOnClose
 };
 
-static void XS_HttpTlsTakenOnEnd(xtlsstream* pStream, ptr pData)
-{
-	(void)pData;
-	(void)xrtTlsStreamClose(pStream);
-}
-
-static void XS_HttpTlsTakenOnClose(xtlsstream* pStream, xnetresult iResult, const xerror* pError, ptr pData)
-{
-	XS_HttpRecord* pRec = (XS_HttpRecord*)pData;
-
-	(void)iResult; (void)pError;
-	XS_RegistryRemove(pRec->tReg.pRegistry, &pRec->tReg);
-	xrtTlsStreamDestroy(pStream);
-	XS_HttpRecordRelease(pRec);
-}
-
 static const xtlsstreamevents g_XS_HttpTlsTakenEvents = {
-	NULL, NULL, XS_HttpTlsTakenOnEnd, NULL, NULL, XS_HttpTlsTakenOnClose, NULL
+	NULL, NULL, XS_HttpTlsOnEnd, NULL, NULL, XS_HttpTlsOnClose, NULL
 };
 
 /* 回调与收尾（三态处理）。返回 true 继续下一请求，false 停止驱动 */
@@ -1131,13 +1159,88 @@ static void XS_HttpWantMore(XS_HttpRecord* pRec)
 	}
 }
 
+static xnetstream* XS_HttpTransport(XS_ConnRecord* r)
+{
+	return r->pTcp ? r->pTcp : xrtTlsStreamTransport(r->pTls);
+}
+
+/* 发送期限只看实际写出字节，收包或继续排队均不能推迟。 */
+static bool XS_HttpExpired(XS_ConnRecord* reg, uint64 now)
+{
+	XS_HttpRecord* r = (XS_HttpRecord*)reg;
+	uint64 deadline = xrtAtomic64Load(&r->tReadDeadline, XMEMORY_ACQUIRE);
+	if ( deadline && now >= deadline ) return true;
+	if ( !r->pRuntime->iSendMs ) return false;
+	size_t pending = reg->pTcp ? xrtNetStreamPending(reg->pTcp) : xrtTlsStreamPending(reg->pTls);
+	if ( !pending ) {
+		r->iBlockedSince = 0;
+		return false;
+	}
+	xnetstreamstats stats;
+	if ( !xrtNetStreamStats(XS_HttpTransport(reg), &stats) ) return false;
+	if ( !r->iBlockedSince || stats.SentBytes != r->iSent ) {
+		r->iSent = stats.SentBytes;
+		r->iBlockedSince = now;
+	}
+	return now - r->iBlockedSince >= r->pRuntime->iSendMs;
+}
+
+static void XS_HttpDrive(XS_HttpRecord* pRec);
+
+static void XS_HttpDropTurn(XS_HttpRecord* r)
+{
+	if ( r->tReg.pTcp ) xrtNetStreamDestroy(r->tReg.pTcp);
+	else xrtTlsStreamDestroy(r->tReg.pTls);
+	XS_HttpRecordRelease(r);
+}
+
+static void XS_HttpContinue(xnetworker* worker, ptr data)
+{
+	XS_HttpRecord* r = data;
+	(void)worker;
+	r->bQueued = false;
+	if ( !r->bClosed ) XS_HttpDrive(r);
+	XS_HttpResume(r);
+	if ( r->bEnd && !r->bClosed && !r->bQueued ) {
+		if ( r->tReg.pTcp ) (void)xrtNetStreamClose(r->tReg.pTcp);
+		else (void)xrtTlsStreamClose(r->tReg.pTls);
+	}
+	XS_HttpDropTurn(r);
+}
+
+/* 只有长流水线需要投递。与读、关闭回调同一 worker，队列满时原地继续。 */
+static bool XS_HttpYield(XS_HttpRecord* r)
+{
+	xnetworker* w = xrtNetStreamWorker(XS_HttpTransport(&r->tReg));
+	if ( !w || !XS_HttpRecordRetain(r) ) return false;
+	if ( r->tReg.pTcp ? !xrtNetStreamRef(r->tReg.pTcp) : !xrtTlsStreamRef(r->tReg.pTls) ) {
+		XS_HttpRecordRelease(r);
+		return false;
+	}
+	r->bQueued = xrtNetEnginePost(xrtNetWorkerEngine(w), xrtNetWorkerIndex(w), XS_HttpContinue, r);
+	if ( r->bQueued ) {
+		XS_HttpPause(r);
+		return true;
+	}
+	XS_HttpDropTurn(r);
+	return false;
+}
+
 static void XS_HttpDrive(XS_HttpRecord* pRec)
 {
 	XS_HttpRuntime* pRuntime = pRec->pRuntime;
 	xhttp1errorinfo tErr;
 	int iDrain;
+	unsigned requests = 0;
 
-	for ( ; ; ) {
+	if ( pRec->bQueued ) return;
+	uint64 deadline = xrtAtomic64Load(&pRec->tReadDeadline, XMEMORY_RELAXED);
+	if ( deadline && XS_IdleNow() >= deadline ) {
+		if ( pRec->tReg.pTcp ) (void)xrtNetStreamAbort(pRec->tReg.pTcp);
+		else (void)xrtTlsStreamAbort(pRec->tReg.pTls);
+		return;
+	}
+	while ( !pRec->bClosed ) {
 		if ( pRec->iPhase == 3 ) {
 			return;	/* 静态响应未排空前不解析下一条 pipeline 请求 */
 		}
@@ -1155,6 +1258,8 @@ static void XS_HttpDrive(XS_HttpRecord* pRec)
 				XS_HttpWantMore(pRec);
 				return;
 			}
+			if ( deadline ) xrtAtomic64Store(&pRec->tReadDeadline, 0, XMEMORY_RELEASE);
+			deadline = 0;
 			if ( !XS_HttpDispatch(pRec) ) {
 				return;
 			}
@@ -1178,12 +1283,19 @@ static void XS_HttpDrive(XS_HttpRecord* pRec)
 			if ( bClose ) return;
 		}
 		/* phase == HEAD */
+		if ( requests == 32 ) {
+			if ( !XS_HttpAvail(pRec) || XS_HttpYield(pRec) ) return;
+			requests = 0;
+		}
+		++requests;
 		pRec->iSite = 0;
 		pRec->pHost = pRuntime->pDefaultHost;
 		pRec->tReg.pHost = pRec->pHost;
 		xrtHttp1HeadInit(&pRec->tHead, pRec->arrFields, XS_HTTP_MAX_FIELDS);
 		switch ( XS_HttpParseHead(pRec, &tErr) ) {
 		case XHTTP1_MORE:
+			if ( !deadline && pRuntime->iHeaderMs && XS_HttpAvail(pRec) )
+				xrtAtomic64Store(&pRec->tReadDeadline, XS_IdleNow() + pRuntime->iHeaderMs, XMEMORY_RELEASE);
 			if ( XS_HttpAvail(pRec) >= pRuntime->iReceiveLimit ) {
 				XS_HttpErrorPage(pRec, 431);
 				XS_HttpFinishRequest(pRec, true);
@@ -1196,6 +1308,8 @@ static void XS_HttpDrive(XS_HttpRecord* pRec)
 		default:
 			break;
 		}
+		if ( deadline ) xrtAtomic64Store(&pRec->tReadDeadline, 0, XMEMORY_RELEASE);
+		deadline = 0;
 		if ( !XS_HttpPinHead(pRec, &tErr) ) {
 			pRec->pHost = pRuntime->pDefaultHost;
 			XS_HttpErrorPage(pRec, 500);
@@ -1271,6 +1385,8 @@ static void XS_HttpDrive(XS_HttpRecord* pRec)
 			}
 			if ( iReady == 0 ) {
 				pRec->iPhase = 2;
+				if ( pRuntime->iBodyMs )
+					xrtAtomic64Store(&pRec->tReadDeadline, XS_IdleNow() + pRuntime->iBodyMs, XMEMORY_RELEASE);
 				XS_HttpWantMore(pRec);
 				return;
 			}
@@ -1302,11 +1418,10 @@ static void XS_HttpResumeFile(XS_HttpRecord* pRec)
 	}
 	if ( bFinish ) {
 		XS_HttpFinishRequestNow(pRec, bClose);
-		if ( !bClose ) XS_HttpDrive(pRec);
-		return;
-	}
-	pRec->iPhase = 1;
+		if ( bClose ) return;
+	} else pRec->iPhase = 1;
 	XS_HttpDrive(pRec);
+	XS_HttpResume(pRec);
 }
 
 /* ============================================================
@@ -1327,12 +1442,6 @@ static void XS_HttpOnRead(xnetstream* pStream, xnetbuf* pBuffer, ptr pData)
 	XS_HttpDrive(pRec);
 	xrtNetStreamDestroy(pStream);
 	XS_HttpRecordRelease(pRec);
-}
-
-static void XS_HttpOnEnd(xnetstream* pStream, ptr pData)
-{
-	(void)pData;
-	(void)xrtNetStreamClose(pStream);
 }
 
 static void XS_HttpOnLowWater(
@@ -1356,16 +1465,6 @@ static void XS_HttpOnDrain(xnetstream* pStream, ptr pData)
 	XS_HttpOnLowWater(pStream, 0, pData);
 }
 
-static void XS_HttpOnClose(xnetstream* pStream, xnetresult iResult, const xerror* pError, ptr pData)
-{
-	XS_HttpRecord* pRec = (XS_HttpRecord*)pData;
-
-	(void)iResult; (void)pError;
-	XS_RegistryRemove(pRec->tReg.pRegistry, &pRec->tReg);
-	xrtNetStreamDestroy(pStream);
-	XS_HttpRecordRelease(pRec);
-}
-
 static const xnetstreamevents g_XS_HttpStreamEvents = {
 	NULL, XS_HttpOnRead, XS_HttpOnEnd, NULL,
 	XS_HttpOnLowWater, XS_HttpOnDrain, XS_HttpOnClose
@@ -1380,6 +1479,7 @@ static bool XS_HttpAccept(XS_ListenerSlot* pSlot, xnetstream* pTcp, xtlsstream* 
 	if ( !r ) return false;
 	XS_HttpRuntime* pRuntime = runtime;
 	r->pRuntime = pRuntime;
+	xrtAtomic64Init(&r->tReadDeadline, 0);
 	r->pHost = r->tReg.pHost = pRuntime->pDefaultHost;
 	xrtHttp1HeadInit(&r->tHead, r->arrFields, XS_HTTP_MAX_FIELDS);
 	if ( !XS_StreamBind(&pRuntime->tRegistry, &r->tReg, &g_XS_HttpTlsStreamEvents) ) {
@@ -1417,12 +1517,6 @@ static void XS_HttpTlsOnRead(xtlsstream* pStream, const xnetbuf* pBuffer, ptr pD
 	XS_HttpRecordRelease(pRec);
 }
 
-static void XS_HttpTlsOnEnd(xtlsstream* pStream, ptr pData)
-{
-	(void)pData;
-	(void)xrtTlsStreamClose(pStream);
-}
-
 static void XS_HttpTlsOnWritable(xtlsstream* pStream, ptr pData)
 {
 	XS_HttpRecord* pRec = (XS_HttpRecord*)pData;
@@ -1438,16 +1532,6 @@ static void XS_HttpTlsOnWritable(xtlsstream* pStream, ptr pData)
 static void XS_HttpTlsOnDrain(xtlsstream* pStream, ptr pData)
 {
 	XS_HttpTlsOnWritable(pStream, pData);
-}
-
-static void XS_HttpTlsOnClose(xtlsstream* pStream, xnetresult iResult, const xerror* pError, ptr pData)
-{
-	XS_HttpRecord* pRec = (XS_HttpRecord*)pData;
-
-	(void)iResult; (void)pError;
-	XS_RegistryRemove(pRec->tReg.pRegistry, &pRec->tReg);
-	xrtTlsStreamDestroy(pStream);
-	XS_HttpRecordRelease(pRec);
 }
 
 static const xtlsstreamevents g_XS_HttpTlsStreamEvents = {
@@ -1744,7 +1828,6 @@ static void XS_PortStickySet(const char* sName, uint16 iPort)
 static bool XS_HttpStartEx(
 	XS_ServerInfo* pServer,
 	bool bStartEndpoint,
-	bool bAcceptEndpoint,
 	char* sErr,
 	size_t iErrCap)
 {
@@ -1841,6 +1924,19 @@ static bool XS_HttpStartEx(
 	if ( !XS_CustomReadUIntDefault(pServer->Custom, "idle_timeout", &iVal,
 		XS_IDLE_TIMEOUT_DEFAULT_MS, sErr, iErrCap) ) return false;
 	pRuntime->tRegistry.iIdleMs = iVal;
+	if ( !XS_CustomReadUInt(pServer->Custom, "header_timeout", &pRuntime->iHeaderMs, sErr, iErrCap) ||
+	     !XS_CustomReadUInt(pServer->Custom, "body_timeout", &pRuntime->iBodyMs, sErr, iErrCap) ||
+	     !XS_CustomReadUInt(pServer->Custom, "send_timeout", &pRuntime->iSendMs, sErr, iErrCap) ) return false;
+#if XRT_NET_STATS_LEVEL < XNET_STATS_FULL
+	if ( pRuntime->iSendMs ) {
+		snprintf(sErr, iErrCap, "send_timeout requires XNET_STATS_FULL");
+		return false;
+	}
+#endif
+	XS_RegistryInterval(&pRuntime->tRegistry, pRuntime->iHeaderMs);
+	XS_RegistryInterval(&pRuntime->tRegistry, pRuntime->iBodyMs);
+	XS_RegistryInterval(&pRuntime->tRegistry, pRuntime->iSendMs);
+	if ( pRuntime->tRegistry.iInterval ) pRuntime->tRegistry.procExpired = XS_HttpExpired;
 	if ( !XS_HttpHdrCacheBuildAll(pRuntime, pServer, sErr, iErrCap) ) {
 		if ( sErr[0] == '\0' ) {
 			snprintf(sErr, iErrCap, "http static site cache allocation failed");
@@ -1862,7 +1958,7 @@ static bool XS_HttpStartEx(
 	}
 	if ( bStartEndpoint ) {
 		pRuntime->pListenerSlot = XS_ListenerSlotCreate(pRuntime, pRuntime->pGeneration,
-			pRuntime->bTls ? (void*)&pRuntime->tTls : NULL, bAcceptEndpoint);
+			pRuntime->bTls ? (void*)&pRuntime->tTls : NULL, false);
 		if ( pRuntime->pListenerSlot == NULL ) {
 			snprintf(sErr, iErrCap, "http listener slot create failed");
 			return false;
@@ -1981,7 +2077,7 @@ static bool XS_HttpStartEx(
 	XS_RegistryWatch(&pRuntime->tRegistry, NULL);
 	printf("[xs] server '%s' http%s %s on %s:%u", pServer->Name,
 		pRuntime->bTls ? "+https" : "",
-		bStartEndpoint ? (bAcceptEndpoint ? "ready" : "bound") : "prepared",
+		bStartEndpoint ? "bound" : "prepared",
 		pServer->IP ? pServer->IP : "0.0.0.0", pServer->Port);
 	if ( pRuntime->bTls ) {
 		printf(" and %s:%u", pServer->IPTLS ? pServer->IPTLS :
@@ -1991,27 +2087,15 @@ static bool XS_HttpStartEx(
 	return true;
 }
 
-static bool XS_HttpHandoff(XS_HttpRuntime* pOld, XS_HttpRuntime* pNew)
+static void XS_HttpStop(void* data)
 {
-	XS_ListenerSlot* pSlot;
-
-	if ( pOld == NULL || pNew == NULL || pOld->bTls != pNew->bTls ||
-	     pOld->pListenerSlot == NULL ) return false;
-	pSlot = pOld->pListenerSlot;
-	if ( !XS_ListenerSlotHandoff(pSlot, pOld, pNew, pNew->pGeneration,
-		pNew->bTls ? (void*)&pNew->tTls : NULL) ) return false;
-	pNew->pListenerSlot = pSlot;
-	pOld->pListenerSlot = NULL;
-	return true;
-}
-
-static void XS_HttpStop(XS_HttpRuntime* pRuntime)
-{
+	XS_HttpRuntime* pRuntime = data;
 	if ( pRuntime ) XS_StreamStop(pRuntime, &pRuntime->pListenerSlot, &pRuntime->tRegistry);
 }
 
-static void XS_HttpUnit(XS_HttpRuntime* pRuntime)
+static void XS_HttpUnit(void* data)
 {
+	XS_HttpRuntime* pRuntime = data;
 	if ( pRuntime == NULL ) {
 		return;
 	}

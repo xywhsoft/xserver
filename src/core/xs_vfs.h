@@ -104,7 +104,7 @@ typedef struct XS_VfsEntry {
 	uint32_t CompSize;
 	uint64_t OrigSize;
 	uint32_t OrigCrc32;
-	/* 惰性缓存（锁内填充，之后只读借用） */
+	bool bLoading;            /* 单个条目只允许一个加载者 */
 	xatomicptr pCached;
 } XS_VfsEntry;
 
@@ -114,8 +114,10 @@ static struct {
 	uint64_t uArchiveStart;  /* 归档头绝对偏移 */
 	XS_VfsHeader Header;
 	XS_VfsEntry* pEntries;
-	/* 仅冷读和总量记账持锁，缓存指针发布后不再写入。 */
+	/* 锁只保护加载状态和字节预留，I/O、解压与校验在锁外。 */
 	xmutex* pCacheLock;
+	xcond* pCacheReady;
+	unsigned iLoading;
 	size_t iCachedBytes;
 } g_XS_Vfs;
 static bool g_XS_VfsInvalid;
@@ -378,6 +380,8 @@ bool XS_VfsBootstrap(void)
 	pIndex = NULL;
 	g_XS_Vfs.pCacheLock = xrtMutexCreate();
 	if ( g_XS_Vfs.pCacheLock == NULL ) goto fail;
+	g_XS_Vfs.pCacheReady = xrtCondCreate();
+	if ( !g_XS_Vfs.pCacheReady ) goto fail;
 	g_XS_Vfs.bActive = true;
 	g_XS_VfsInvalid = false;
 	return true;
@@ -492,19 +496,10 @@ static unsigned char* XS_VfsDecodeLzma(const uint8_t* pSrc, size_t iSrcSize,
 	return pOut;
 }
 
-static const unsigned char* XS_VfsEntryDataLocked(int iEntry, size_t* pSize)
+static unsigned char* XS_VfsLoadEntry(XS_VfsEntry* pE)
 {
-	XS_VfsEntry* pE = &g_XS_Vfs.pEntries[iEntry];
-	unsigned char* pComp = NULL;
-	unsigned char* pOut = NULL;
-
-	pOut = xrtAtomicPtrLoad(&pE->pCached, XMEMORY_RELAXED);
-	if ( pOut ) {
-		*pSize = (size_t)pE->OrigSize;
-		return pOut;
-	}
-	if ( !XS_U64Range(g_XS_Vfs.iCachedBytes, pE->OrigSize, XS_VFS_CACHE_BYTES_LIMIT) )
-		return NULL;
+	unsigned char* pComp;
+	unsigned char* pOut;
 	/* XS pack stores entries unless compression reduces their size. */
 	if ( pE->Method == 1 && (pE->CompSize <= LZMA_PROPS_SIZE ||
 	     pE->CompSize >= pE->OrigSize) ) return NULL;
@@ -529,16 +524,14 @@ static const unsigned char* XS_VfsEntryDataLocked(int iEntry, size_t* pSize)
 		xrtFree(pOut);
 		return NULL;
 	}
-	g_XS_Vfs.iCachedBytes += (size_t)pE->OrigSize;
-	xrtAtomicPtrStore(&pE->pCached, pOut, XMEMORY_RELEASE);
-	*pSize = (size_t)pE->OrigSize;
 	return pOut;
 }
 
 static const unsigned char* XS_VfsEntryRead(int iEntry, size_t* pSize, bool* pFull)
 {
-	const unsigned char* pResult;
+	unsigned char* pResult;
 
+	if ( pFull ) *pFull = false;
 	if ( !g_XS_Vfs.bActive || iEntry < 0 ||
 	     (uint32_t)iEntry >= g_XS_Vfs.Header.EntryCount || pSize == NULL )
 		return NULL;
@@ -549,10 +542,31 @@ static const unsigned char* XS_VfsEntryRead(int iEntry, size_t* pSize, bool* pFu
 		return pResult;
 	}
 	xrtMutexLock(g_XS_Vfs.pCacheLock);
-	pResult = XS_VfsEntryDataLocked(iEntry, pSize);
-	if ( !pResult && pFull )
-		*pFull = !XS_U64Range(g_XS_Vfs.iCachedBytes, pE->OrigSize, XS_VFS_CACHE_BYTES_LIMIT);
+	for ( ;; ) {
+		pResult = xrtAtomicPtrLoad(&pE->pCached, XMEMORY_ACQUIRE);
+		if ( pResult ) break;
+		if ( !pE->bLoading && g_XS_Vfs.iLoading < 4 ) {
+			if ( !XS_U64Range(g_XS_Vfs.iCachedBytes, pE->OrigSize, XS_VFS_CACHE_BYTES_LIMIT) ) {
+				if ( pFull ) *pFull = true;
+				break;
+			}
+			g_XS_Vfs.iCachedBytes += (size_t)pE->OrigSize;
+			++g_XS_Vfs.iLoading;
+			pE->bLoading = true;
+			xrtMutexUnlock(g_XS_Vfs.pCacheLock);
+			pResult = XS_VfsLoadEntry(pE);
+			xrtMutexLock(g_XS_Vfs.pCacheLock);
+			if ( pResult ) xrtAtomicPtrStore(&pE->pCached, pResult, XMEMORY_RELEASE);
+			else g_XS_Vfs.iCachedBytes -= (size_t)pE->OrigSize;
+			pE->bLoading = false;
+			--g_XS_Vfs.iLoading;
+			xrtCondBroadcast(g_XS_Vfs.pCacheReady);
+			break;
+		}
+		if ( xrtCondWait(g_XS_Vfs.pCacheReady, g_XS_Vfs.pCacheLock) != XWAIT_OK ) break;
+	}
 	xrtMutexUnlock(g_XS_Vfs.pCacheLock);
+	if ( pResult ) *pSize = (size_t)pE->OrigSize;
 	return pResult;
 }
 

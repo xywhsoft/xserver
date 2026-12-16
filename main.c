@@ -471,6 +471,8 @@ int main(int argc, char** argv)
 		XS_AppFrontendFail("拓扑运行时初始化失败");
 		goto StopTls;
 	}
+	if ( tApp.RetiredLimit ) g_XS_RetiredLimit = (uint32)tApp.RetiredLimit;
+	XS_ByteBudgetInit(&g_XS_StreamBuffers, (uint64)tApp.StreamBufferLimit);
 	XS_ByteBudgetInit(&g_XS_StreamBudget, (uint64)tApp.StreamLimit);
 	XS_ByteBudgetInit(&g_XS_WsBudget, (uint64)tApp.WsMemoryLimit);
 	g_XS_RegistryLock = xrtMutexCreate();

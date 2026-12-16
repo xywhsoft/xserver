@@ -103,8 +103,12 @@ static void* XS_StreamNew(XS_ListenerSlot* pSlot, xnetstream* pTcp, xtlsstream* 
 		XS_GenerationConnectionRelease(pGeneration);
 		return NULL;
 	}
-	XS_ConnRecord* pRecord = xrtCalloc(1, iSize);
+	bool reserved = !g_XS_StreamBuffers.Limit ||
+		XS_ByteBudgetReserve(&g_XS_StreamBuffers, pGeneration->iStreamBytes);
+	XS_ConnRecord* pRecord = reserved ? xrtCalloc(1, iSize) : NULL;
 	if ( !pRecord ) {
+		if ( reserved && g_XS_StreamBuffers.Limit )
+			(void)XS_ByteBudgetRelease(&g_XS_StreamBuffers, pGeneration->iStreamBytes);
 		if ( g_XS_StreamBudget.Limit ) (void)XS_ByteBudgetRelease(&g_XS_StreamBudget, 1);
 		XS_GenerationConnectionRelease(pGeneration);
 		return NULL;
@@ -130,6 +134,7 @@ static void XS_StreamFree(XS_ConnRecord* r)
 	XS_ScriptRuntime* pScript = r->pScript;
 	XS_ServerGeneration* pGeneration = r->pGeneration;
 	xrtFree(r);
+	if ( g_XS_StreamBuffers.Limit ) (void)XS_ByteBudgetRelease(&g_XS_StreamBuffers, pGeneration->iStreamBytes);
 	if ( g_XS_StreamBudget.Limit ) (void)XS_ByteBudgetRelease(&g_XS_StreamBudget, 1);
 	XS_ScriptRelease(pScript);
 	XS_GenerationConnectionRelease(pGeneration);
@@ -379,7 +384,6 @@ static const xtlslistenerevents g_XS_TlsListenerEvents = {
 static bool XS_TcpStartEx(
 	XS_ServerInfo* pServer,
 	bool bStartEndpoint,
-	bool bAcceptEndpoint,
 	char* sErr,
 	size_t iErrCap)
 {
@@ -434,7 +438,7 @@ static bool XS_TcpStartEx(
 	}
 	if ( bStartEndpoint ) {
 		pRuntime->pListenerSlot = XS_ListenerSlotCreate(pRuntime, pRuntime->pGeneration,
-			pRuntime->bTls ? (void*)&pRuntime->tTls : NULL, bAcceptEndpoint);
+			pRuntime->bTls ? (void*)&pRuntime->tTls : NULL, false);
 		if ( pRuntime->pListenerSlot == NULL ) {
 			snprintf(sErr, iErrCap, "tcp listener slot create failed");
 			return false;
@@ -518,27 +522,13 @@ static bool XS_TcpStartEx(
 	XS_RegistryWatch(&pRuntime->tRegistry, NULL);
 	printf("[xs] server '%s' tcp%s %s on %s:%u", pServer->Name,
 		pRuntime->bTls ? "+tcps" : "",
-		bStartEndpoint ? (bAcceptEndpoint ? "ready" : "bound") : "prepared",
+		bStartEndpoint ? "bound" : "prepared",
 		pServer->IP ? pServer->IP : "0.0.0.0", pServer->Port);
 	if ( pRuntime->bTls ) {
 		printf(" and %s:%u", pServer->IPTLS ? pServer->IPTLS :
 			(pServer->IP ? pServer->IP : "0.0.0.0"), pServer->PortTLS);
 	}
 	printf("%s\n", pRuntime->tRegistry.iIdleMs > 0 ? " (idle protected)" : "");
-	return true;
-}
-
-static bool XS_TcpHandoff(XS_TcpRuntime* pOld, XS_TcpRuntime* pNew)
-{
-	XS_ListenerSlot* pSlot;
-
-	if ( pOld == NULL || pNew == NULL || pOld->bTls != pNew->bTls ||
-	     pOld->pListenerSlot == NULL ) return false;
-	pSlot = pOld->pListenerSlot;
-	if ( !XS_ListenerSlotHandoff(pSlot, pOld, pNew, pNew->pGeneration,
-		pNew->bTls ? (void*)&pNew->tTls : NULL) ) return false;
-	pNew->pListenerSlot = pSlot;
-	pOld->pListenerSlot = NULL;
 	return true;
 }
 
@@ -562,13 +552,15 @@ static void XS_StreamStop(void* pRuntime, XS_ListenerSlot** ppSlot, XS_ConnRegis
 	}
 }
 
-static void XS_TcpStop(XS_TcpRuntime* pRuntime)
+static void XS_TcpStop(void* data)
 {
+	XS_TcpRuntime* pRuntime = data;
 	if ( pRuntime ) XS_StreamStop(pRuntime, &pRuntime->pListenerSlot, &pRuntime->tRegistry);
 }
 
-static void XS_TcpUnit(XS_TcpRuntime* pRuntime)
+static void XS_TcpUnit(void* data)
 {
+	XS_TcpRuntime* pRuntime = data;
 	if ( pRuntime == NULL ) {
 		return;
 	}

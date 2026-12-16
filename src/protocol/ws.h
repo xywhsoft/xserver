@@ -56,12 +56,10 @@ typedef struct XS_WsConn {
 	bool			bMessageFailed;
 } XS_WsConn;
 
-static void XS_WsAbort(XS_ConnRecord* pRecord)
+static xwsstream* XS_WsRef(XS_ConnRecord* pRecord)
 {
-	XS_WsConn* pConn = (XS_WsConn*)pRecord;
-	if ( pConn->pWs != NULL ) (void)xrtWsStreamAbort(pConn->pWs);
-	else if ( pRecord->pTls != NULL ) (void)xrtTlsStreamAbort(pRecord->pTls);
-	else if ( pRecord->pTcp != NULL ) (void)xrtNetStreamAbort(pRecord->pTcp);
+	xwsstream* ws = ((XS_WsConn*)pRecord)->pWs;
+	return ws ? xrtWsStreamRef(ws) : NULL;
 }
 
 static bool XS_WsConnRetain(XS_WsConn* pConn)
@@ -638,7 +636,6 @@ static const xtlslistenerevents g_XS_WsTlsListenerEvents = {
 static bool XS_WsStartEx(
 	XS_ServerInfo* pServer,
 	bool bStartEndpoint,
-	bool bAcceptEndpoint,
 	char* sErr,
 	size_t iErrCap)
 {
@@ -758,7 +755,7 @@ static bool XS_WsStartEx(
 	}
 	if ( bStartEndpoint ) {
 		pRuntime->pListenerSlot = XS_ListenerSlotCreate(pRuntime, pRuntime->pGeneration,
-			pRuntime->bTls ? (void*)&pRuntime->tTls : NULL, bAcceptEndpoint);
+			pRuntime->bTls ? (void*)&pRuntime->tTls : NULL, false);
 		if ( pRuntime->pListenerSlot == NULL ) {
 			snprintf(sErr, iErrCap, "ws listener slot create failed");
 			return false;
@@ -834,10 +831,10 @@ static bool XS_WsStartEx(
 			return false;
 		}
 	}
-	XS_RegistryWatch(&pRuntime->tRegistry, XS_WsAbort);
+	XS_RegistryWatch(&pRuntime->tRegistry, XS_WsRef);
 	printf("[xs] server '%s' ws%s %s on %s:%u", pServer->Name,
 		pRuntime->bTls ? "+wss" : "",
-		bStartEndpoint ? (bAcceptEndpoint ? "ready" : "bound") : "prepared",
+		bStartEndpoint ? "bound" : "prepared",
 		pServer->IP ? pServer->IP : "0.0.0.0", pServer->Port);
 	if ( pRuntime->bTls ) {
 		printf(" and %s:%u", pServer->IPTLS ? pServer->IPTLS :
@@ -849,27 +846,15 @@ static bool XS_WsStartEx(
 	return true;
 }
 
-static bool XS_WsHandoff(XS_WsRuntime* pOld, XS_WsRuntime* pNew)
+static void XS_WsStop(void* data)
 {
-	XS_ListenerSlot* pSlot;
-
-	if ( pOld == NULL || pNew == NULL || pOld->bTls != pNew->bTls ||
-	     pOld->pListenerSlot == NULL ) return false;
-	pSlot = pOld->pListenerSlot;
-	if ( !XS_ListenerSlotHandoff(pSlot, pOld, pNew, pNew->pGeneration,
-		pNew->bTls ? (void*)&pNew->tTls : NULL) ) return false;
-	pNew->pListenerSlot = pSlot;
-	pOld->pListenerSlot = NULL;
-	return true;
-}
-
-static void XS_WsStop(XS_WsRuntime* pRuntime)
-{
+	XS_WsRuntime* pRuntime = data;
 	if ( pRuntime ) XS_StreamStop(pRuntime, &pRuntime->pListenerSlot, &pRuntime->tRegistry);
 }
 
-static void XS_WsUnit(XS_WsRuntime* pRuntime)
+static void XS_WsUnit(void* data)
 {
+	XS_WsRuntime* pRuntime = data;
 	if ( pRuntime == NULL ) {
 		return;
 	}

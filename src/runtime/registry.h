@@ -31,15 +31,29 @@ typedef struct XS_ConnRegistry {
 	bool			bClosing;
 	uint64			iIdleMs;
 	uint64			iNextSweep;
-	void			(*procClose)(XS_ConnRecord*);
+	uint32			iInterval;
+	bool			bScanning;
+	XS_ConnRecord*		pCursor;
+	bool			(*procExpired)(XS_ConnRecord*, uint64);
+	xwsstream*		(*procWsRef)(XS_ConnRecord*);
 	struct XS_ConnRegistry*	pNext;
 	struct XS_ConnRegistry** ppLink;
 } XS_ConnRegistry;
 
-static XS_ByteBudget g_XS_StreamBudget;
+static XS_ByteBudget g_XS_StreamBudget, g_XS_StreamBuffers;
 static XS_ByteBudget g_XS_WsBudget;
 static xmutex* g_XS_RegistryLock;
 static XS_ConnRegistry* g_XS_Registries;
+static XS_ConnRegistry* g_XS_Scan;	/* 主线程游标，Unit 在管理锁内修正 */
+
+static void XS_RegistryInterval(XS_ConnRegistry* p, uint64 ms)
+{
+	if ( !ms ) return;
+	ms /= 4;
+	if ( ms < 10 ) ms = 10;
+	if ( ms > 1000 ) ms = 1000;
+	if ( !p->iInterval || ms < p->iInterval ) p->iInterval = (uint32)ms;
+}
 
 static uint64 XS_IdleNow(void)
 {
@@ -49,9 +63,10 @@ static uint64 XS_IdleNow(void)
 
 /* 仅在驱动完整装配后登记。锁顺序为管理链 → 单代，网络回调只取单代锁。 */
 static void XS_RegistryWatch(XS_ConnRegistry* pReg,
-	void (*procClose)(XS_ConnRecord*))
+	xwsstream* (*procWsRef)(XS_ConnRecord*))
 {
-	pReg->procClose = procClose;
+	pReg->procWsRef = procWsRef;
+	XS_RegistryInterval(pReg, pReg->iIdleMs);
 	xrtMutexLock(g_XS_RegistryLock);
 	pReg->ppLink = &g_XS_Registries;
 	pReg->pNext = g_XS_Registries;
@@ -92,6 +107,7 @@ static void XS_RegistryRemove(XS_ConnRegistry* pReg, XS_ConnRecord* pRecord)
 	if ( pReg == NULL || pReg->pLock == NULL || pRecord == NULL ) return;
 	xrtMutexLock(pReg->pLock);
 	if ( pRecord->pRegistry == pReg && pRecord->ppLink != NULL ) {
+		if ( pReg->pCursor == pRecord ) pReg->pCursor = pRecord->pNext;
 		*pRecord->ppLink = pRecord->pNext;
 		if ( pRecord->pNext != NULL ) pRecord->pNext->ppLink = pRecord->ppLink;
 		pRecord->ppLink = NULL;
@@ -115,62 +131,91 @@ static void XS_RegistryStopAccepting(XS_ConnRegistry* pReg)
 	xrtMutexUnlock(pReg->pLock);
 }
 
-/* 只从主线程调用。跨线程 Close/Abort 投递到所属 worker，锁内保持句柄有效。
- * 接管连接的 idle 由应用负责，停机仍由宿主统一收口。 */
 typedef enum { XS_SWEEP_IDLE, XS_SWEEP_CLOSE, XS_SWEEP_ABORT } XS_SweepMode;
 
-static uint32 XS_RegistryPoll(XS_SweepMode eMode)
+static XS_SweepMode XS_RegistryDue(XS_ConnRegistry* p, XS_ConnRecord* r, uint64 now)
 {
-	bool bShutdown = eMode != XS_SWEEP_IDLE;
-	uint64 tNow = XS_IdleNow();
-	uint32 iWait = 100;
+	if ( xrtAtomic32Load(&r->tApplicationIdle, XMEMORY_ACQUIRE) ) return XS_SWEEP_IDLE;
+	if ( p->procExpired && p->procExpired(r, now) ) return XS_SWEEP_ABORT;
+	if ( !p->iIdleMs ) return XS_SWEEP_IDLE;
+	uint64 last = xrtAtomic64Load(&r->tLastActive, XMEMORY_RELAXED);
+	if ( !last ) {
+		(void)xrtAtomic64CompareExchange(&r->tLastActive, &last, now, XMEMORY_RELAXED, XMEMORY_RELAXED);
+		return XS_SWEEP_IDLE;
+	}
+	if ( now <= last || now - last <= p->iIdleMs ) return XS_SWEEP_IDLE;
+	return now - last - p->iIdleMs >= XS_STREAM_DRAIN_MS ? XS_SWEEP_ABORT : XS_SWEEP_CLOSE;
+}
 
-	if ( g_XS_RegistryLock == NULL ) return iWait;
+/* 只由主线程扫描。每批最多检查 128 条、带出 32 个独立强引用。
+ * 解锁后不访问代或记录，避免向 worker 投递以及终态回调阻塞登记/摘表。 */
+static uint32 XS_RegistryPoll(XS_SweepMode mode)
+{
+	struct Target { xwsstream* ws; xtlsstream* tls; xnetstream* tcp; bool abort; } batch[32];
+	uint64 now = XS_IdleNow();
+	uint32 wait = 100;
+
+	if ( !g_XS_RegistryLock ) return wait;
 	xrtMutexLock(g_XS_RegistryLock);
-	for ( XS_ConnRegistry* p = g_XS_Registries; p != NULL; p = p->pNext ) {
-		if ( !bShutdown ) {
-			if ( p->iIdleMs == 0 || tNow == 0 ) continue;
-			if ( p->iNextSweep > tNow ) {
-				uint64 iLeft = p->iNextSweep - tNow;
-				if ( iLeft < iWait ) iWait = (uint32)iLeft;
+	g_XS_Scan = g_XS_Registries;
+	while ( g_XS_Scan ) {
+		XS_ConnRegistry* p = g_XS_Scan;
+		unsigned n = 0;
+		if ( mode == XS_SWEEP_IDLE && !p->bScanning ) {
+			g_XS_Scan = p->pNext;
+			if ( !p->iInterval || !now ) continue;
+			if ( p->iNextSweep > now ) {
+				uint64 left = p->iNextSweep - now;
+				if ( left < wait ) wait = (uint32)left;
 				continue;
 			}
-			uint64 iInterval = p->iIdleMs / 2;
-			if ( iInterval < 10 ) iInterval = 10;
-			if ( iInterval > 1000 ) iInterval = 1000;
-			p->iNextSweep = tNow + iInterval;
-			if ( iInterval < iWait ) iWait = (uint32)iInterval;
+			p->iNextSweep = now + p->iInterval;
+			if ( p->iInterval < wait ) wait = p->iInterval;
 		}
 		xrtMutexLock(p->pLock);
-		if ( bShutdown ) p->bClosing = true;
-		for ( XS_ConnRecord* r = p->pHead; r != NULL; r = r->pNext ) {
-			bool bAbort = eMode == XS_SWEEP_ABORT;
-			if ( !bShutdown ) {
-				uint64 tLast = xrtAtomic64Load(&r->tLastActive, XMEMORY_RELAXED);
-				if ( !tLast ) {
-					(void)xrtAtomic64CompareExchange(&r->tLastActive, &tLast, tNow, XMEMORY_RELAXED, XMEMORY_RELAXED);
-					continue;
-				}
-				if ( tNow <= tLast || tNow - tLast <= p->iIdleMs ||
-				     xrtAtomic32Load(&r->tApplicationIdle, XMEMORY_ACQUIRE) ) continue;
-				bAbort = tNow - tLast - p->iIdleMs >= XS_STREAM_DRAIN_MS;
-			}
-			if ( p->procClose != NULL ) p->procClose(r);
-			else if ( bAbort && r->pTcp ) (void)xrtNetStreamAbort(r->pTcp);
-			else if ( bAbort && r->pTls ) (void)xrtTlsStreamAbort(r->pTls);
-			else if ( r->pTcp != NULL ) (void)xrtNetStreamClose(r->pTcp);
-			else if ( r->pTls != NULL ) (void)xrtTlsStreamClose(r->pTls);
+		if ( mode != XS_SWEEP_IDLE ) p->bClosing = true;
+		if ( !p->bScanning ) p->pCursor = p->pHead;
+		for ( unsigned i = 0; i < 128 && n < 32 && p->pCursor; ++i ) {
+			XS_ConnRecord* r = p->pCursor;
+			p->pCursor = r->pNext;
+			XS_SweepMode due = mode == XS_SWEEP_IDLE ? XS_RegistryDue(p, r, now) : mode;
+			if ( due == XS_SWEEP_IDLE ) continue;
+			struct Target* t = &batch[n++];
+			t->abort = due == XS_SWEEP_ABORT || p->procWsRef != NULL;
+			t->ws = p->procWsRef ? p->procWsRef(r) : NULL;
+			t->tls = !t->ws && r->pTls ? xrtTlsStreamRef(r->pTls) : NULL;
+			t->tcp = !t->ws && r->pTcp ? xrtNetStreamRef(r->pTcp) : NULL;
 		}
+		p->bScanning = p->pCursor != NULL;
+		g_XS_Scan = p->bScanning ? p : p->pNext;
 		xrtMutexUnlock(p->pLock);
+		xrtMutexUnlock(g_XS_RegistryLock);
+		for ( unsigned i = 0; i < n; ++i ) {
+			struct Target* t = &batch[i];
+			if ( t->ws ) {
+				(void)xrtWsStreamAbort(t->ws);
+				xrtWsStreamDestroy(t->ws);
+			} else if ( t->tls ) {
+				if ( t->abort ) (void)xrtTlsStreamAbort(t->tls);
+				else (void)xrtTlsStreamClose(t->tls);
+				xrtTlsStreamDestroy(t->tls);
+			} else if ( t->tcp ) {
+				if ( t->abort ) (void)xrtNetStreamAbort(t->tcp);
+				else (void)xrtNetStreamClose(t->tcp);
+				xrtNetStreamDestroy(t->tcp);
+			}
+		}
+		xrtMutexLock(g_XS_RegistryLock);
 	}
 	xrtMutexUnlock(g_XS_RegistryLock);
-	return iWait;
+	return wait;
 }
 
 /* 停机期间不再有新登记。慢读端可能永远不排空发送队列，宽限后只中止传输；
  * Close 终态、脚本引用、外借 lease 和引擎仍按原协议等待。 */
 static void XS_RegistryDrain(void)
 {
+	uint64 start = XS_IdleNow();
 	uint32 iLeft = XS_STREAM_DRAIN_MS;
 	for ( ;; ) {
 		bool bPending = false;
@@ -186,6 +231,9 @@ static void XS_RegistryDrain(void)
 		uint32 iSleep = iLeft > 50 ? 50 : iLeft;
 		xrtSleep(iSleep);
 		iLeft -= iSleep;
+		uint64 now = XS_IdleNow();
+		if ( start && now >= start && now - start > XS_STREAM_DRAIN_MS - iLeft )
+			iLeft = now - start >= XS_STREAM_DRAIN_MS ? 0 : XS_STREAM_DRAIN_MS - (uint32)(now - start);
 	}
 	printf("[xs] stream drain deadline reached, aborting pending transports\n");
 	(void)XS_RegistryPoll(XS_SWEEP_ABORT);
@@ -194,6 +242,7 @@ static void XS_RegistryDrain(void)
 static void XS_RegistryUnit(XS_ConnRegistry* pReg)
 {
 	xrtMutexLock(g_XS_RegistryLock);
+	if ( g_XS_Scan == pReg ) g_XS_Scan = pReg->pNext;
 	if ( pReg->ppLink != NULL ) {
 		*pReg->ppLink = pReg->pNext;
 		if ( pReg->pNext != NULL ) pReg->pNext->ppLink = pReg->ppLink;

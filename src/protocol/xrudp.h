@@ -261,8 +261,9 @@ static void XS_RudpPublished(XS_RudpRuntime* runtime)
 	}
 }
 
-static void XS_RudpStop(XS_RudpRuntime* runtime)
+static void XS_RudpStop(void* data)
 {
+	XS_RudpRuntime* runtime = data;
 	XS_ListenerResources resources;
 	XS_ListenerSlot* slot;
 	if ( runtime == NULL || xrtAtomic32Exchange(&runtime->Stopping, 1, XMEMORY_ACQ_REL) ) return;
@@ -277,8 +278,9 @@ static void XS_RudpStop(XS_RudpRuntime* runtime)
 	}
 }
 
-static void XS_RudpUnit(XS_RudpRuntime* runtime)
+static void XS_RudpUnit(void* data)
 {
+	XS_RudpRuntime* runtime = data;
 	if ( runtime == NULL ) return;
 	XS_ScriptRelease(runtime->Script);
 	XS_RudpTransportRelease(runtime->Transport);
@@ -286,7 +288,7 @@ static void XS_RudpUnit(XS_RudpRuntime* runtime)
 	xrtFree(runtime);
 }
 
-static bool XS_RudpStartEx(XS_ServerInfo* server, bool startEndpoint, bool acceptEndpoint, char* error, size_t capacity)
+static bool XS_RudpStartEx(XS_ServerInfo* server, bool startEndpoint, char* error, size_t capacity)
 {
 	XS_RudpRuntime* r = xrtCalloc(1, sizeof(*r));
 	XS_RudpTransport* t;
@@ -319,7 +321,7 @@ static bool XS_RudpStartEx(XS_ServerInfo* server, bool startEndpoint, bool accep
 	if ( !xrtNetAddrParse(&t->Local, server->IP ? server->IP : "0.0.0.0", server->Port) ) {
 		snprintf(error, capacity, "xrudp address parse failed"); goto Done;
 	}
-	r->Slot = XS_ListenerSlotCreate(r, r->Generation, NULL, acceptEndpoint);
+	r->Slot = XS_ListenerSlotCreate(r, r->Generation, NULL, false);
 	if ( r->Slot == NULL || !XS_ListenerSlotResourceAdd(r->Slot, XS_LISTENER_RESOURCE_RUDP) ) {
 		snprintf(error, capacity, "xrudp listener slot allocation failed"); goto Done;
 	}

@@ -13,6 +13,11 @@
 #include <assert.h>
 
 bool g_XS_VfsDisabled = false;
+static bool locked;
+bool xrtMutexLock(xmutex* m) { (void)m; assert(!locked); locked = true; return true; }
+bool xrtMutexUnlock(xmutex* m) { (void)m; assert(locked); locked = false; return true; }
+bool xrtCondBroadcast(xcond* c) { (void)c; assert(locked); return true; }
+xwaitresult xrtCondWait(xcond* c, xmutex* m) { (void)c; (void)m; abort(); }
 
 /* Single-thread file mock. Real atomic publication runs in native_boundaries_test. */
 void xrtAtomicPtrInit(xatomicptr* p, ptr v) { p->Value = v; }
@@ -291,6 +296,8 @@ static void check_compressed_entry_read(void)
 	memcpy(positioned_file.data + 64, compressed, sizeof(compressed));
 	g_XS_Vfs.hSelf = (xfile)&positioned_file;
 	g_XS_Vfs.pEntries = &entry;
+	g_XS_Vfs.bActive = true;
+	g_XS_Vfs.Header.EntryCount = 1;
 	entry.DataOffset = 64;
 	entry.Method = 1;
 	entry.OrigSize = 1024;
@@ -300,7 +307,7 @@ static void check_compressed_entry_read(void)
 		positioned_file.size = (uint64)entry.CompSize + 64u;
 		largest_allocation = positioned_file.largest_read = 0;
 		positioned_file.reads = 0;
-		assert(XS_VfsEntryDataLocked(0, &size) == NULL);
+		assert(XS_VfsEntryData(0, &size) == NULL);
 		assert(largest_allocation == 0 && positioned_file.reads == 0);
 		assert(live_bytes == 0 && xrtAtomicPtrLoad(&entry.pCached, XMEMORY_ACQUIRE) == NULL && g_XS_Vfs.iCachedBytes == 0);
 	}
@@ -311,14 +318,14 @@ static void check_compressed_entry_read(void)
 	entry.OrigCrc32 = XS_VfsCrc32(0, expected, sizeof(expected));
 	positioned_file.reads = 0;
 	positioned_file.fail_read = 1;
-	assert(XS_VfsEntryDataLocked(0, &size) == NULL);
+	assert(XS_VfsEntryData(0, &size) == NULL);
 	assert(live_bytes == 0 && xrtAtomicPtrLoad(&entry.pCached, XMEMORY_ACQUIRE) == NULL && g_XS_Vfs.iCachedBytes == 0);
 	positioned_file.reads = 0;
 	positioned_file.fail_read = 0;
-	const uint8_t* output = XS_VfsEntryDataLocked(0, &size);
+	const uint8_t* output = XS_VfsEntryData(0, &size);
 	assert(output != NULL && size == sizeof(expected) && memcmp(output, expected, size) == 0);
 	assert(positioned_file.reads == 1 && positioned_file.largest_read == sizeof(compressed));
-	assert(XS_VfsEntryDataLocked(0, &size) == output && positioned_file.reads == 1);
+	assert(XS_VfsEntryData(0, &size) == output && positioned_file.reads == 1);
 	xrtFree(xrtAtomicPtrLoad(&entry.pCached, XMEMORY_ACQUIRE));
 	xrtAtomicPtrStore(&entry.pCached, NULL, XMEMORY_RELEASE);
 	assert(live_bytes == 0);

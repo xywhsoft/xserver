@@ -120,7 +120,6 @@ XRT_API bool xsTlsRefresh(const char* sServerName, char* sErr, size_t iErrCap)
 {
 	XS_ServerInfo* pServer = NULL;
 	XS_ListenerSlot* pSlot = NULL;
-	void* pExpectedRuntime = NULL;
 	XS_TlsRefreshNode* pCurrent = NULL;
 	bool bOK;
 
@@ -138,7 +137,7 @@ XRT_API bool xsTlsRefresh(const char* sServerName, char* sErr, size_t iErrCap)
 	}
 
 	/* 2. 获取 listener slot */
-	pSlot = XS_ServerDriverListenerSlot(pServer, &pExpectedRuntime);
+	pSlot = XS_ServerDriverListenerSlot(pServer);
 	if ( pSlot == NULL ) {
 		XS_TopologyServerRelease(pServer);
 		if ( sErr ) snprintf(sErr, iErrCap, "tls refresh: no listener slot for '%s'", sServerName);

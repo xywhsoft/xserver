@@ -18,145 +18,97 @@
 #include "../protocol/xrudp.h"
 #include "../protocol/mqtt.h"
 
-static void XS_ServerDriverUnit(XS_ServerInfo* pServer);
+/* 只在控制路径解析。Slot 指向本代持有的槽位，交接成功后清空旧代。 */
+typedef struct XS_Driver {
+	bool (*Start)(XS_ServerInfo*, bool, char*, size_t);
+	void (*Stop)(void*);
+	void (*Unit)(void*);
+	XS_ListenerSlot** Slot;
+	XS_TlsTable* Tls;
+} XS_Driver;
 
-/* 单 server 驱动启停（启动装配与在线重建共用） */
-static bool XS_ServerDriverStartEx(
-	XS_ServerInfo* pServer,
-	bool bStartEndpoint,
-	bool bAcceptEndpoint,
-	char* sErr,
-	size_t iErrCap)
+static XS_Driver XS_DriverFor(XS_ServerInfo* s)
 {
-	if ( pServer->Generation == NULL && XS_GenerationCreate(pServer) == NULL ) {
-		snprintf(sErr, iErrCap, "server '%s' generation create failed", pServer->Name);
-		return false;
+	if ( XS_ClassIsHttp(s->Class) ) {
+		XS_HttpRuntime* r = s->Runtime;
+		return (XS_Driver){ XS_HttpStartEx, XS_HttpStop, XS_HttpUnit,
+			r ? &r->pListenerSlot : NULL, r && r->bTls ? &r->tTls : NULL };
 	}
-	if ( strcmp(pServer->Class, "custom") == 0 ) {
-		pServer->State = XS_RUN_RUNNING;
-		printf("[xs] server '%s' custom ready (manual assembly)\n", pServer->Name);
-		return true;
+	if ( !strcmp(s->Class, "tcp") ) {
+		XS_TcpRuntime* r = s->Runtime;
+		return (XS_Driver){ XS_TcpStartEx, XS_TcpStop, XS_TcpUnit,
+			r ? &r->pListenerSlot : NULL, r && r->bTls ? &r->tTls : NULL };
 	}
-	if ( XS_ClassIsHttp(pServer->Class) ) {
-		if ( XS_HttpStartEx(pServer, bStartEndpoint, bAcceptEndpoint, sErr, iErrCap) ) return true;
-		XS_HttpStop((XS_HttpRuntime*)pServer->Runtime);
-		XS_ServerDriverUnit(pServer);
-		return false;
+	if ( !strcmp(s->Class, "ws") ) {
+		XS_WsRuntime* r = s->Runtime;
+		return (XS_Driver){ XS_WsStartEx, XS_WsStop, XS_WsUnit,
+			r ? &r->pListenerSlot : NULL, r && r->bTls ? &r->tTls : NULL };
 	}
-	if ( strcmp(pServer->Class, "tcp") == 0 ) {
-		if ( XS_TcpStartEx(pServer, bStartEndpoint, bAcceptEndpoint, sErr, iErrCap) ) return true;
-		XS_TcpStop((XS_TcpRuntime*)pServer->Runtime);
-		XS_ServerDriverUnit(pServer);
-		return false;
+	if ( !strcmp(s->Class, "udp") ) {
+		XS_UdpRuntime* r = s->Runtime;
+		return (XS_Driver){ XS_UdpStartEx, XS_UdpStop, XS_UdpUnit,
+			r ? &r->pListenerSlot : NULL, NULL };
 	}
-	if ( strcmp(pServer->Class, "ws") == 0 ) {
-		if ( XS_WsStartEx(pServer, bStartEndpoint, bAcceptEndpoint, sErr, iErrCap) ) return true;
-		XS_WsStop((XS_WsRuntime*)pServer->Runtime);
-		XS_ServerDriverUnit(pServer);
-		return false;
-	}
-	if ( strcmp(pServer->Class, "udp") == 0 ) {
-		if ( XS_UdpStartEx(pServer, bStartEndpoint, bAcceptEndpoint, sErr, iErrCap) ) return true;
-		XS_UdpStop((XS_UdpRuntime*)pServer->Runtime);
-		XS_ServerDriverUnit(pServer);
-		return false;
-	}
-	if ( strcmp(pServer->Class, "xrudp") == 0 ) {
 #ifdef XS_USE_XRUDP
-		if ( XS_RudpStartEx(pServer, bStartEndpoint, bAcceptEndpoint, sErr, iErrCap) ) return true;
-		XS_RudpStop((XS_RudpRuntime*)pServer->Runtime);
-		XS_ServerDriverUnit(pServer);
-#else
-		snprintf(sErr, iErrCap, "class 'xrudp' requires an xs build with the xrudp extension");
-#endif
-		return false;
+	if ( !strcmp(s->Class, "xrudp") ) {
+		XS_RudpRuntime* r = s->Runtime;
+		return (XS_Driver){ XS_RudpStartEx, XS_RudpStop, XS_RudpUnit,
+			r ? &r->Slot : NULL, NULL };
 	}
-	if ( strcmp(pServer->Class, "mqtt") == 0 ) {
+#endif
 #ifdef XS_USE_XMQTT
-		if ( XS_MqttStartEx(pServer, bStartEndpoint, bAcceptEndpoint, sErr, iErrCap) ) return true;
-		XS_MqttStop(pServer->Runtime);
-		XS_ServerDriverUnit(pServer);
-#else
-		snprintf(sErr, iErrCap, "class 'mqtt' requires an xs build with the xmqtt extension");
-#endif
-		return false;
+	if ( !strcmp(s->Class, "mqtt") ) {
+		XS_MqttRuntime* r = s->Runtime;
+		return (XS_Driver){ XS_MqttStartEx, XS_MqttStop, XS_MqttUnit,
+			r ? &r->pSlot : NULL, NULL };
 	}
-	snprintf(sErr, iErrCap, "unknown class '%s'", pServer->Class);
-	return false;
+#endif
+	return (XS_Driver){0};
 }
 
-static XS_ListenerSlot* XS_ServerDriverListenerSlot(
-	XS_ServerInfo* pServer,
-	void** ppExpectedRuntime)
+static XS_ListenerSlot* XS_ServerDriverListenerSlot(XS_ServerInfo* s)
 {
-	if ( ppExpectedRuntime != NULL ) *ppExpectedRuntime = NULL;
-	if ( pServer == NULL || pServer->Runtime == NULL || ppExpectedRuntime == NULL ) return NULL;
-	if ( XS_ClassIsHttp(pServer->Class) ) {
-		XS_HttpRuntime* pRuntime = (XS_HttpRuntime*)pServer->Runtime;
-		*ppExpectedRuntime = pRuntime;
-		return pRuntime->pListenerSlot;
+	XS_Driver d = XS_DriverFor(s);
+	return d.Slot ? *d.Slot : NULL;
+}
+
+static void XS_ServerDriverStop(XS_ServerInfo* s)
+{
+	if ( s && s->Runtime ) {
+		XS_Driver d = XS_DriverFor(s);
+		if ( d.Stop ) d.Stop(s->Runtime);
 	}
-	if ( strcmp(pServer->Class, "tcp") == 0 ) {
-		XS_TcpRuntime* pRuntime = (XS_TcpRuntime*)pServer->Runtime;
-		*ppExpectedRuntime = pRuntime;
-		return pRuntime->pListenerSlot;
+}
+
+static void XS_ServerDriverUnit(XS_ServerInfo* s)
+{
+	if ( s->Runtime ) {
+		XS_Driver d = XS_DriverFor(s);
+		if ( d.Unit ) d.Unit(s->Runtime);
+		s->Runtime = NULL;
 	}
-	if ( strcmp(pServer->Class, "ws") == 0 ) {
-		XS_WsRuntime* pRuntime = (XS_WsRuntime*)pServer->Runtime;
-		*ppExpectedRuntime = pRuntime;
-		return pRuntime->pListenerSlot;
-	}
-	if ( strcmp(pServer->Class, "udp") == 0 ) {
-		XS_UdpRuntime* pRuntime = (XS_UdpRuntime*)pServer->Runtime;
-		*ppExpectedRuntime = pRuntime;
-		return pRuntime->pListenerSlot;
-	}
-#ifdef XS_USE_XRUDP
-	if ( strcmp(pServer->Class, "xrudp") == 0 ) {
-		XS_RudpRuntime* runtime = pServer->Runtime;
-		*ppExpectedRuntime = runtime;
-		return runtime->Slot;
-	}
-#endif
-#ifdef XS_USE_XMQTT
-	if ( strcmp(pServer->Class, "mqtt") == 0 ) {
-		XS_MqttRuntime* pRuntime = pServer->Runtime;
-		*ppExpectedRuntime = pRuntime;
-		return pRuntime->pSlot;
-	}
-#endif
-	return NULL;
 }
 
 static bool XS_ServerDriverHandoff(XS_ServerInfo* pOld, XS_ServerInfo* pNew)
 {
-	if ( pOld == NULL || pNew == NULL || strcmp(pOld->Class, pNew->Class) != 0 ) return false;
-	if ( XS_ClassIsHttp(pOld->Class) ) {
-		return XS_HttpHandoff((XS_HttpRuntime*)pOld->Runtime, (XS_HttpRuntime*)pNew->Runtime);
-	}
-	if ( strcmp(pOld->Class, "tcp") == 0 ) {
-		return XS_TcpHandoff((XS_TcpRuntime*)pOld->Runtime, (XS_TcpRuntime*)pNew->Runtime);
-	}
-	if ( strcmp(pOld->Class, "ws") == 0 ) {
-		return XS_WsHandoff((XS_WsRuntime*)pOld->Runtime, (XS_WsRuntime*)pNew->Runtime);
-	}
-	if ( strcmp(pOld->Class, "udp") == 0 ) {
-		return XS_UdpHandoff((XS_UdpRuntime*)pOld->Runtime, (XS_UdpRuntime*)pNew->Runtime);
-	}
+	if ( !pOld || !pNew || strcmp(pOld->Class, pNew->Class) ) return false;
 #ifdef XS_USE_XRUDP
-	if ( strcmp(pOld->Class, "xrudp") == 0 ) return XS_RudpHandoff(pOld->Runtime, pNew->Runtime);
+	if ( !strcmp(pOld->Class, "xrudp") ) return XS_RudpHandoff(pOld->Runtime, pNew->Runtime);
 #endif
 #ifdef XS_USE_XMQTT
-	if ( strcmp(pOld->Class, "mqtt") == 0 ) return XS_MqttHandoff(pOld->Runtime, pNew->Runtime, pNew->Generation);
+	if ( !strcmp(pOld->Class, "mqtt") ) return XS_MqttHandoff(pOld->Runtime, pNew->Runtime, pNew->Generation);
 #endif
-	return false;
+	XS_Driver from = XS_DriverFor(pOld), to = XS_DriverFor(pNew);
+	if ( !from.Slot || !*from.Slot || !to.Slot || *to.Slot || !!from.Tls != !!to.Tls ) return false;
+	if ( !XS_ListenerSlotHandoff(*from.Slot, pOld->Runtime, pNew->Runtime, pNew->Generation, to.Tls) )
+		return false;
+	*to.Slot = *from.Slot;
+	*from.Slot = NULL;
+	return true;
 }
 
 static bool XS_ServerDriverCanHandoff(XS_ServerInfo* pOld, XS_ServerInfo* pNew)
 {
-	XS_ListenerSlot* pSlot;
-	void* pExpected = NULL;
-
 	if ( pOld == NULL || pNew == NULL || pOld->Runtime == NULL || pNew->Runtime == NULL ||
 	     strcmp(pOld->Class, pNew->Class) != 0 ) return false;
 #ifdef XS_USE_XRUDP
@@ -168,132 +120,106 @@ static bool XS_ServerDriverCanHandoff(XS_ServerInfo* pOld, XS_ServerInfo* pNew)
 		return false;
 	}
 #endif
-	pSlot = XS_ServerDriverListenerSlot(pOld, &pExpected);
-	return XS_ListenerSlotCanHandoff(pSlot, pExpected);
+	return XS_ListenerSlotCanHandoff(XS_ServerDriverListenerSlot(pOld), pOld->Runtime);
 }
 
 /* 候选新端点已经 bind，但在 topology 事务提交前拒绝所有连接。 */
 static bool XS_ServerDriverCanActivate(XS_ServerInfo* pServer)
 {
-	XS_ListenerSlot* pSlot;
-	void* pExpected = NULL;
-
 	if ( pServer == NULL ) return false;
 	if ( !pServer->Enabled ) return true;
-	pSlot = XS_ServerDriverListenerSlot(pServer, &pExpected);
-	return XS_ListenerSlotCanActivate(pSlot, pExpected);
+	return XS_ListenerSlotCanActivate(XS_ServerDriverListenerSlot(pServer), pServer->Runtime);
 }
 
 static bool XS_ServerDriverActivate(XS_ServerInfo* pServer)
 {
-	XS_ListenerSlot* pSlot;
-	void* pExpected = NULL;
-
 	if ( pServer == NULL ) return false;
 	if ( !pServer->Enabled ) return true;
-	pSlot = XS_ServerDriverListenerSlot(pServer, &pExpected);
-	return XS_ListenerSlotActivate(pSlot, pExpected);
+	return XS_ListenerSlotActivate(XS_ServerDriverListenerSlot(pServer), pServer->Runtime);
 }
 
 static void XS_ServerDriverDeactivate(XS_ServerInfo* pServer)
 {
-	XS_ListenerSlot* pSlot;
-	void* pExpected = NULL;
-
 	if ( pServer == NULL || !pServer->Enabled ) return;
-	pSlot = XS_ServerDriverListenerSlot(pServer, &pExpected);
-	XS_ListenerSlotDeactivate(pSlot, pExpected);
+	XS_ListenerSlotDeactivate(XS_ServerDriverListenerSlot(pServer), pServer->Runtime);
 }
 
-static void XS_ServerDriverStop(XS_ServerInfo* pServer)
+static XS_HostInfo* XS_ServerHostAt(XS_ServerInfo* s, uint32 i)
 {
-	if ( pServer == NULL ) return;
-	if ( strcmp(pServer->Class, "tcp") == 0 ) {
-		XS_TcpStop((XS_TcpRuntime*)pServer->Runtime);
-	} else if ( XS_ClassIsHttp(pServer->Class) ) {
-		XS_HttpStop((XS_HttpRuntime*)pServer->Runtime);
-	} else if ( strcmp(pServer->Class, "ws") == 0 ) {
-		XS_WsStop((XS_WsRuntime*)pServer->Runtime);
-	} else if ( strcmp(pServer->Class, "udp") == 0 ) {
-		XS_UdpStop((XS_UdpRuntime*)pServer->Runtime);
-	}
-#ifdef XS_USE_XRUDP
-	else if ( strcmp(pServer->Class, "xrudp") == 0 ) XS_RudpStop(pServer->Runtime);
-#endif
-#ifdef XS_USE_XMQTT
-	else if ( strcmp(pServer->Class, "mqtt") == 0 ) XS_MqttStop(pServer->Runtime);
-#endif
+	return i ? s->Hosts[i - 1] : s->DefaultHost;
 }
 
-static void XS_ServerDriverUnit(XS_ServerInfo* pServer)
+/* 启动先建立全部代供 Init 跨服务查找。重载只挂载私有候选，由 StageBegin 后的
+ * Swap/Init 启用，失败统一交给 DiscardCandidate 回收已挂载的脚本。 */
+static bool XS_ServerPrepare(XS_ServerInfo* s, bool bindEndpoint, bool initial, char* error, size_t cap)
 {
-	if ( strcmp(pServer->Class, "tcp") == 0 ) {
-		XS_TcpUnit((XS_TcpRuntime*)pServer->Runtime);
-	} else if ( XS_ClassIsHttp(pServer->Class) ) {
-		XS_HttpUnit((XS_HttpRuntime*)pServer->Runtime);
-	} else if ( strcmp(pServer->Class, "ws") == 0 ) {
-		XS_WsUnit((XS_WsRuntime*)pServer->Runtime);
-	} else if ( strcmp(pServer->Class, "udp") == 0 ) {
-		XS_UdpUnit((XS_UdpRuntime*)pServer->Runtime);
-	}
-#ifdef XS_USE_XRUDP
-	else if ( strcmp(pServer->Class, "xrudp") == 0 ) XS_RudpUnit(pServer->Runtime);
-#endif
-#ifdef XS_USE_XMQTT
-	else if ( strcmp(pServer->Class, "mqtt") == 0 ) XS_MqttUnit(pServer->Runtime);
-#endif
-	pServer->Runtime = NULL;
-}
-
-static bool XS_ServerScriptsLoad(XS_ServerInfo* pServer)
-{
-	if ( strcmp(pServer->Class, "mqtt") == 0 ) return true;
-#ifndef XS_USE_XRUDP
-	if ( strcmp(pServer->Class, "xrudp") == 0 ) {
-		printf("[xs] class 'xrudp' requires an xs build with the xrudp extension\n");
+	XS_ServerGeneration* gen = s->Generation ? s->Generation : XS_GenerationCreate(s);
+	if ( !gen ) {
+		snprintf(error, cap, "generation create failed");
 		return false;
 	}
-#endif
-	bool bVirtualHosts = XS_ClassIsHttp(pServer->Class) ||
-		strcmp(pServer->Class, "ws") == 0;
-	uint32 iCount = bVirtualHosts ? pServer->HostCount + 1 : 1;
-	uint32 i;
-
-	if ( bVirtualHosts ) {
-		XS_ServerGeneration* pGeneration = pServer->Generation;
-		char sErr[256];
-
-		if ( !XS_VHostTableBuild(pServer, &pGeneration->tVHosts, sErr, sizeof(sErr)) ) {
-			printf("[xs] server '%s' virtual host config invalid: %s\n",
-				pServer->Name, sErr);
+	if ( !s->Enabled ) {
+		s->State = XS_RUN_STOPPED;
+		for ( uint32 i = 0; i <= s->HostCount; ++i ) XS_ServerHostAt(s, i)->State = XS_RUN_STOPPED;
+		return true;
+	}
+	XS_Driver d = XS_DriverFor(s);
+	bool http = XS_ClassIsHttp(s->Class), ws = !strcmp(s->Class, "ws");
+	if ( !d.Start && strcmp(s->Class, "custom") ) {
+		if ( !strcmp(s->Class, "xrudp") || !strcmp(s->Class, "mqtt") )
+			snprintf(error, cap, "class '%s' requires an xs build with the %s extension",
+				s->Class, !strcmp(s->Class, "mqtt") ? "xmqtt" : "xrudp");
+		else snprintf(error, cap, "unknown class '%s'", s->Class);
+		return false;
+	}
+	if ( (http || ws) && !XS_VHostTableBuild(s, &gen->tVHosts, error, cap) ) return false;
+	uint32 count = !strcmp(s->Class, "mqtt") ? 0 : (http || ws ? s->HostCount + 1 : 1);
+	for ( uint32 i = 0; i < count; ++i ) {
+		XS_HostInfo* h = XS_ServerHostAt(s, i);
+		if ( !initial ) h->State = h->Enabled ? XS_RUN_STARTING : XS_RUN_STOPPED;
+		if ( !h->Enabled ) continue;
+		if ( !XS_HostHasScript(h) ) {
+			if ( http ) continue;
+			snprintf(error, cap, "class '%s' host '%s' requires devfile", s->Class, h->Name);
 			return false;
 		}
+		XS_ScriptRuntime* script = XS_ScriptCompile(h);
+		if ( !script ) {
+			snprintf(error, cap, "host '%s' script compile failed", h->Name);
+			return false;
+		}
+		if ( ws && !script->procWsText && !script->procWsBinary ) {
+			snprintf(error, cap, "ws host '%s' requires script exporting WsText/WsBinary", h->Name);
+			XS_ScriptDiscardCompiled(script);
+			return false;
+		}
+		if ( initial ) XS_ScriptAttach(h, script);
+		else {
+			XS_ScriptStagePrepared(script);
+			(void)XS_ScriptMountPrepared(h, script);
+		}
 	}
-
-	for ( i = 0; i < iCount; i++ ) {
-		XS_HostInfo* pHost = i == 0 ? pServer->DefaultHost : pServer->Hosts[i - 1];
-
-		if ( pHost == NULL || !pHost->Enabled ) continue;
-		if ( XS_HostHasScript(pHost) ) {
-			if ( XS_ScriptLoad(pHost) ) continue;
-		} else if ( XS_ClassIsHttp(pServer->Class) ) {
-			continue;	/* HTTP host 可以是纯静态站点 */
-		} else {
-			printf("[xs] server '%s' host '%s' class %s requires devfile\n",
-				pServer->Name, pHost->Name != NULL ? pHost->Name : "?",
-				pServer->Class);
-		}
-		/* 失败时撤销本 server 已经挂载的脚本，不留半装配代。 */
-		while ( i > 0 ) {
-			XS_HostInfo* pLoaded;
-
-			i--;
-			pLoaded = i == 0 ? pServer->DefaultHost : pServer->Hosts[i - 1];
-			if ( pLoaded != NULL ) XS_ScriptUnitHost(pLoaded);
-		}
+	if ( d.Start && !d.Start(s, bindEndpoint, error, cap) ) {
+		XS_ServerDriverStop(s);
+		XS_ServerDriverUnit(s);
 		return false;
 	}
+	s->State = XS_RUN_STARTING;
 	return true;
+}
+
+static void XS_ServerPublish(XS_ServerInfo* s, bool initial)
+{
+	for ( uint32 i = 0; i <= s->HostCount; ++i ) {
+		XS_HostInfo* h = XS_ServerHostAt(s, i);
+		if ( !initial && h->Runtime ) XS_ScriptActivatePrepared(h->Runtime);
+		h->State = h->Enabled && s->Enabled ? XS_RUN_RUNNING : XS_RUN_STOPPED;
+	}
+	(void)XS_GenerationPublish(s->Generation);
+#ifdef XS_USE_XRUDP
+	if ( s->Enabled && !strcmp(s->Class, "xrudp") ) XS_RudpPublished(s->Runtime);
+#endif
+	s->State = s->Enabled ? XS_RUN_RUNNING : XS_RUN_STOPPED;
 }
 
 static bool XS_AssembleServers(XS_App* pApp)
@@ -313,19 +239,8 @@ static bool XS_AssembleServers(XS_App* pApp)
 	for ( i = 0; i < pApp->ServerCount; i++ ) {
 		pServer = pApp->Servers[i];
 		sErr[0] = '\0';
-		if ( !pServer->Enabled ) {
-			pServer->State = XS_RUN_STOPPED;
-			pServer->DefaultHost->State = XS_RUN_STOPPED;
-			printf("[xs] server '%s' disabled, skipped\n", pServer->Name);
-			continue;
-		}
-		/* 脚本先行：HTTP/WS 编译每个启用 host；HTTP 可纯静态，WS 必须有脚本。 */
-		if ( !XS_ServerScriptsLoad(pServer) ) return false;
-
-		if ( XS_ServerDriverStartEx(pServer, true, false, sErr, sizeof(sErr)) ) {
-			pServer->State = XS_RUN_STARTING;
-		} else {
-			printf("[xs] %s\n", sErr);
+		if ( !XS_ServerPrepare(pServer, true, true, sErr, sizeof(sErr)) ) {
+			printf("[xs] server '%s': %s\n", pServer->Name, sErr);
 			return false;
 		}
 	}
@@ -365,17 +280,7 @@ static bool XS_AssembleServers(XS_App* pApp)
 	}
 	for ( i = 0; i < pApp->ServerCount; i++ ) {
 		pServer = pApp->Servers[i];
-		(void)XS_GenerationPublish((XS_ServerGeneration*)pServer->Generation);
-#ifdef XS_USE_XRUDP
-		if ( pServer->Enabled && strcmp(pServer->Class, "xrudp") == 0 ) XS_RudpPublished(pServer->Runtime);
-#endif
-		pServer->DefaultHost->State = pServer->Enabled && pServer->DefaultHost->Enabled ?
-			XS_RUN_RUNNING : XS_RUN_STOPPED;
-		for ( uint32 j = 0; j < pServer->HostCount; j++ ) {
-			pServer->Hosts[j]->State = pServer->Enabled && pServer->Hosts[j]->Enabled ?
-				XS_RUN_RUNNING : XS_RUN_STOPPED;
-		}
-		pServer->State = pServer->Enabled ? XS_RUN_RUNNING : XS_RUN_STOPPED;
+		XS_ServerPublish(pServer, true);
 	}
 	XS_TopologyWriteUnlock();
 	return true;

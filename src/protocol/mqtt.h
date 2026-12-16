@@ -149,7 +149,7 @@ static const xnetlistenerevents g_XS_MqttListenerEvents = {
 	.Close = XS_MqttOnListenerClose
 };
 
-static bool XS_MqttStartEx(XS_ServerInfo* pServer, bool bStartEndpoint, bool bAcceptEndpoint,
+static bool XS_MqttStartEx(XS_ServerInfo* pServer, bool bStartEndpoint,
 	char* sErr, size_t iErrCap)
 {
 	xnetlistenconfig tListen;
@@ -173,7 +173,7 @@ static bool XS_MqttStartEx(XS_ServerInfo* pServer, bool bStartEndpoint, bool bAc
 		snprintf(sErr, iErrCap, "mqtt server '%s' broker create failed", pServer->Name);
 		return false;
 	}
-	pRuntime->pSlot = XS_ListenerSlotCreate(pRuntime, pServer->Generation, NULL, bAcceptEndpoint);
+	pRuntime->pSlot = XS_ListenerSlotCreate(pRuntime, pServer->Generation, NULL, false);
 	if ( !XS_ListenerSlotResourceAdd(pRuntime->pSlot, XS_LISTENER_RESOURCE_PLAIN) ) {
 		snprintf(sErr, iErrCap, "mqtt server '%s' listener slot create failed", pServer->Name);
 		return false;
@@ -230,8 +230,9 @@ static bool XS_MqttHandoff(XS_MqttRuntime* pOld, XS_MqttRuntime* pNew, XS_Server
 	return true;
 }
 
-static void XS_MqttStop(XS_MqttRuntime* pRuntime)
+static void XS_MqttStop(void* data)
 {
+	XS_MqttRuntime* pRuntime = data;
 	XS_ListenerResources tResources = {0};
 	XS_ListenerSlot* pSlot;
 	xnetlistener* pListener;
@@ -248,8 +249,9 @@ static void XS_MqttStop(XS_MqttRuntime* pRuntime)
 	(void)xmqttServerClose(pRuntime->pBroker->pServer);
 }
 
-static void XS_MqttUnit(XS_MqttRuntime* pRuntime)
+static void XS_MqttUnit(void* data)
 {
+	XS_MqttRuntime* pRuntime = data;
 	if ( pRuntime == NULL ) return;
 	XS_MqttBrokerRelease(pRuntime->pBroker);
 	xrtFree(pRuntime);

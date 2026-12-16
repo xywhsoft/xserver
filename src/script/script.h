@@ -419,7 +419,7 @@ static void XS_ScriptPrepare(XS_HostInfo* pHost, XS_ScriptRuntime* pRuntime)
 	XS_ScriptInitializePrepared(pHost, pRuntime);
 }
 
-/* 把已 Init 的脚本装入候选 host，但不设 ready。server 候选驱动可以
+/* 把已持有 init 锁的脚本装入候选 host，但不设 ready。server 候选驱动可以
  * 在此后绑定脚本符号；Init 中创建的 timer 仍被 pInitLock 阻挡。 */
 static XS_ScriptRuntime* XS_ScriptMountPrepared(
 	XS_HostInfo* pHost,
@@ -502,18 +502,6 @@ static void XS_ScriptAttach(XS_HostInfo* pHost, XS_ScriptRuntime* pRuntime)
 		xrtMutexUnlock((xmutex*)pHost->RuntimeLock);
 	}
 	if ( pPrevious != NULL && pPrevious != pRuntime ) XS_ScriptRetire(pPrevious);
-}
-
-/* 编译并启动（首次装配路径） */
-static bool XS_ScriptLoad(XS_HostInfo* pHost)
-{
-	XS_ScriptRuntime* pRuntime = XS_ScriptCompile(pHost);
-
-	if ( pRuntime == NULL ) {
-		return false;
-	}
-	XS_ScriptAttach(pHost, pRuntime);
-	return true;
 }
 
 /* 卸载阶段一：ServiceUnit（脚本仍可使用全部宿主能力，含关闭自己的监听器） */

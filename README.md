@@ -63,6 +63,13 @@ Linux 使用相同参数，例如 `bash build.sh sqlite xtp xllm xsmtp`；需要
 
 后续库在 [扩展清单](/D:/GIT/xserver/tools/extensions.json) 登记源码、头文件、宏和符号清单，不需要修改两个平台的构建脚本或 TCC 宿主分支。参见[可选扩展库说明](/D:/GIT/xserver/docs/可选扩展库.md)。
 
+## 生产运行
+
+- 先等应用就绪再导流。示例站点的 `GET /ready` 应返回 200 和 `ready`。仅能连通端口时，监听器可能仍在等待所有服务初始化。
+- HTTP、TCP、WS 及其 TLS 连接在热重载后仍使用原代的 `idle_timeout`，默认 120000 毫秒，显式 0 关闭。HTTP 接管后的空闲策略由脚本负责。停机覆盖所有代，普通流先排空发送队列，约 5 秒后中止未结束的传输。宿主继续等终态回调和外借引用释放。
+- 可在 `engine` 设置 `stream_limit` 和 `ws_memory_limit`，分别限制进程内上述协议的总连接数和 WS 消息累积缓冲总字节数。两个字段默认 0，表示不额外限制。单代 `connection_limit` 与 `ws_memory_limit` 仍有效。修改进程上限需重启。数值应按目标机器压测结果设置，并为换代时的新连接预留容量。
+- JSON 语法错误会在解析器提供位置时显示文件、行、列。字段错误按字段或服务名提示。服务加载、预算和停机细节见[资源策略](docs/设计.md#b1-资源策略)。
+
 ## 单文件发布（站点 VFS）
 
 把 `xs.json` 与整个站点（wwwroot、C 源码、TLS 证书）打成一个 LZMA 归档**追加**到 xs 末尾，得到一个可直接部署的单文件 exe：
@@ -76,7 +83,7 @@ app.exe                                      # 无参启动：自动从包内读
 - **磁盘优先**：放同名文件到 exe 旁即覆盖包内版本（热修 CSS/证书免重打包），删除即恢复包内
 - `xs pack --extract app.exe -d out/` 解包取证；`xs pack --strip` 还原未打包二进制
 - `xs --no-vfs` 忽略应用包强制目录模式（调试用）
-- 归档探测零成本（读自身末尾 24B）；索引启动装载后不可变、内容首次访问惰性解压常驻缓存
+- 归档索引在启动时装载，内容首次读取后常驻。打包按全部文件的原始字节数检查缓存容量，默认 256 MiB。超限时保留原输出并指出文件。大资源可放在磁盘，或调高构建参数 `--cflag=-DXS_VFS_CACHE_BYTES_LIMIT=536870912`。
 
 格式与设计细节见 [docs/站点VFS设计.md](docs/站点VFS设计.md)；端到端测试 `python tools/test_site_vfs.py`，覆盖打包往返、多个 host 共用包内 C 脚本、空文件、静态服务及磁盘覆盖。`python tools/test_packed_reload.py --exe release/xs.exe` 覆盖包内配置与源码快照、host/server/all 重载、磁盘覆盖及失败回滚。两者均使用动态端口与临时站点，并纳入 `test.bat` / `test.sh` 基线。
 

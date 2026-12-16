@@ -69,7 +69,7 @@ def stop_process(proc: subprocess.Popen[object]) -> bool:
         return False
 
 
-def bench(name, worker):
+def bench(name, worker, mixed=False):
     counts = [0] * THREADS
     errors = [0] * THREADS
     stop = time.monotonic() + DURATION
@@ -89,7 +89,7 @@ def bench(name, worker):
         thread.join()
     total, errs = sum(counts), sum(errors)
     rps = total / DURATION
-    ok = errs == 0 and rps >= THRESHOLDS[name]
+    ok = errs == 0 and total > 0 and (mixed or rps >= THRESHOLDS[name])
     print(f"{'OK ' if ok else 'FAIL'} {name:5s} total={total:<8} "
           f"rps={rps:<9.0f} errors={errs}")
     return ok
@@ -200,6 +200,8 @@ def main() -> int:
 
     parser = argparse.ArgumentParser()
     parser.add_argument("duration", nargs="?", type=float, default=5.0)
+    parser.add_argument("--mixed", action="store_true",
+                        help="run all four protocols concurrently with --threads per protocol")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--exe", type=Path, default=DEFAULT_EXE)
     args = parser.parse_args()
@@ -235,10 +237,15 @@ def main() -> int:
                     return 1
                 time.sleep(0.5)
                 print(f"pressure: {THREADS} threads x {DURATION:.1f}s per protocol")
-                ok = bench("http", http_worker)
-                ok = bench("tcp", tcp_worker) and ok
-                ok = bench("udp", udp_worker) and ok
-                ok = bench("ws", ws_worker) and ok
+                workers = {"http": http_worker, "tcp": tcp_worker, "udp": udp_worker, "ws": ws_worker}
+                if args.mixed:
+                    from concurrent.futures import ThreadPoolExecutor
+                    with ThreadPoolExecutor(max_workers=len(workers)) as pool:
+                        jobs = [pool.submit(bench, name, worker, True) for name, worker in workers.items()]
+                        ok = all(job.result() for job in jobs)
+                else:
+                    for name, worker in workers.items():
+                        ok = bench(name, worker) and ok
             finally:
                 stopped = stop_process(proc)
         output = (temp_dir / "xs_pressure.log").read_text(encoding="utf-8", errors="replace")

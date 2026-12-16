@@ -714,9 +714,15 @@ static bool XS_ReloadClassSupported(XS_ServerInfo* pServer, const char* sScope)
 
 static bool XS_ReloadEngineConfigCompatible(const XS_App* pCurrent, const XS_App* pFresh)
 {
-	if ( pCurrent->StreamLimit != pFresh->StreamLimit || pCurrent->WsMemoryLimit != pFresh->WsMemoryLimit ) {
-		XS_ReloadSetError(pCurrent->StreamLimit != pFresh->StreamLimit ?
-			"engine.stream_limit changed; restart required" : "engine.ws_memory_limit changed; restart required");
+	const char* changed =
+		pCurrent->StreamLimit != pFresh->StreamLimit ? "stream_limit" :
+		pCurrent->StreamBufferLimit != pFresh->StreamBufferLimit ? "stream_buffer_limit" :
+		pCurrent->WsMemoryLimit != pFresh->WsMemoryLimit ? "ws_memory_limit" :
+		pCurrent->RetiredLimit != pFresh->RetiredLimit ? "retired_limit" : NULL;
+	if ( changed ) {
+		char error[96];
+		snprintf(error, sizeof(error), "engine.%s changed; restart required", changed);
+		XS_ReloadSetError(error);
 		return false;
 	}
 	if ( pCurrent->EngineWorkers == pFresh->EngineWorkers ) return true;
@@ -724,12 +730,6 @@ static bool XS_ReloadEngineConfigCompatible(const XS_App* pCurrent, const XS_App
 	printf("[xs] reload rejected: engine.workers is process-immutable (%u -> %u); restart required\n",
 		pCurrent->EngineWorkers, pFresh->EngineWorkers);
 	return false;
-}
-
-static XS_HostInfo* XS_ReloadServerHostAt(XS_ServerInfo* pServer, uint32 iIndex)
-{
-	if ( pServer == NULL ) return NULL;
-	return iIndex == 0 ? pServer->DefaultHost : pServer->Hosts[iIndex - 1];
 }
 
 static XS_HostInfo* XS_ReloadMatchOldHost(
@@ -742,6 +742,8 @@ static XS_HostInfo* XS_ReloadMatchOldHost(
 	if ( pOld == NULL || pNewHost == NULL ) return NULL;
 	/* DefaultHost 是协议驱动的固定回落位，即使改名也按位置交接。 */
 	if ( iIndex == 0 ) return pOld->DefaultHost;
+	if ( iIndex <= pOld->HostCount && XS_StrEq(pOld->Hosts[iIndex - 1]->Name, pNewHost->Name) )
+		return pOld->Hosts[iIndex - 1];
 	for ( i = 0; i < pOld->HostCount; i++ ) {
 		if ( XS_StrEq(pOld->Hosts[i]->Name, pNewHost->Name) ) return pOld->Hosts[i];
 	}
@@ -774,95 +776,6 @@ static xvalue* XS_ReloadTakeHostSwap(XS_HostInfo* pOldHost)
 	return pShared;
 }
 
-/* 先编译整个 server 的全部 host，任一编译失败都不执行 Init。
- * 随后为候选 host 装入脚本但保持 not-ready，直到拓扑提交。 */
-static bool XS_ReloadPrepareServer(
-	XS_ServerInfo* pServer,
-	bool bStartEndpoint,
-	char* sErr,
-	size_t iErrCap)
-{
-	XS_ScriptRuntime** pScripts = NULL;
-	uint32 iHostCount;
-	uint32 i;
-	bool bOk = false;
-
-	if ( XS_GenerationCreate(pServer) == NULL ) {
-		snprintf(sErr, iErrCap, "generation create failed");
-		return false;
-	}
-	if ( !pServer->Enabled ) {
-		pServer->State = XS_RUN_STOPPED;
-		pServer->DefaultHost->State = XS_RUN_STOPPED;
-		for ( i = 0; i < pServer->HostCount; i++ ) {
-			pServer->Hosts[i]->State = XS_RUN_STOPPED;
-		}
-		return true;
-	}
-	if ( strcmp(pServer->Class, "mqtt") == 0 ) {
-		return XS_ServerDriverStartEx(pServer, bStartEndpoint, false, sErr, iErrCap);
-	}
-	if ( XS_ClassIsHttp(pServer->Class) || strcmp(pServer->Class, "ws") == 0 ) {
-		XS_ServerGeneration* pGeneration = pServer->Generation;
-
-		if ( !XS_VHostTableBuild(pServer, &pGeneration->tVHosts, sErr, iErrCap) ) return false;
-	}
-	/* HTTP/WS 的路由单元是 host；其他协议仍只编译 DefaultHost。 */
-	iHostCount = (XS_ClassIsHttp(pServer->Class) ||
-		strcmp(pServer->Class, "ws") == 0) ? 1 + pServer->HostCount : 1;
-	pScripts = (XS_ScriptRuntime**)xrtCalloc(iHostCount, sizeof(XS_ScriptRuntime*));
-	if ( pScripts == NULL ) {
-		snprintf(sErr, iErrCap, "out of memory while compiling server scripts");
-		return false;
-	}
-	for ( i = 0; i < iHostCount; i++ ) {
-		XS_HostInfo* pHost = XS_ReloadServerHostAt(pServer, i);
-
-		if ( pHost == NULL || !pHost->Enabled ) continue;
-		if ( XS_HostHasScript(pHost) ) {
-			pScripts[i] = XS_ScriptCompile(pHost);
-			if ( pScripts[i] == NULL ) {
-				snprintf(sErr, iErrCap, "host '%s' script compile failed",
-					pHost->Name != NULL ? pHost->Name : "?");
-				goto Done;
-			}
-			if ( strcmp(pServer->Class, "ws") == 0 &&
-			     pScripts[i]->procWsText == NULL && pScripts[i]->procWsBinary == NULL ) {
-				snprintf(sErr, iErrCap,
-					"ws host '%s' requires script exporting WsText/WsBinary",
-					pHost->Name != NULL ? pHost->Name : "?");
-				goto Done;
-			}
-		} else if ( !XS_ClassIsHttp(pServer->Class) ) {
-			snprintf(sErr, iErrCap, "class '%s' host '%s' requires devfile",
-				pServer->Class, pHost->Name != NULL ? pHost->Name : "?");
-			goto Done;
-		}
-	}
-	for ( i = 0; i < iHostCount; i++ ) {
-		XS_HostInfo* pHost = XS_ReloadServerHostAt(pServer, i);
-		XS_ScriptRuntime* pRuntime = pScripts[i];
-
-		if ( pRuntime != NULL ) {
-			XS_ScriptStagePrepared(pRuntime);
-			(void)XS_ScriptMountPrepared(pHost, pRuntime);
-			pScripts[i] = NULL;	/* 所有权已转入候选 host */
-		}
-		pHost->State = pHost->Enabled ? XS_RUN_STARTING : XS_RUN_STOPPED;
-	}
-	/* 候选端点可先 bind，但一律在 topology 事务内才开放接入。 */
-	if ( !XS_ServerDriverStartEx(pServer, bStartEndpoint, false, sErr, iErrCap) ) goto Done;
-	pServer->State = XS_RUN_STARTING;
-	bOk = true;
-
-Done:
-	for ( i = 0; i < iHostCount; i++ ) {
-		if ( pScripts[i] != NULL ) XS_ScriptDiscardCompiled(pScripts[i]);
-	}
-	xrtFree(pScripts);
-	return bOk;
-}
-
 /* endpoint 已全部验证且 intent 已越过 staging 线性点后才执行旧代 Swap
  * 与候选 Init。此后的提交只包含预检过的指针/槽位切换。 */
 static void XS_ReloadInitializeCandidateScripts(
@@ -873,7 +786,7 @@ static void XS_ReloadInitializeCandidateScripts(
 
 	if ( pServer == NULL || !pServer->Enabled ) return;
 	for ( i = 0; i < 1 + pServer->HostCount; i++ ) {
-		XS_HostInfo* pHost = XS_ReloadServerHostAt(pServer, i);
+		XS_HostInfo* pHost = XS_ServerHostAt(pServer, i);
 		XS_ScriptRuntime* pRuntime = (XS_ScriptRuntime*)pHost->Runtime;
 
 		if ( pRuntime != NULL ) {
@@ -885,25 +798,6 @@ static void XS_ReloadInitializeCandidateScripts(
 	}
 }
 
-static void XS_ReloadActivateCandidateScripts(XS_ServerInfo* pServer)
-{
-	uint32 i;
-
-	if ( pServer == NULL ) return;
-	for ( i = 0; i < 1 + pServer->HostCount; i++ ) {
-		XS_HostInfo* pHost = XS_ReloadServerHostAt(pServer, i);
-		XS_ScriptRuntime* pRuntime = (XS_ScriptRuntime*)pHost->Runtime;
-
-		if ( pRuntime != NULL ) XS_ScriptActivatePrepared(pRuntime);
-		pHost->State = pHost->Enabled && pServer->Enabled ? XS_RUN_RUNNING : XS_RUN_STOPPED;
-	}
-	(void)XS_GenerationPublish((XS_ServerGeneration*)pServer->Generation);
-#ifdef XS_USE_XRUDP
-	if ( pServer->Enabled && strcmp(pServer->Class, "xrudp") == 0 ) XS_RudpPublished(pServer->Runtime);
-#endif
-	pServer->State = pServer->Enabled ? XS_RUN_RUNNING : XS_RUN_STOPPED;
-}
-
 static void XS_ReloadDiscardCandidateScripts(XS_ServerInfo* pServer)
 {
 	uint32 i;
@@ -911,7 +805,7 @@ static void XS_ReloadDiscardCandidateScripts(XS_ServerInfo* pServer)
 	if ( pServer == NULL ) return;
 	XS_GenerationDiscard((XS_ServerGeneration*)pServer->Generation);
 	for ( i = 0; i < 1 + pServer->HostCount; i++ ) {
-		XS_HostInfo* pHost = XS_ReloadServerHostAt(pServer, i);
+		XS_HostInfo* pHost = XS_ServerHostAt(pServer, i);
 		XS_ScriptRuntime* pRuntime = (XS_ScriptRuntime*)pHost->Runtime;
 
 		if ( pRuntime != NULL ) XS_ScriptDiscardMountedPrepared(pHost, pRuntime);
@@ -1018,7 +912,7 @@ static bool XS_ReloadServerNow(XS_App* pApp, const char* sName)
 	pNew->ConfigOwner = pRevision;
 	XS_ConfigRevisionRelease(pRevision); /* 构建引用转交给候选 generation */
 	sErr[0] = '\0';
-	if ( !XS_ReloadPrepareServer(pNew, !bHandoff, sErr, sizeof(sErr)) ) {
+	if ( !XS_ServerPrepare(pNew, !bHandoff, false, sErr, sizeof(sErr)) ) {
 		printf("[xs] server reload '%s': candidate failed: %s; old generation unchanged\n",
 			sName, sErr);
 		XS_ReloadSetError(sErr);
@@ -1052,7 +946,7 @@ static bool XS_ReloadServerNow(XS_App* pApp, const char* sName)
 				pApp->Servers[i] = pNew;
 				pOldRoot = XS_TopologyRootReplaceLocked(pApp,
 					((XS_ConfigRevision*)pNew->ConfigOwner)->App.Root);
-				XS_ReloadActivateCandidateScripts(pNew);
+				XS_ServerPublish(pNew, false);
 				bTopologyChanged = true;
 			}
 			XS_TopologyWriteUnlock();
@@ -1088,20 +982,6 @@ typedef struct XS_ReloadPlanItem {
 	bool		bActivated;
 } XS_ReloadPlanItem;
 
-static int32 XS_ReloadFindServerIndex(
-	XS_ServerInfo** pServers,
-	uint32 iCount,
-	const char* sName)
-{
-	uint32 i;
-
-	for ( i = 0; i < iCount; i++ ) {
-		if ( pServers[i] != NULL && pServers[i]->Name != NULL &&
-		     strcmp(pServers[i]->Name, sName) == 0 ) return (int32)i;
-	}
-	return -1;
-}
-
 /* 一个 reload-all revision 只解析一次；每个非复用候选持有同一 revision
  * 的独立引用，最后一个 generation 终态后再整体释放配置树。 */
 static XS_ServerInfo* XS_ReloadAttachConfiguredServer(
@@ -1132,6 +1012,7 @@ static bool XS_ReloadAllAtomicNow(XS_App* pApp)
 	XS_ServerInfo** pOldTopology = NULL;
 	XS_ReloadPlanItem* pPlan = NULL;
 	enum { XS_OLD_REMOVE, XS_OLD_REPLACE, XS_OLD_HANDOFF, XS_OLD_REUSE };
+	XS_NameIndex* pNames = NULL;
 	unsigned char* pOldAction = NULL;
 	uint32 iRetiring = 0;
 	xvalue* pOldRoot = NULL;
@@ -1169,15 +1050,18 @@ static bool XS_ReloadAllAtomicNow(XS_App* pApp)
 	pNextTopology = (XS_ServerInfo**)xrtCalloc(iDesired > 0 ? iDesired : 1,
 		sizeof(XS_ServerInfo*));
 	pOldAction = xrtCalloc(iCurrent > 0 ? iCurrent : 1, sizeof(*pOldAction));
-	if ( pPlan == NULL || pNextTopology == NULL || pOldAction == NULL ) {
+	if ( iCurrent ) pNames = XS_IndexNames(pCurrent, NULL, iCurrent);
+	if ( !pPlan || !pNextTopology || !pOldAction || (iCurrent && !pNames) ) {
 		XS_ReloadSetError("out of memory while building reload plan");
 		goto Done;
 	}
 
 	for ( i = 0; i < iDesired; i++ ) {
 		XS_ServerInfo* pWanted = pDesired->Servers[i];
-		int32 iOld = XS_ReloadFindServerIndex(pCurrent, iCurrent, pWanted->Name);
-		XS_ServerInfo* pOld = iOld >= 0 ? pCurrent[(uint32)iOld] : NULL;
+		XS_NameIndex key = { pWanted->Name, 0 };
+		XS_NameIndex* match = pNames ? bsearch(&key, pNames, iCurrent, sizeof(key), XS_NameCompare) : NULL;
+		uint32 iOld = match ? match->index : iCurrent;
+		XS_ServerInfo* pOld = match ? pCurrent[iOld] : NULL;
 		bool bHandoff = false;
 		bool bCustom = strcmp(pWanted->Class, "custom") == 0;
 
@@ -1233,7 +1117,7 @@ static bool XS_ReloadAllAtomicNow(XS_App* pApp)
 		}
 		pPlan[i].pNew = pNextTopology[i] = pNew;
 		sErr[0] = 0;
-		if ( !XS_ReloadPrepareServer(pNew, !pPlan[i].bHandoff, sErr, sizeof(sErr)) ) {
+		if ( !XS_ServerPrepare(pNew, !pPlan[i].bHandoff, false, sErr, sizeof(sErr)) ) {
 			printf("[xs] reload all: candidate '%s' failed: %s; active revision unchanged\n",
 				pNew->Name, sErr);
 			XS_ReloadSetError(sErr);
@@ -1310,7 +1194,7 @@ static bool XS_ReloadAllAtomicNow(XS_App* pApp)
 		pNextTopology = NULL;
 		pOldRoot = XS_TopologyRootReplaceLocked(pApp, pDesired->Root);
 		for ( i = 0; i < iDesired; i++ ) {
-			if ( !pPlan[i].bReuse ) XS_ReloadActivateCandidateScripts(pPlan[i].pNew);
+			if ( !pPlan[i].bReuse ) XS_ServerPublish(pPlan[i].pNew, false);
 		}
 	}
 	XS_TopologyWriteUnlock();
@@ -1353,6 +1237,7 @@ Done:
 	xrtFree(pCurrent);
 	xrtFree(pNextTopology);
 	xrtFree(pOldTopology);
+	xrtFree(pNames);
 	xrtFree(pOldAction);
 	xrtFree(pPlan);
 	XS_ConfigFree(&tDesired);

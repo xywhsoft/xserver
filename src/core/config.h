@@ -15,6 +15,7 @@
  */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "../sdk/xsbase.h"
@@ -27,6 +28,8 @@ typedef struct XS_App {
 	char			ParseError[512];	/* 装载失败原因 */
 	xvalue*			Root;			/* xs.json 根对象（弹掉 services 后即根 Custom） */
 	int64			StreamLimit;
+	int64			StreamBufferLimit;
+	int64			RetiredLimit;
 	int64			WsMemoryLimit;
 	uint32			EngineWorkers;		/* 0 = xrt 默认 */
 	uint32			ServerCount;
@@ -309,6 +312,49 @@ static void XS_ConfigServerFree(XS_ServerInfo* pServer)
 	xrtFree(pServer);
 }
 
+/* 只排序临时索引，脚本可见的配置顺序不变。 */
+typedef struct XS_NameIndex {
+	const char* name;
+	uint32 index;
+} XS_NameIndex;
+
+static int XS_NameCompare(const void* a, const void* b)
+{
+	return strcmp(((const XS_NameIndex*)a)->name, ((const XS_NameIndex*)b)->name);
+}
+
+static XS_NameIndex* XS_IndexNames(XS_ServerInfo** servers, XS_HostInfo** hosts, uint32 count)
+{
+	XS_NameIndex* names = xrtCalloc(count, sizeof(*names));
+	if ( !names ) return NULL;
+	for ( uint32 i = 0; i < count; ++i ) {
+		names[i].name = servers ? servers[i]->Name : hosts[i]->Name;
+		names[i].index = i;
+	}
+	qsort(names, count, sizeof(*names), XS_NameCompare);
+	return names;
+}
+
+static bool XS_UniqueNames(XS_ServerInfo** servers, XS_HostInfo** hosts,
+	uint32 count, char* error, size_t cap)
+{
+	if ( count < 2 ) return true;
+	XS_NameIndex* names = XS_IndexNames(servers, hosts, count);
+	if ( !names ) {
+		snprintf(error, cap, "out of memory indexing names");
+		return false;
+	}
+	for ( uint32 i = 1; i < count; ++i ) {
+		if ( !strcmp(names[i-1].name, names[i].name) ) {
+			snprintf(error, cap, "duplicate %s name '%s'", servers ? "server" : "host", names[i].name);
+			xrtFree(names);
+			return false;
+		}
+	}
+	xrtFree(names);
+	return true;
+}
+
 static bool XS_ConfigParseServer(XS_App* pApp, xvalue* pObj, XS_ServerInfo* pServer, char* sErr, size_t iErrCap)
 {
 	xvalue* pHostDefault;
@@ -530,7 +576,6 @@ static bool XS_ConfigParseServer(XS_App* pApp, xvalue* pObj, XS_ServerInfo* pSer
 	/* host name 是 reload/API 键，必须在 server generation 内唯一。 */
 	for ( i = 0; i < pServer->HostCount; i++ ) {
 		XS_HostInfo* pHost = pServer->Hosts[i];
-		uint32 j;
 
 		if ( pHost->Name == NULL || pHost->Name[0] == '\0' ) {
 			snprintf(sErr, iErrCap, "field 'hosts[%u].name' required", i);
@@ -540,12 +585,6 @@ static bool XS_ConfigParseServer(XS_App* pApp, xvalue* pObj, XS_ServerInfo* pSer
 			snprintf(sErr, iErrCap, "duplicate host name '%s'", pHost->Name);
 			return false;
 		}
-		for ( j = 0; j < i; j++ ) {
-			if ( strcmp(pHost->Name, pServer->Hosts[j]->Name) == 0 ) {
-				snprintf(sErr, iErrCap, "duplicate host name '%s'", pHost->Name);
-				return false;
-			}
-		}
 		if ( pHost->Enabled &&
 		     (XS_ClassIsHttp(pServer->Class) || strcmp(pServer->Class, "ws") == 0) &&
 		     (pHost->Host == NULL || pHost->Host[0] == '\0') ) {
@@ -554,7 +593,7 @@ static bool XS_ConfigParseServer(XS_App* pApp, xvalue* pObj, XS_ServerInfo* pSer
 			return false;
 		}
 	}
-	return true;
+	return XS_UniqueNames(NULL, pServer->Hosts, pServer->HostCount, sErr, iErrCap);
 }
 
 /* ============================================================
@@ -607,12 +646,22 @@ static bool XS_ConfigBuild(const char* sSource, xvalue* pRoot, XS_App* pApp)
 			return false;
 		}
 		pApp->EngineWorkers = (uint32)iWorkers;
-		if ( !XS_ConfigTakeInt(pEngine, "stream_limit", &pApp->StreamLimit, pApp->ParseError, sizeof(pApp->ParseError)) ||
-		     !XS_ConfigTakeInt(pEngine, "ws_memory_limit", &pApp->WsMemoryLimit, pApp->ParseError, sizeof(pApp->ParseError)) )
-			return false;
-		if ( pApp->StreamLimit < 0 || pApp->WsMemoryLimit < 0 ) {
-			snprintf(pApp->ParseError, sizeof(pApp->ParseError), "engine.%s must be non-negative",
-				pApp->StreamLimit < 0 ? "stream_limit" : "ws_memory_limit");
+		struct { const char* key; int64* out; } limits[] = {
+			{ "stream_limit", &pApp->StreamLimit },
+			{ "stream_buffer_limit", &pApp->StreamBufferLimit },
+			{ "ws_memory_limit", &pApp->WsMemoryLimit },
+			{ "retired_limit", &pApp->RetiredLimit }
+		};
+		for ( size_t k = 0; k < sizeof(limits)/sizeof(limits[0]); ++k ) {
+			if ( !XS_ConfigTakeInt(pEngine, limits[k].key, limits[k].out,
+				pApp->ParseError, sizeof(pApp->ParseError)) ) return false;
+			if ( *limits[k].out < 0 ) {
+				snprintf(pApp->ParseError, sizeof(pApp->ParseError), "engine.%s must be non-negative", limits[k].key);
+				return false;
+			}
+		}
+		if ( pApp->RetiredLimit > UINT32_MAX ) {
+			snprintf(pApp->ParseError, sizeof(pApp->ParseError), "engine.retired_limit out of range");
 			return false;
 		}
 	}
@@ -667,15 +716,8 @@ static bool XS_ConfigBuild(const char* sSource, xvalue* pRoot, XS_App* pApp)
 			}
 		}
 	}
-	/* server 名唯一性 */
-	for ( i = 0; i < pApp->ServerCount; i++ ) {
-		for ( j = i + 1; j < pApp->ServerCount; j++ ) {
-			if ( strcmp(pApp->Servers[i]->Name, pApp->Servers[j]->Name) == 0 ) {
-				snprintf(pApp->ParseError, sizeof(pApp->ParseError), "duplicate server name '%s'", pApp->Servers[i]->Name);
-				return false;
-			}
-		}
-	}
+	if ( !XS_UniqueNames(pApp->Servers, NULL, pApp->ServerCount,
+		pApp->ParseError, sizeof(pApp->ParseError)) ) return false;
 	/* 文件系统路径按配置文件所在目录归一化为绝对路径：配置目录自包含
 	 * （demo 目录可整体搬移）。旧式"配置与可执行文件同目录"的写法两个
 	 * 基准重合，语义不变。归一化后消费侧不再回落可执行文件目录。 */
@@ -824,20 +866,9 @@ static void XS_ConfigRevisionRelease(XS_ConfigRevision* pRevision)
 	xrtFree(pRevision);
 }
 
-/* 空对象序列化为 "{}"，非空才打印 */
-static void XS_ConfigPrintCustom(const char* sIndent, xvalue* pCustom)
-{
-	str sJson = xrtJsonStringify(pCustom, false, NULL);
-
-	if ( sJson != NULL && !(sJson[0] == '{' && sJson[1] == '}' && sJson[2] == '\0') ) {
-		printf("[xs] %s%s\n", sIndent, sJson);
-	}
-	xrtFree(sJson);
-}
-
 static void XS_ConfigDump(const XS_App* pApp)
 {
-	uint32 i, j;
+	uint32 i;
 	XS_ServerInfo* pServer;
 
 	for ( i = 0; i < pApp->ServerCount; i++ ) {
@@ -847,20 +878,8 @@ static void XS_ConfigDump(const XS_App* pApp)
 			pServer->IP ? pServer->IP : "0.0.0.0", pServer->Port,
 			pServer->TLS ? "on" : "off",
 			pServer->Enabled ? "enabled" : "disabled");
-		XS_ConfigPrintCustom("custom:", pServer->Custom);
-		printf("[xs]   default-host '%s' path=%s devfile=%s\n",
-			pServer->DefaultHost->Name,
-			pServer->DefaultHost->Path ? pServer->DefaultHost->Path : "-",
-			pServer->DefaultHost->DevFile ? pServer->DefaultHost->DevFile : "-");
-		for ( j = 0; j < pServer->HostCount; j++ ) {
-			printf("[xs]   host '%s' bind=%s path=%s devfile=%s\n",
-				pServer->Hosts[j]->Name,
-				pServer->Hosts[j]->Host ? pServer->Hosts[j]->Host : "-",
-				pServer->Hosts[j]->Path ? pServer->Hosts[j]->Path : "-",
-				pServer->Hosts[j]->DevFile ? pServer->Hosts[j]->DevFile : "-");
-		}
+		printf("[xs]   default-host '%s', %u additional hosts\n", pServer->DefaultHost->Name, pServer->HostCount);
 	}
-	XS_ConfigPrintCustom("root custom:", pApp->Root);
 }
 
 #endif

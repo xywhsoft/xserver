@@ -65,7 +65,6 @@ static const xnetudpevents g_XS_UdpEvents = {
 static bool XS_UdpStartEx(
 	XS_ServerInfo* pServer,
 	bool bStartEndpoint,
-	bool bAcceptEndpoint,
 	char* sErr,
 	size_t iErrCap)
 {
@@ -103,7 +102,7 @@ static bool XS_UdpStartEx(
 	}
 	if ( bStartEndpoint ) {
 		pRuntime->pListenerSlot = XS_ListenerSlotCreate(pRuntime, pRuntime->pGeneration,
-			NULL, bAcceptEndpoint);
+			NULL, false);
 		if ( pRuntime->pListenerSlot == NULL ||
 		     !XS_ListenerSlotResourceAdd(pRuntime->pListenerSlot,
 			XS_LISTENER_RESOURCE_UDP) ) {
@@ -129,25 +128,14 @@ static bool XS_UdpStartEx(
 		}
 	}
 	printf("[xs] server '%s' udp %s on %s:%u\n", pServer->Name,
-		bStartEndpoint ? (bAcceptEndpoint ? "ready" : "bound") : "prepared",
+		bStartEndpoint ? "bound" : "prepared",
 		pServer->IP ? pServer->IP : "0.0.0.0", pServer->Port);
 	return true;
 }
 
-static bool XS_UdpHandoff(XS_UdpRuntime* pOld, XS_UdpRuntime* pNew)
+static void XS_UdpStop(void* data)
 {
-	XS_ListenerSlot* pSlot;
-
-	if ( pOld == NULL || pNew == NULL || pOld->pListenerSlot == NULL ) return false;
-	pSlot = pOld->pListenerSlot;
-	if ( !XS_ListenerSlotHandoff(pSlot, pOld, pNew, pNew->pGeneration, NULL) ) return false;
-	pNew->pListenerSlot = pSlot;
-	pOld->pListenerSlot = NULL;
-	return true;
-}
-
-static void XS_UdpStop(XS_UdpRuntime* pRuntime)
-{
+	XS_UdpRuntime* pRuntime = data;
 	XS_ListenerSlot* pSlot;
 	XS_ListenerResources tResources;
 
@@ -164,8 +152,9 @@ static void XS_UdpStop(XS_UdpRuntime* pRuntime)
 	}
 }
 
-static void XS_UdpUnit(XS_UdpRuntime* pRuntime)
+static void XS_UdpUnit(void* data)
 {
+	XS_UdpRuntime* pRuntime = data;
 	if ( pRuntime == NULL ) return;
 	XS_ScriptRelease(pRuntime->pScript);
 	if ( pRuntime->pListenerSlot != NULL ) {
