@@ -58,6 +58,7 @@ static const XS_TccSymbol g_XS_ApiSymbols[] = {
 	XS_API_SYMBOL(xsReloadQuery)
 	XS_API_SYMBOL(xsTimerAfter)
 	XS_API_SYMBOL(xsTimerCancel)
+	XS_API_SYMBOL(xsGuardProgress)
 	XS_API_SYMBOL(xsAppPath)
 	XS_API_SYMBOL(xsExtensionEnabled)
 	XS_API_SYMBOL(xsExtensionCount)

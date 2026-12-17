@@ -287,6 +287,10 @@ typedef void (*XS_TimerProc)(void* pUserData);
 XS_API uint64 xsTimerAfter(XS_HostInfo* pOwner, uint32 iMillisecond, XS_TimerProc proc, void* pUserData);
 XS_API bool xsTimerCancel(uint64 iTimerId);
 
+/* Optional guard progress probe. Report completed work for this host's
+ * current generation. Returns false when there is no matching monitor. */
+XS_API bool xsGuardProgress(const XS_HostInfo* pHost);
+
 /* 部署信息与嵌套编译（xsCreateTCC 预置标准 include/lib 路径与符号导入） */
 XS_API const char* xsAppPath(void);
 /* 可选扩展探测：按注册表名（= build 参数名，与启动横幅/--version 一致）查询

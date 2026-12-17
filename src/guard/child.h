@@ -86,6 +86,21 @@ static void XS_GuardPublish(XS_App* app)
 	__atomic_add_fetch(&bus->topology,1,__ATOMIC_RELEASE);
 }
 
+bool xsGuardProgress(const XS_HostInfo* host)
+{
+	if ( !g_GuardBus || !host || !host->Server || !host->Server->Generation ) return false;
+	XS_ServerGeneration* gen = host->Server->Generation;
+	bool matched=false;
+	for ( unsigned i=0; i<g_GuardPlan.count; ++i ) {
+		XS_GEndpoint* e = &g_GuardBus->endpoint[i];
+		if ( g_GuardPlan.target[i].kind==G_PROGRESS && XS_GREAD(e->generation)==gen->iCookie ) {
+			__atomic_add_fetch(&e->progress,1,__ATOMIC_RELEASE);
+			matched=true;
+		}
+	}
+	return matched;
+}
+
 static void XS_GAck(xnetworker* worker, ptr data)
 {
 	XS_GWorker* w = data;
