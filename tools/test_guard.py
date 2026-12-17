@@ -475,6 +475,44 @@ def tls_probe(s):
         assert 'probe ok service=http' not in s.log()
 
 
+def timer_unlink(s):
+    # More than four IDs per bucket. Mix head, tail and middle cancellations
+    # with natural expiry, and check every ID again after callbacks complete.
+    s.guard['enabled'] = False
+    s.data['engine']['workers'] = 1
+    code = SCRIPT.replace('XS_RequestResult RequestProc', r'''
+#define COUNT 1025
+static uint64 ids[COUNT];
+static unsigned seen[COUNT];
+static unsigned delivered;
+static void Tick(void* data) {
+    unsigned i = (unsigned*)data - seen;
+    if (++seen[i] != 1 || i % 3 == 0 || xsTimerCancel(ids[i])) printf("bad callback %u\n", i);
+    if (++delivered == COUNT - (COUNT + 2) / 3) printf("timers complete\n");
+}
+XS_RequestResult RequestProc''').replace('xsGuardProgress(req->host);', r'''{
+        for (unsigned i=0; i<COUNT; ++i) {
+            ids[i] = xsTimerAfter(req->host, 5 + i % 7, Tick, seen+i);
+            if (!ids[i]) printf("bad submit %u\n", i);
+        }
+        for (unsigned i=0; i<COUNT; i+=3)
+            if (!xsTimerCancel(ids[i]) || xsTimerCancel(ids[i])) printf("bad cancel %u\n", i);
+    }
+    if (Is(req, "/ready")) {
+        for (unsigned i=0; i<COUNT; ++i)
+            if (seen[i] != (i % 3 != 0) || xsTimerCancel(ids[i])) printf("bad result %u\n", i);
+        printf("timer ids verified\n");
+    }''')
+    (s.site / 'app.c').write_text(code, encoding='utf8')
+    with s.running(ready=False):
+        s.wait('[xs] running')
+        assert get(s.port, '/touch') == (200, b'ready')
+        s.wait('timers complete')
+        assert get(s.port) == (200, b'ready')
+        s.wait('timer ids verified')
+    assert s.proc.returncode == 0 and 'bad ' not in s.log(), s.log()
+
+
 def timer_retirement_pressure(s):
     # One worker is held in the reload request while the controller retires
     # more long-delay timers than can fit in its command queue.
@@ -599,7 +637,7 @@ def main():
     cases = [config_checks, lifecycle, stalled, partial, service_checks, reload_checks,
              protocols, packed, startup_failure, progress, parent_death, startup_timeout,
              retention, chunked, tls_probe, worker_policy, worker_progress, stop_backoff, disabled, timer_owner, shutdown_order, init_timers,
-             timer_retirement_pressure]
+             timer_unlink, timer_retirement_pressure]
     if b'xmqtt' in subprocess.check_output([args.exe.resolve(), '--version']):
         cases.append(mqtt)
     for case in cases:

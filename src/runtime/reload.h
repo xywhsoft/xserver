@@ -1273,24 +1273,24 @@ typedef struct XS_TimerWrap {
 	void*			pUserData;
 	XS_ScriptRuntime*	pScript;
 	uint64			id, deadline;
-	struct XS_TimerWrap	*next, *pending;
+	struct XS_TimerWrap	*next, **prev, *pending;
 	bool			cancelled;
 } XS_TimerWrap;
 
 /* 公开 ID 从登记到终态保持不变，XRT ID 只在实际投递后存在。
  * timersLock 先于 generation timer lock。锁内不执行脚本或等待发布。 */
-static XS_TimerWrap** XS_TimerLookup(uint64 id)
+static void XS_TimerUnlinkLocked(XS_TimerWrap* w)
 {
-	XS_TimerWrap** slot = &g_XS_Reload.timers[id % XS_TIMER_BUCKETS];
-	while ( *slot && (*slot)->id != id ) slot = &(*slot)->next;
-	return slot;
+	*w->prev = w->next;
+	if ( w->next ) w->next->prev = w->prev;
 }
 
 static bool XS_TimerCancel(uint64 id)
 {
 	if ( !id || !g_XS_Reload.pTimersLock ) return false;
 	xrtMutexLock(g_XS_Reload.pTimersLock);
-	XS_TimerWrap* w = *XS_TimerLookup(id);
+	XS_TimerWrap* w = g_XS_Reload.timers[id % XS_TIMER_BUCKETS];
+	while ( w && w->id != id ) w = w->next;
 	bool ok = w && !w->cancelled;
 	if ( ok && w->tTimer.iId )
 		ok = xrtNetEngineTimerCancel(w->tTimer.pGeneration->pServer->Engine, w->tTimer.iId);
@@ -1303,7 +1303,7 @@ static void XS_TimerFire(xnetworker* pWorker, uint64 iId, xnetresult iResult, pt
 {
 	XS_TimerWrap* pWrap = (XS_TimerWrap*)pData;
 	xrtMutexLock(g_XS_Reload.pTimersLock);
-	*XS_TimerLookup(pWrap->id) = pWrap->next;
+	XS_TimerUnlinkLocked(pWrap);
 	xrtMutexUnlock(g_XS_Reload.pTimersLock);
 	XS_ServerGeneration* pGeneration = XS_GenerationTimerFinish(&pWrap->tTimer);
 	XS_ScriptRuntime* pScript = pWrap->pScript;
@@ -1340,7 +1340,7 @@ static void XS_TimerFlushPrepared(XS_ScriptRuntime* script, bool publish)
 		xrtMutexLock(g_XS_Reload.pTimersLock);
 		bool submit = publish && !w->cancelled;
 		bool live = submit && XS_TimerSubmitLocked(w, script->pHost->Server->Generation);
-		if ( !live ) *XS_TimerLookup(w->id) = w->next;
+		if ( !live ) XS_TimerUnlinkLocked(w);
 		xrtMutexUnlock(g_XS_Reload.pTimersLock);
 		if ( !live ) {
 			if ( submit ) fprintf(stderr, "[xs] failed to submit prepared timer %llu\n",
@@ -1368,18 +1368,26 @@ static uint64 XS_TimerAfter(XS_HostInfo* pOwner, uint32 ms, XS_TimerProc proc, v
 	w->deadline = XS_IdleNow() + ms;
 
 	xrtMutexLock(g_XS_Reload.pTimersLock);
-	uint64 id;
-	do { id = ++g_XS_Reload.iNextTimer; } while ( !id || *XS_TimerLookup(id) );
+	/* 进程内 ID 单调且不复用，登记无需遍历整个冲突链。 */
+	if ( g_XS_Reload.iNextTimer == UINT64_MAX ) {
+		xrtMutexUnlock(g_XS_Reload.pTimersLock);
+		XS_ScriptRelease(script);
+		xrtFree(w);
+		return 0;
+	}
+	uint64 id = ++g_XS_Reload.iNextTimer;
 	w->id = id;
 	XS_TimerWrap** bucket = &g_XS_Reload.timers[id % XS_TIMER_BUCKETS];
+	w->prev = bucket;
 	w->next = *bucket;
+	if ( w->next ) w->next->prev = &w->next;
 	*bucket = w;
 	/* ServiceInit 和发布由同一控制线程串行执行，Worker 永不等待初始化。 */
 	if ( !xrtAtomic32Load(&script->tInitialized, XMEMORY_ACQUIRE) ) {
 		w->pending = script->pPendingTimers;
 		script->pPendingTimers = w;
 	} else if ( !XS_GenerationIsPublished(gen) || !XS_TimerSubmitLocked(w, gen) ) {
-		*bucket = w->next;
+		XS_TimerUnlinkLocked(w);
 		id = 0;
 	}
 	xrtMutexUnlock(g_XS_Reload.pTimersLock);

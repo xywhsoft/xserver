@@ -36,6 +36,7 @@ typedef enum XS_GenerationReaperWork {
 
 struct XS_GenerationTimer {
 	XS_GenerationTimer*	pNext;
+	XS_GenerationTimer**	ppLink;	/* 指向当前节点的链头或前驱槽位 */
 	XS_ServerGeneration*	pGeneration;
 	void*			pOwner;		/* 通常为 XS_ScriptRuntime* */
 	uint64			iId;
@@ -351,6 +352,16 @@ static void XS_GenerationRelease(XS_ServerGeneration* pGeneration)
 /* lifecycle timer 和批量取消必须使用同一 Worker。 */
 #define XS_TIMER_AFFINITY 0u
 
+/* 调用者持有 pTimerLock。到期与取消都可能按任意顺序摘链。 */
+static void XS_GenerationTimerUnlink(XS_GenerationTimer* timer)
+{
+	*timer->ppLink = timer->pNext;
+	if ( timer->pNext ) timer->pNext->ppLink = timer->ppLink;
+	timer->pGeneration = NULL;
+	timer->pNext = NULL;
+	timer->ppLink = NULL;
+}
+
 static uint64 XS_GenerationTimerSchedule(
 	XS_ServerGeneration* pGeneration,
 	int64 iTimeoutMs,
@@ -359,7 +370,6 @@ static uint64 XS_GenerationTimerSchedule(
 	void* pOwner,
 	XS_GenerationTimer* pTimer)
 {
-	XS_GenerationTimer** ppLink;
 	uint64 iId = 0;
 	bool bReleaseFailed = false;
 
@@ -372,19 +382,14 @@ static uint64 XS_GenerationTimerSchedule(
 		pTimer->pGeneration = pGeneration;
 		pTimer->pOwner = pOwner;
 		pTimer->pNext = pGeneration->pTimers;
+		pTimer->ppLink = &pGeneration->pTimers;
+		if ( pTimer->pNext ) pTimer->pNext->ppLink = &pTimer->pNext;
 		pGeneration->pTimers = pTimer;
 		iId = xrtNetEngineAfter(pGeneration->pServer->Engine, XS_TIMER_AFFINITY,
 			iTimeoutMs, procTimer, pData);
 		pTimer->iId = iId;
 		if ( iId == 0 ) {
-			for ( ppLink = &pGeneration->pTimers; *ppLink != NULL;
-			      ppLink = &(*ppLink)->pNext ) {
-				if ( *ppLink == pTimer ) {
-					*ppLink = pTimer->pNext;
-					break;
-				}
-			}
-			pTimer->pGeneration = NULL;
+			XS_GenerationTimerUnlink(pTimer);
 			bReleaseFailed = true;
 		}
 	}
@@ -402,22 +407,13 @@ static uint64 XS_GenerationTimerSchedule(
 static XS_ServerGeneration* XS_GenerationTimerFinish(XS_GenerationTimer* pTimer)
 {
 	XS_ServerGeneration* pGeneration;
-	XS_GenerationTimer** ppLink;
 
 	if ( pTimer == NULL || pTimer->pGeneration == NULL ) {
 		return NULL;
 	}
 	pGeneration = pTimer->pGeneration;
 	xrtMutexLock(pGeneration->pTimerLock);
-	for ( ppLink = &pGeneration->pTimers; *ppLink != NULL;
-	      ppLink = &(*ppLink)->pNext ) {
-		if ( *ppLink == pTimer ) {
-			*ppLink = pTimer->pNext;
-			break;
-		}
-	}
-	pTimer->pGeneration = NULL;
-	pTimer->pNext = NULL;
+	XS_GenerationTimerUnlink(pTimer);
 	xrtMutexUnlock(pGeneration->pTimerLock);
 	return pGeneration;
 }
