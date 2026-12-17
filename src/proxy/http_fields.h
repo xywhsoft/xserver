@@ -166,8 +166,9 @@ static bool XS_PUpgrade(xhttp1head* request,xhttp1head* response)
 	return valid;
 }
 
-/* Decode and reframe one fragment at a time. Never pass through a chunk
- * extension, a trailer, or the pipelined message following the body. */
+/* Decode only the current bounded snapshot. Compact consecutive payloads
+ * in place before reframing, without waiting for another read or consuming
+ * any part of a pipelined message. Extensions and trailers stay local. */
 static int XS_PBody(XS_PWire src, xhttp1body* body, xhttp1bodyplan plan,
 	XS_POutput* out, bool eof, bool* done)
 {
@@ -176,21 +177,31 @@ static int XS_PBody(XS_PWire src, xhttp1body* body, xhttp1bodyplan plan,
 	size_t avail=xrtNetBufSize(input), n=avail;
 	if ( n>sizeof(bytes) ) n=sizeof(bytes);
 	if ( n && xrtNetBufPeek(input,0,bytes,n)!=n ) return -1;
-	xbytesview data;
-	size_t consumed=0;
-	xhttp1errorinfo err;
-	xhttp1bodystatus status=xrtHttp1BodyRead(body,(xbytesview){bytes,n},eof && n==avail,
-		&consumed,&data,&err);
-	if ( status==XHTTP1_BODY_ERROR || status==XHTTP1_BODY_FIELDS || consumed>n )
-		return status==XHTTP1_BODY_ERROR && err.Code==XHTTP1_ERROR_BODY_TOO_LARGE ? -2 : -1;
+	size_t consumed=0, payload=0;
+	do {
+		xbytesview data;
+		size_t used=0;
+		xhttp1errorinfo err;
+		xhttp1bodystatus status=xrtHttp1BodyRead(body,(xbytesview){bytes+consumed,n-consumed},
+			eof && n==avail,&used,&data,&err);
+		if ( status==XHTTP1_BODY_ERROR || status==XHTTP1_BODY_FIELDS || used>n-consumed )
+			return status==XHTTP1_BODY_ERROR && err.Code==XHTTP1_ERROR_BODY_TOO_LARGE ? -2 : -1;
+		consumed+=used;
+		if ( status==XHTTP1_BODY_DATA && data.Size ) {
+			if ( data.Size>consumed-payload ) return -1;
+			if ( data.Data!=bytes+payload ) memmove(bytes+payload,data.Data,data.Size);
+			payload+=data.Size;
+		}
+		*done=status==XHTTP1_BODY_DONE || xrtHttp1BodyDone(body);
+		if ( !used || status==XHTTP1_BODY_MORE ) break;
+	} while ( consumed<n && !*done );
 	bool chunk=plan.Mode==XHTTP1_BODY_CHUNKED || plan.Mode==XHTTP1_BODY_CLOSE;
 	xstrbuf* b=&out->bytes;
-	if ( status==XHTTP1_BODY_DATA && data.Size ) {
-		if ( chunk && !xrtStrBufAppendFormat(b,"%x\r\n",(unsigned)data.Size) ) return -1;
-		if ( !xrtStrBufAppend(b,xrtStrViewN((const char*)data.Data,data.Size)) ||
+	if ( payload ) {
+		if ( chunk && !xrtStrBufAppendFormat(b,"%x\r\n",(unsigned)payload) ) return -1;
+		if ( !xrtStrBufAppend(b,xrtStrViewN((const char*)bytes,payload)) ||
 		     (chunk && !XS_PADD(b,"\r\n")) ) return -1;
 	}
-	*done=status==XHTTP1_BODY_DONE || xrtHttp1BodyDone(body);
 	if ( *done && chunk && !XS_PADD(b,"0\r\n\r\n") ) return -1;
 	if ( !XS_PConsume(src,consumed) ) return -1;
 	if ( consumed || *done ) return 1;

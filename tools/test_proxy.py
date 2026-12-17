@@ -30,6 +30,10 @@ def connect(p):
     return socket.create_connection(('127.0.0.1', p), timeout=4)
 
 
+SMALL_BODY = bytes(range(256)) * 128
+SMALL_CHUNKS = b''.join(b'1\r\n' + bytes([i]) + b'\r\n' for i in SMALL_BODY) + b'0\r\n\r\n'
+
+
 class Backend(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
 
@@ -82,6 +86,9 @@ class Backend(http.server.BaseHTTPRequestHandler):
         if self.path == '/eof':
             self.wfile.write(b'HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nbye')
             self.close_connection = True
+            return
+        if self.path == '/small-chunks':
+            self.wfile.write(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n' + SMALL_CHUNKS)
             return
         if self.path == '/chunks':
             self.wfile.write(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n'
@@ -270,6 +277,19 @@ class Proxy(unittest.TestCase):
             self.assertEqual(a.getresponse().status, 504)
             self.back.release.set()
             self.assertEqual(self.get('/ok')[0].status, 200)
+
+    def test_many_chunks(self):
+        with self.running(), connect(self.front) as s:
+            self.assertEqual(self.get('/small-chunks')[1], SMALL_BODY)
+            # Terminating chunk, trailer and pipelined request share one write.
+            s.sendall(b'POST /post HTTP/1.1\r\nHost: api.test\r\nTransfer-Encoding: chunked\r\n\r\n'
+                      + SMALL_CHUNKS[:-2] + b'X-Extra: end\r\n\r\n'
+                      b'GET /local.txt HTTP/1.1\r\nHost: www.test\r\nConnection: close\r\n\r\n')
+            with s.makefile('rb') as data:
+                packet = data.read()
+            self.assertEqual(packet.count(b'HTTP/1.1 200'), 2)
+            self.assertIn(b'\r\n\r\n' + SMALL_BODY + b'HTTP/1.1 200', packet)
+            self.assertTrue(packet.endswith(b'local'))
 
     def test_pipeline(self):
         with self.running(), connect(self.front) as s:
