@@ -51,6 +51,11 @@ def main():
                         '-o', str(pack_exe)],
                        cwd=ROOT, check=True)
         subprocess.run([str(pack_exe)], cwd=ROOT, check=True, timeout=60)
+        if os.name == 'nt':
+            dump = exe.with_name('dump-' + exe.name)
+            subprocess.run([args.cc, '-I.', '-O1', 'tools/native_dump_test.c', '-o', str(dump)],
+                           cwd=ROOT, check=True)
+            subprocess.run([str(dump)], cwd=dump.parent, check=True, timeout=10)
     return 0
 
 
