@@ -270,7 +270,7 @@ static void XS_PTick(XS_PWatch* w, uint64 now)
 		if ( !pending || pending<t->queued ) t->lastWrite=now;
 		t->queued=pending;
 		if ( pending && now-t->lastWrite>=g->writeMs ) t->error=504;
-		else if ( !t->sent && now-t->lastUpload>=g->writeMs ) t->error=504;
+		else if ( !t->sent && !t->received && now-t->lastUpload>=g->writeMs ) t->error=504;
 		else if ( t->sent && !t->received && now-t->lastUpload>=g->headerMs ) t->error=504;
 		else if ( t->received && !t->link->paused && now-t->lastRead>=g->readMs ) t->error=504;
 		else return;
@@ -533,7 +533,7 @@ static int XS_PSelect(XS_HttpRecord* r)
 	XS_PConfig* c=&r->pRuntime->proxy;
 	if ( !c->sites ) return 0;
 	XS_PSite* s=&c->sites[r->iSite];
-	if ( !s->count ) return 0;
+	if ( !s->count ) return s->exclusive ? 404 : 0;
 	if ( r->tHead.MethodCode==XHTTP_METHOD_CONNECT || r->tHead.Target.Data[0]!='/' ||
 	     !XS_PPath(r->tPath,false) ) return 400;
 	r->route=XS_PMatch(s,r->tPath);

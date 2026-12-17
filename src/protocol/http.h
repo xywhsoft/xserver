@@ -1096,7 +1096,11 @@ static bool XS_HttpDispatch(XS_HttpRecord* pRec, size_t wire)
 		XS_HttpFinishRequest(pRec, true);
 		return false;
 	}
-	if ( eResult == XS_FALLBACK ) XS_HttpStatic(pRec);
+	if ( eResult == XS_FALLBACK ) {
+		if ( pRuntime->proxy.sites && pRuntime->proxy.sites[pRec->iSite].count && !pRec->pHost->Path )
+			XS_HttpErrorPage(pRec,404);
+		else XS_HttpStatic(pRec);
+	}
 	bClose = pRec->bWriteFailed || (pRec->tHead.Flags & XHTTP1_CONNECTION_CLOSE) != 0;
 	XS_HttpFinishRequest(pRec, bClose);
 	return !bClose && pRec->iPhase != XS_HTTP_FILE;

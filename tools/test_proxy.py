@@ -1,11 +1,13 @@
 """Loopback reverse-proxy regressions. Backends stay alive while xs stops."""
 import argparse
 import contextlib
+import concurrent.futures
 import http.client
 import http.server
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import ssl
 import socket
@@ -149,13 +151,21 @@ class Proxy(unittest.TestCase):
         self.path.write_text(json.dumps(self.cfg), encoding='utf8')
 
     @contextlib.contextmanager
-    def running(self):
+    def running(self, packed=False):
         self.save()
+        cmd = [EXE, self.path]
+        if packed:
+            packed_dir = Path(self.stack.enter_context(tempfile.TemporaryDirectory(prefix='xs-packed-')))
+            app = packed_dir / ('edge.exe' if os.name == 'nt' else 'edge')
+            subprocess.run([EXE, 'pack', self.root, '-o', app], check=True, capture_output=True, timeout=20)
+            shutil.copymode(EXE, app)
+            (app.parent/'private.txt').write_bytes(b'not public')
+            cmd = [app]
         log = self.root/'xs.log'
         flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0
         with log.open('wb') as out:
-            p = subprocess.Popen([EXE, self.path], stdout=out, stderr=subprocess.STDOUT,
-                                 cwd=self.root, creationflags=flags)
+            p = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT,
+                                 cwd=app.parent if packed else self.root, creationflags=flags)
             try:
                 deadline = time.monotonic()+8
                 while b'[xs] running' not in log.read_bytes():
@@ -266,6 +276,36 @@ class Proxy(unittest.TestCase):
         self.group.update(tls_name='wrong.example')
         with self.running():
             self.assertEqual(self.get('/')[0].status, 502)
+
+    def test_packed(self):
+        with self.running(packed=True):
+            self.assertEqual(self.get('/local.txt', host='www.test')[1], b'local')
+            self.assertEqual(self.get('/chunks')[1], b'abcde')
+
+    def test_isolation(self):
+        del self.s['host_default']['path']
+        self.route['prefix'] = '/py'
+        self.s['host_default']['proxy_routes'].append({'exact': '/py/only', 'upstream': 'alt'})
+        with backend() as other:
+            self.s['upstreams']['alt'] = {'endpoints': [f'http://127.0.0.1:{other.server_port}']}
+            with self.running(packed=True):
+                self.assertEqual(self.get('/private.txt', host='www.test')[0].status, 404)
+                self.assertEqual(self.get('/web/local.txt', host='www.test')[0].status, 404)
+                self.assertEqual(json.loads(self.get('/py/only', host='www.test')[1])[-1], other.server_port)
+                self.assertEqual(json.loads(self.get('/py/only/more', host='www.test')[1])[-1],
+                                 self.back.server_port)
+
+    def test_pressure(self):
+        self.group.update(max_connections=6, max_idle_per_worker=3, queue_timeout=2500)
+        def exercise(i):
+            with contextlib.closing(http.client.HTTPConnection('127.0.0.1', self.front, timeout=6)) as c:
+                for j in range(12):
+                    path = f'/client/{i}/{j}'
+                    r, b = self.get(path, c)
+                    self.assertEqual(r.status, 200)
+                    self.assertEqual(json.loads(b)[0], path)
+        with self.running(), concurrent.futures.ThreadPoolExecutor(12) as pool:
+            list(pool.map(exercise, range(24)))
 
     def test_access_log(self):
         self.group['access_log'] = True
@@ -425,6 +465,21 @@ class Proxy(unittest.TestCase):
             self.assertEqual(self.get('/local.txt', host='www.test')[1], b'local')
             self.back.release.set()
             self.assertEqual(r.read(), b'')
+
+    def test_reload_rollback(self):
+        from test_guard import SCRIPT
+        self.s['host_default'].update(devfile='app.c', devlang='c')
+        (self.root/'app.c').write_text(SCRIPT, encoding='utf8')
+        with self.running():
+            self.full['upstream'] = 'missing'
+            self.save()
+            self.assertEqual(self.get('/reload', host='www.test')[1], b'ready')
+            for _ in range(100):
+                if b'invalid upstreams' in (self.root/'xs.log').read_bytes():
+                    break
+                time.sleep(.02)
+            self.assertEqual(self.get('/chunks')[1], b'abcde')
+        self.assertIn(b'invalid upstreams', (self.root/'xs.log').read_bytes())
 
     def test_reload(self):
         from test_guard import SCRIPT

@@ -405,6 +405,9 @@ static bool XS_PConfigBuild(XS_PConfig* cfg, XS_ServerInfo* s, char* err, size_t
 	for ( unsigned i=0;i<cfg->siteCount;i++ ) {
 		XS_HostInfo* h=i?s->Hosts[i-1]:s->DefaultHost;
 		if ( !XS_PSiteBuild(cfg,&cfg->sites[i],XS_PGet(h->Custom,"proxy_routes")) ) goto invalid;
+		/* An implicit default host or a partial proxy must never expose
+		 * the executable directory when no static root was declared. */
+		if ( !h->Path && !XS_HostHasScript(h) ) cfg->sites[i].exclusive=true;
 	}
 	return true;
 invalid:
