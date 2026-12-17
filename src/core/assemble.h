@@ -69,7 +69,7 @@ static void XS_ShutdownServers(XS_App* pApp)
 	XS_TopologyWaitLeases();
 }
 
-/* Engine 已 Stop/Destroy：custom 的任意回调都已终结，此时才撤销脚本 owner。 */
+/* Engine 已 Stop，内存仍有效：custom 的任意回调都已终结，此时才撤销脚本 owner。 */
 static void XS_ShutdownAfterEngine(XS_App* pApp)
 {
 	uint32 i;

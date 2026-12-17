@@ -39,7 +39,8 @@ static void XS_GRegisterScript(XS_ScriptRuntime* r, const char* path, unsigned c
 
 static void XS_GTrackCallback(XS_ScriptRuntime* script, XS_ScriptRuntime* context, const char* callback)
 {
-	if ( !context || !context->pHost || XS_GREAD(g_GuardBus->stopping) ) return;
+	if ( !context || !context->pHost || XS_GREAD(g_GuardBus->stopping) ||
+	     XS_GREAD(g_GuardBus->failed) ) return;
 	xnetworker* worker = xrtNetEngineCurrent(context->pHost->Server->Engine);
 	if ( !worker || xrtNetWorkerIndex(worker)>=XS_GUARD_WORKERS ) return;
 	XS_GWorker* w = &g_GuardBus->worker[xrtNetWorkerIndex(worker)];

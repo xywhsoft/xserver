@@ -450,6 +450,33 @@ def tls_probe(s):
         assert 'probe ok service=http' not in s.log()
 
 
+def shutdown_order(s):
+    code = SCRIPT + r'''
+void ServiceUnit(XS_HostInfo* h) {
+    xrtSleep(120);
+    printf("unit complete %s\n", h->Server->Name);
+}
+'''
+    (s.site / 'app.c').write_text(code, encoding='utf8')
+    s.data['services'].append(dict(s.service, port=port(), name='another'))
+    s.guard['stop_timeout'] = 4000
+
+    def check():
+        log = s.log()
+        for name in ('http', 'another'):
+            marker = 'unit complete ' + name
+            assert log.count(marker) == 1 and log.index(marker) < log.index('engine stopped'), log
+
+    with s.running():
+        assert get(s.port) == (200, b'ready')
+    check()
+    s.data['services'].append({'class': 'tcp', 'ip': '127.0.0.1', 'port': port(), 'name': 'invalid'})
+    with s.running(ready=False):
+        assert s.proc.wait(timeout=8) == 1
+        assert len(s.pids()) == 1 and 'incident=startup_failed' in s.log(), s.log()
+    check()
+
+
 def timer_owner(s):
     s.data['services'].append(dict(s.service, port=port(), name='another'))
     code = SCRIPT.replace('XS_RequestResult RequestProc', '''
@@ -478,7 +505,7 @@ def main():
     args = parser.parse_args()
     cases = [config_checks, lifecycle, stalled, partial, service_checks, reload_checks,
              protocols, packed, startup_failure, progress, parent_death, startup_timeout,
-             retention, chunked, tls_probe, worker_policy, stop_backoff, disabled, timer_owner]
+             retention, chunked, tls_probe, worker_policy, stop_backoff, disabled, timer_owner, shutdown_order]
     if b'xmqtt' in subprocess.check_output([args.exe.resolve(), '--version']):
         cases.append(mqtt)
     for case in cases:

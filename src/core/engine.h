@@ -123,7 +123,7 @@ static bool XS_EngineStartup(XS_App* pApp)
 
 /* 引擎停机：等待全部异步对象进入终态，再 Stop/Destroy。没有超时强拆；
  * 长连接不关闭就继续等待，这是“不泄漏且不 UAF”的必要约束。 */
-static void XS_EngineShutdown(XS_App* pApp)
+static void XS_EngineStop(XS_App* pApp)
 {
 	xnetenginestats tStats;
 	uint32 iWait = 0;
@@ -149,6 +149,14 @@ static void XS_EngineShutdown(XS_App* pApp)
 		}
 		printf("[xs] engine stop deferred: terminal callbacks still draining\n");
 		xrtSleep(100);
+	}
+}
+
+/* Stop 已终结网络回调。等脚本、驱动及旧代清理完成后才释放引擎内存。 */
+static void XS_EngineDestroy(XS_App* pApp)
+{
+	for ( uint32 i = 0; i < pApp->ServerCount; ++i ) {
+		if ( pApp->Servers[i] ) pApp->Servers[i]->Engine = NULL;
 	}
 	xrtNetEngineDestroy(pApp->Engine);
 	pApp->Engine = NULL;

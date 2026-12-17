@@ -618,11 +618,17 @@ int main(int argc, char** argv)
 	XS_AcmeDaemonStop();	/* 先于服务排空：续签写盘+刷新链不再触达拓扑 */
 	iExit = 0;
 Drain:
+	/* 装配失败时也停止跟踪脚本，保留 supervisor 的 startup_failed 分类。 */
+	if ( g_GuardBus && !XS_GREAD(g_GuardBus->ready) ) XS_GWRITE(g_GuardBus->failed,1);
 	XS_ServersDrain(&tApp);
 	XS_ShutdownServers(&tApp);
-	XS_EngineShutdown(&tApp);
+	/* 先等已排队的 Unit。Stop 本身还会触发网络终态，须再排空一次。
+	 * custom 脚本在 Stop 返回前不得卸载。 */
+	XS_GenerationReaperDrain();
+	XS_EngineStop(&tApp);
 	XS_ShutdownAfterEngine(&tApp);
 	XS_GenerationReaperDrain();
+	XS_EngineDestroy(&tApp);
 	XS_ReloadRuntimeUnit();
 StopTopology:
 	if ( g_XS_RegistryLock != NULL ) xrtMutexDestroy(g_XS_RegistryLock);
@@ -632,7 +638,10 @@ StopTls:
 StopReaper:
 	XS_GenerationReaperUnit();
 StopEngine:
-	if ( tApp.Engine != NULL ) XS_EngineShutdown(&tApp);
+	if ( tApp.Engine != NULL ) {
+		XS_EngineStop(&tApp);
+		XS_EngineDestroy(&tApp);
+	}
 FreeConfig:
 	XS_ConfigFree(&tApp);
 	if ( iExit == 0 ) printf("[xs] bye\n");
