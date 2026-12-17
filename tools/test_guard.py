@@ -450,13 +450,35 @@ def tls_probe(s):
         assert 'probe ok service=http' not in s.log()
 
 
+def timer_owner(s):
+    s.data['services'].append(dict(s.service, port=port(), name='another'))
+    code = SCRIPT.replace('XS_RequestResult RequestProc', '''
+static void Tick(void* p) { printf("self timer fired\\n"); }
+XS_RequestResult RequestProc''').replace('if (Is(req, "/exit")) exit(23);', r'''
+    if (Is(req, "/touch")) {
+        XS_ServerInfo* other = xsServerFind("another");
+        if (other) {
+            if (!xsTimerAfter(other->DefaultHost, 60000, Tick, NULL))
+                printf("foreign timer rejected\n");
+            xsServerRelease(other);
+        }
+        xsTimerAfter(req->host, 10, Tick, NULL);
+    }''')
+    (s.site / 'app.c').write_text(code, encoding='utf8')
+    with s.running():
+        assert get(s.port, '/touch') == (200, b'ready')
+        s.wait('foreign timer rejected')
+        s.wait('self timer fired')
+    assert s.log().count('self timer fired') == 1
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--exe', type=Path, required=True)
     args = parser.parse_args()
     cases = [config_checks, lifecycle, stalled, partial, service_checks, reload_checks,
              protocols, packed, startup_failure, progress, parent_death, startup_timeout,
-             retention, chunked, tls_probe, worker_policy, stop_backoff, disabled]
+             retention, chunked, tls_probe, worker_policy, stop_backoff, disabled, timer_owner]
     if b'xmqtt' in subprocess.check_output([args.exe.resolve(), '--version']):
         cases.append(mqtt)
     for case in cases:

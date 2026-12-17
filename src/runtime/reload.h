@@ -1299,10 +1299,9 @@ static uint64 XS_TimerAfter(XS_HostInfo* pOwner, uint32 iMillisecond, XS_TimerPr
 		return 0;
 	}
 	pScript = g_XS_CurrentScript;
-	if ( pScript == NULL || pScript->pHost != pOwner || !XS_ScriptRetain(pScript) ) {
-		pScript = XS_ScriptAcquireHost(pOwner);
-	}
-	if ( pScript == NULL ) return 0;
+	/* 回调地址属于当前脚本的 TCC 映像。借用另一个 host 或在无脚本上下文
+	 * 的线程上猜测最新 runtime，都无法保证映像活到回调返回。 */
+	if ( !pScript || pScript->pHost != pOwner || !XS_ScriptRetain(pScript) ) return 0;
 	pGeneration = (XS_ServerGeneration*)pOwner->Server->Generation;
 	pWrap = (XS_TimerWrap*)xrtCalloc(1, sizeof(XS_TimerWrap));
 	if ( pWrap == NULL ) {
