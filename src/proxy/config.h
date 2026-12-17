@@ -63,7 +63,8 @@ static void XS_PUnshare(XS_PQuota* q)
 typedef struct XS_PLane XS_PLane;
 typedef struct XS_PBackend {
 	xnetaddr addr;
-	xstrview url;
+	xstrview url, host;
+	bool tls;
 } XS_PBackend;
 
 typedef struct XS_PGroup {
@@ -71,6 +72,8 @@ typedef struct XS_PGroup {
 	XS_ServerGeneration* gen;
 	XS_PQuota* quota;
 	XS_PBackend endpoint;
+	xtlsverifier* verifier;
+	xstrview verifyName;
 	uint32 maxOpen, maxIdle, maxWait, waitMs, connectMs, headerMs, readMs, writeMs, idleMs;
 	XS_PLane* lanes;
 } XS_PGroup;
@@ -164,11 +167,42 @@ static bool XS_PSelf(XS_ServerInfo* s, const xnetaddr* addr)
 static bool XS_PEndpoint(XS_PBackend* e, xvalue* v, XS_ServerInfo* s)
 {
 	xhttpauthority a;
-	if ( !XS_PText(v,&e->url,512) || e->url.Size<=7 || memcmp(e->url.Data,"http://",7) ||
-	     !xrtHttpHostParse(xrtStrViewN(e->url.Data+7,e->url.Size-7),&a) ) return false;
-	uint16 port=(a.Flags&XHTTP_AUTHORITY_HAS_PORT)?a.Port:80;
+	if ( !XS_PText(v,&e->url,512) ) return false;
+	e->tls=xrtStrStarts(e->url,XRT_STR_LITERAL("https://"));
+	size_t skip=e->tls?8:7;
+	if ( (!e->tls && !xrtStrStarts(e->url,XRT_STR_LITERAL("http://"))) ||
+	     !xrtHttpHostParse(xrtStrViewN(e->url.Data+skip,e->url.Size-skip),&a) ) return false;
+	e->host=a.Host;
+	uint16 port=(a.Flags&XHTTP_AUTHORITY_HAS_PORT)?a.Port:(e->tls?443:80);
 	return port && xrtNetAddrTryParse(&e->addr,a.Host,port) &&
 		!xrtNetAddrIsUnspecified(&e->addr) && !xrtNetAddrIsMulticast(&e->addr) && !XS_PSelf(s,&e->addr);
+}
+
+/* No insecure fallback. Resolve trust files once on the config thread. */
+static bool XS_PTrust(XS_PGroup* g,xvalue* options)
+{
+	xvalue *ca=XS_PGet(options,"ca"), *verify=XS_PGet(options,"tls_name");
+	if ( !g->endpoint.tls ) return !ca && !verify;
+	xstrview file;
+	if ( verify && !XS_PText(verify,&g->verifyName,253) ) return false;
+	if ( ca && !XS_PText(ca,&file,4095) ) return false;
+	xx509store* store=ca ? xrtX509StoreCreate() : xrtX509StoreSystem();
+	if ( !store ) return false;
+	xtlsverifierconfig policy;
+	xrtTlsVerifierConfigInit(&policy);
+	policy.Store=store;
+	str name=ca ? xrtStrDupN(file.Data,file.Size) : NULL;
+	str path=XS_TlsResolvePath(name);
+	xrtFree(name);
+	size_t n=0;
+	bool vfs=false;
+	void* data=path ? XS_AppReadAll(path,&n,&vfs) : NULL;
+	if ( !ca || (data && xrtX509StoreAddData(store,(xbytesview){data,n},NULL)) )
+		g->verifier=xrtTlsVerifierCreate(&policy);
+	if ( data ) XS_AppFree(data,vfs);
+	xrtFree(path);
+	xrtX509StoreFree(store);
+	return g->verifier!=NULL;
 }
 
 static int XS_PHex(unsigned char c)
@@ -271,7 +305,7 @@ static bool XS_PConfigBuild(XS_PConfig* cfg, XS_ServerInfo* s, char* err, size_t
 		XS_PGroup* g=&cfg->groups[i];
 		xstrview name;
 		xvalue* v=xrtValueObjectAt(upstreams,i,&name);
-		if ( !XS_PKeys(v,"endpoints max_connections max_idle_per_worker max_waiting queue_timeout connect_timeout response_header_timeout read_idle_timeout write_idle_timeout keepalive_timeout") ||
+		if ( !XS_PKeys(v,"endpoints max_connections max_idle_per_worker max_waiting queue_timeout connect_timeout response_header_timeout read_idle_timeout write_idle_timeout keepalive_timeout tls_name ca") ||
 		     !name.Size || name.Size>=sizeof(g->name) || !xrtHttpTokenValid(name) || !XS_POptions(g,v) ) goto invalid;
 		memcpy(g->name,name.Data,name.Size);
 		g->gen=s->Generation;
@@ -279,6 +313,10 @@ static bool XS_PConfigBuild(XS_PConfig* cfg, XS_ServerInfo* s, char* err, size_t
 		if ( !list || xrtValueType(list)!=XVALUE_ARRAY || xrtValueCount(list)!=1 ||
 		     !XS_PEndpoint(&g->endpoint,xrtValueArrayGet(list,0),s) ||
 		     !(g->quota=XS_PShare(s->Name,g->name)) ) goto invalid;
+		if ( !XS_PTrust(g,v) ) {
+			snprintf(err,cap,"upstream '%s': invalid TLS options or CA trust store",g->name);
+			return false;
+		}
 	}
 	for ( unsigned i=0;i<cfg->siteCount;i++ ) {
 		XS_HostInfo* h=i?s->Hosts[i-1]:s->DefaultHost;
@@ -294,6 +332,7 @@ static void XS_PConfigFree(XS_PConfig* cfg)
 {
 	if ( cfg->sites ) for ( unsigned i=0;i<cfg->siteCount;i++ ) xrtFree(cfg->sites[i].routes);
 	if ( cfg->groups ) for ( unsigned i=0;i<cfg->count;i++ ) {
+		if ( cfg->groups[i].verifier ) xrtTlsVerifierRelease(cfg->groups[i].verifier);
 		XS_PUnshare(cfg->groups[i].quota);
 		xrtFree(cfg->groups[i].lanes);
 	}

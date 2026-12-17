@@ -82,7 +82,7 @@ static void XS_PReturn(XS_PTx* t, bool reuse)
 			if ( l->idle ) l->idle->prev=&p->next;
 			l->idle=p;
 			++l->cached;
-			if ( p->paused ) {
+			if ( p->paused && p->wire.tcp ) {
 				p->paused=false;
 				if ( !xrtNetStreamResume(p->wire.tcp) ) XS_PAbort(p->wire);
 			}
@@ -143,11 +143,40 @@ static const xnetstreamevents g_PEvents={
 	XS_PTcpOpen,XS_PTcpRead,XS_PTcpEnd,NULL,XS_PTcpLow,XS_PTcpDrain,XS_PTcpClose
 };
 
+static void XS_PTlsOpen(xtlsstream* s,ptr d) { (void)s; XS_POpened(d); }
+static void XS_PTlsRead(xtlsstream* s,const xnetbuf* b,ptr d)
+{
+	(void)s; (void)b;
+	XS_PReadable(d,false);
+}
+static void XS_PTlsEnd(xtlsstream* s,ptr d) { (void)s; XS_PReadable(d,true); }
+static void XS_PTlsDrain(xtlsstream* s,ptr d) { (void)s; XS_PTcpDrain(NULL,d); }
+static void XS_PTlsClose(xtlsstream* s,xnetresult rc,const xerror* e,ptr d)
+{
+	(void)s; (void)rc; (void)e;
+	XS_PClosed(d);
+}
+
+static const xtlsstreamevents g_PTlsEvents={
+	XS_PTlsOpen,XS_PTlsRead,XS_PTlsEnd,XS_PTlsDrain,XS_PTlsDrain,XS_PTlsClose,NULL
+};
+
 static bool XS_PDial(XS_PLink* p, XS_PLane* l)
 {
 	XS_PGroup* g=l->group;
 	xnetstreamconfig tcp;
 	XS_PTransportConfig(&tcp,g);
+	if ( g->verifier ) {
+		xtlsclientconfig cfg;
+		xrtTlsClientConfigInit(&cfg);
+		cfg.Verifier=g->verifier;
+		cfg.VerifyName=g->verifyName.Size ? g->verifyName : g->endpoint.host;
+		xnetaddr literal;
+		if ( !xrtNetAddrTryParse(&literal,cfg.VerifyName,0) ) cfg.ServerName=cfg.VerifyName;
+		p->wire.tls=xrtTlsStreamConnect(g->gen->pServer->Engine,&g->endpoint.addr,l->index,
+			&tcp,&cfg,NULL,&g_PTlsEvents,p);
+		return p->wire.tls!=NULL;
+	}
 	p->wire.tcp=xrtNetStreamConnect(g->gen->pServer->Engine,&g->endpoint.addr,l->index,&tcp,&g_PEvents,p);
 	return p->wire.tcp!=NULL;
 }

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import ssl
 import socket
 import socketserver
 import subprocess
@@ -94,8 +95,10 @@ class Server(http.server.ThreadingHTTPServer):
 
 
 @contextlib.contextmanager
-def backend():
+def backend(context=None):
     with Server(('127.0.0.1', 0), Backend) as server:
+        if context:
+            server.socket = context.wrap_socket(server.socket, server_side=True)
         server.entered = threading.Event()
         server.release = threading.Event()
         thread = threading.Thread(target=server.serve_forever, args=(.03,), daemon=True)
@@ -225,6 +228,29 @@ class Proxy(unittest.TestCase):
             self.assertTrue(packet.endswith(b'local'))
             self.assertEqual(self.get('/large')[1], bytes(range(256))*8192)
             self.assertEqual(self.get('/eof')[1], b'bye')
+
+    def test_tls(self):
+        from test_guard import make_test_ca
+        if not make_test_ca(self.root):
+            self.skipTest('openssl missing')
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(self.root/'server.pem', self.root/'server.key')
+        self.back = self.stack.enter_context(backend(context))
+        self.group.update(endpoints=[f'https://127.0.0.1:{self.back.server_port}'],
+                          ca='ca.pem', tls_name='localhost')
+        self.s.update(tls=True, ip_tls='127.0.0.1', port_tls=port())
+        self.s['host_default'].update(tls_cert='server.pem', tls_key='server.key')
+        with self.running():
+            ctx = ssl.create_default_context(cafile=str(self.root/'ca.pem'))
+            with contextlib.closing(http.client.HTTPSConnection('localhost', self.s['port_tls'],
+                                                               context=ctx, timeout=5)) as c:
+                r, data = self.get('/api', c, 'localhost')
+                self.assertEqual(r.status, 200, (self.root/'xs.log').read_text(errors='replace'))
+                self.assertEqual(json.loads(data)[2]['X-Forwarded-Proto'], 'https')
+            self.assertEqual(self.get('/large')[1], bytes(range(256))*8192)
+        self.group.update(tls_name='wrong.example')
+        with self.running():
+            self.assertEqual(self.get('/')[0].status, 502)
 
     def test_streaming(self):
         self.full.update(stream_request=True, body_limit=3000000)

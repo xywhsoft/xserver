@@ -404,8 +404,8 @@ def mqtt(s):
         assert len(s.pids()) == 1 and 'bad-secret' not in s.log()
 
 
-def tls_probe(s):
-    """Exercise real verification with a disposable CA and hostname."""
+def make_test_ca(site):
+    """Generate disposable localhost credentials for loopback tests."""
     openssl = shutil.which('openssl')
     if not openssl and WINDOWS:
         binary = Path(os.environ.get('ProgramFiles', 'C:/Program Files')) / 'Git/usr/bin/openssl.exe'
@@ -415,16 +415,22 @@ def tls_probe(s):
         print('SKIP temporary CA (openssl unavailable)')
         return False
     def run(*args):
-        subprocess.run([openssl, *args], cwd=s.site, check=True, capture_output=True, timeout=10)
+        subprocess.run([openssl, *args], cwd=site, check=True, capture_output=True, timeout=10)
     run('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2',
         '-subj', '/CN=XS Guard Test CA', '-keyout', 'ca.key', '-out', 'ca.pem',
         '-addext', 'basicConstraints=critical,CA:true', '-addext', 'keyUsage=critical,keyCertSign')
     run('req', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=localhost',
         '-out', 'server.csr', '-keyout', 'server.key')
-    (s.site / 'ext').write_text('subjectAltName=DNS:localhost\nbasicConstraints=CA:false\n'
+    (site / 'ext').write_text('subjectAltName=DNS:localhost\nbasicConstraints=CA:false\n'
                                 'keyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n')
     run('x509', '-req', '-in', 'server.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key',
         '-CAcreateserial', '-days', '1', '-out', 'server.pem', '-extfile', 'ext')
+    return True
+
+
+def tls_probe(s):
+    if not make_test_ca(s.site):
+        return False
     s.service.update(tls=True, port_tls=port(), ip_tls='127.0.0.1')
     s.service['host_default'].update(tls_cert='server.pem', tls_key='server.key')
     s.guard['probes']['targets'][0].update(type='https', ca='ca.pem', host='localhost')

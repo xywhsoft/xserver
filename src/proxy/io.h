@@ -97,11 +97,19 @@ static bool XS_PAdmit(xatomic32* counter, uint32 max)
 	return false;
 }
 
+static size_t XS_PWriteLimit(XS_PGroup* g)
+{
+	if ( !g->verifier ) return XS_PROXY_BUFFER;
+	xtlslimits limits;
+	xrtTlsLimitsInit(&limits);
+	return limits.SendLimit>XS_PROXY_BUFFER ? limits.SendLimit : XS_PROXY_BUFFER;
+}
+
 static bool XS_PReserve(XS_PGroup* g)
 {
 	if ( !XS_PAdmit(&g->quota->open,g->maxOpen) ) return false;
 	if ( g_XS_StreamBudget.Limit && !XS_ByteBudgetReserve(&g_XS_StreamBudget,1) ) goto undo;
-	if ( g_XS_StreamBuffers.Limit && !XS_ByteBudgetReserve(&g_XS_StreamBuffers,2*XS_PROXY_BUFFER) ) {
+	if ( g_XS_StreamBuffers.Limit && !XS_ByteBudgetReserve(&g_XS_StreamBuffers,XS_PROXY_BUFFER+XS_PWriteLimit(g)) ) {
 		if ( g_XS_StreamBudget.Limit ) XS_ByteBudgetRelease(&g_XS_StreamBudget,1);
 		goto undo;
 	}
@@ -114,7 +122,7 @@ undo:
 static void XS_PRelease(XS_PGroup* g)
 {
 	if ( g_XS_StreamBudget.Limit ) XS_ByteBudgetRelease(&g_XS_StreamBudget,1);
-	if ( g_XS_StreamBuffers.Limit ) XS_ByteBudgetRelease(&g_XS_StreamBuffers,2*XS_PROXY_BUFFER);
+	if ( g_XS_StreamBuffers.Limit ) XS_ByteBudgetRelease(&g_XS_StreamBuffers,XS_PROXY_BUFFER+XS_PWriteLimit(g));
 	xrtAtomic32FetchSub(&g->quota->open,1,XMEMORY_RELEASE);
 }
 
@@ -122,7 +130,8 @@ static void XS_PTransportConfig(xnetstreamconfig* t, XS_PGroup* g)
 {
 	xrtNetStreamConfigInit(t);
 	t->ReadSize=XS_PROXY_WINDOW;
-	t->ReadLimit=t->WriteLimit=XS_PROXY_BUFFER;
+	t->ReadLimit=XS_PROXY_BUFFER;
+	t->WriteLimit=XS_PWriteLimit(g);
 	t->WriteHighWater=XS_PROXY_BUFFER/2;
 	t->WriteLowWater=XS_PROXY_WINDOW;
 	t->ConnectTimeout=g->connectMs;

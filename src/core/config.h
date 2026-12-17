@@ -160,6 +160,35 @@ static xstrview XS_ConfigKey(const char* sKey)
 	return xrtStrViewN(sKey, strlen(sKey));
 }
 
+/* Keep private upstream CAs relative to the same file as site certificates. */
+static bool XS_ConfigResolveUpstreams(XS_ServerInfo* s,cstr base)
+{
+	if ( strcmp(s->Class,"http") || !s->Custom ) return true;
+	xvalue* groups=xrtValueObjectGet(s->Custom,XS_ConfigKey("upstreams"));
+	if ( !groups || xrtValueType(groups)!=XVALUE_OBJECT ) return true;
+	for ( size_t i=0;i<xrtValueCount(groups);++i ) {
+		xstrview key, path;
+		xvalue* group=xrtValueObjectAt(groups,i,&key);
+		xvalue* ca=xrtValueObjectGet(group,XS_ConfigKey("ca"));
+		if ( !ca ) continue;
+		if ( !xrtValueGetString(ca,&path) || !path.Size || !XS_TextValid(path.Data,path.Size,4095) )
+			return false;
+		str name=xrtStrDupN(path.Data,path.Size);
+		if ( !name ) return false;
+		if ( xrtPathIsAbs(name) ) { xrtFree(name); continue; }
+		str full=xrtPathJoin(base,name);
+		xrtFree(name);
+		if ( !full ) return false;
+		xvalue* value=xrtValueString(xrtStrView(full));
+		xrtFree(full);
+		if ( !value ) return false;
+		bool ok=xrtValueObjectSetTake(group,XS_ConfigKey("ca"),&value);
+		if ( value ) xrtValueRelease(value);
+		if ( !ok ) return false;
+	}
+	return true;
+}
+
 static bool XS_ConfigTakeBool(xvalue* pObj, const char* sKey, bool* pOut, char* sErr, size_t iErrCap)
 {
 	xvalue* pVal = xrtValueObjectGet(pObj, XS_ConfigKey(sKey));
@@ -764,6 +793,11 @@ static bool XS_ConfigBuild(const char* sSource, xvalue* pRoot, XS_App* pApp)
 			for ( i = 0; i < pApp->ServerCount; i++ ) {
 				XS_ServerInfo* pServer = pApp->Servers[i];
 
+				if ( !XS_ConfigResolveUpstreams(pServer,sBase) ) {
+					snprintf(pApp->ParseError,sizeof(pApp->ParseError),"invalid upstreams CA path");
+					xrtFree(sBase);
+					return false;
+				}
 				if ( !XS_ConfigResolveHostPaths(pServer->DefaultHost, sBase,
 					pApp->ParseError, sizeof(pApp->ParseError)) ) { xrtFree(sBase); return false; }
 				for ( j = 0; j < pServer->HostCount; j++ ) {
