@@ -195,7 +195,7 @@ def build(args: argparse.Namespace, selected: dict) -> Path:
         objects.append(icon)
         libraries = ["-lws2_32", "-lshell32", "-liphlpapi"]
     else:
-        libraries = ["-ldl", "-lpthread", "-lm"]
+        libraries = ["-ldl", "-lpthread", "-lm", "-lrt"]
     for entry in selected.values():
         libraries += entry.get("link_flags", {}).get(platform, [])
     if args.link_extra:
