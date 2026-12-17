@@ -450,6 +450,35 @@ def tls_probe(s):
         assert 'probe ok service=http' not in s.log()
 
 
+def init_timers(s):
+    s.data['engine']['workers'] = 1
+    other = port()
+    s.data['services'].append(dict(s.service, name='neighbor', port=other))
+    src = SCRIPT.replace('xsReloadAllSubmit()', 'xsReloadServerSubmit("http")')
+    (s.site / 'app.c').write_text(src, encoding='utf8')
+    with s.running():
+        (s.site / 'app.c').write_text(src + r'''
+static void Tick(void* arg) { printf("timer %s\n", (const char*)arg); }
+void ServiceInit(XS_HostInfo* h) {
+    uint64 id = xsTimerAfter(h, 10, Tick, "cancelled");
+    if (xsTimerCancel(id)) printf("cancel ok\n");
+    xsTimerAfter(h, 10, Tick, "delivered");
+    printf("slow init begin\n");
+    xrtSleep(900);
+    printf("slow init end\n");
+}
+''', encoding='utf8')
+        assert get(s.port, '/reload') == (200, b'ready')
+        s.wait('slow init begin')
+        time.sleep(.1)
+        assert get(other) == (200, b'ready')
+        assert 'slow init end' not in s.log(), s.log()
+        s.wait('timer delivered')
+        log = s.log()
+        assert log.index('cancel ok') < log.index('slow init end') < log.index('timer delivered')
+        assert 'timer cancelled' not in log and len(s.pids()) == 1, log
+
+
 def shutdown_order(s):
     code = SCRIPT + r'''
 void ServiceUnit(XS_HostInfo* h) {
@@ -505,7 +534,7 @@ def main():
     args = parser.parse_args()
     cases = [config_checks, lifecycle, stalled, partial, service_checks, reload_checks,
              protocols, packed, startup_failure, progress, parent_death, startup_timeout,
-             retention, chunked, tls_probe, worker_policy, stop_backoff, disabled, timer_owner, shutdown_order]
+             retention, chunked, tls_probe, worker_policy, stop_backoff, disabled, timer_owner, shutdown_order, init_timers]
     if b'xmqtt' in subprocess.check_output([args.exe.resolve(), '--version']):
         cases.append(mqtt)
     for case in cases:

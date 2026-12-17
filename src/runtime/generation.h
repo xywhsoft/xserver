@@ -51,8 +51,6 @@ struct XS_ServerGeneration {
 	xatomic32		tActivities;	/* 会进入脚本的连接/UDP 回调/lifecycle timer */
 	xatomic32		tQuiesced;	/* 0 未排队，1 reaper 中，2 已通知 */
 	xmutex*			pTimerLock;
-	xmutex*			pPublishLock;
-	xcond*			pPublishCond;
 	xatomic32		tPublishState;	/* 0 preparing, 1 published, 2 discarded */
 	XS_GenerationTimer*	pTimers;	/* lifecycle timer；退役时全部取消 */
 	XS_ServerInfo*		pServer;
@@ -238,13 +236,7 @@ static XS_ServerGeneration* XS_GenerationCreate(XS_ServerInfo* pServer)
 		return NULL;
 	}
 	pGeneration->pTimerLock = xrtMutexCreate();
-	pGeneration->pPublishLock = xrtMutexCreate();
-	pGeneration->pPublishCond = xrtCondCreate();
-	if ( pGeneration->pTimerLock == NULL || pGeneration->pPublishLock == NULL ||
-	     pGeneration->pPublishCond == NULL ) {
-		if ( pGeneration->pPublishCond != NULL ) xrtCondDestroy(pGeneration->pPublishCond);
-		if ( pGeneration->pPublishLock != NULL ) xrtMutexDestroy(pGeneration->pPublishLock);
-		if ( pGeneration->pTimerLock != NULL ) xrtMutexDestroy(pGeneration->pTimerLock);
+	if ( !pGeneration->pTimerLock ) {
 		xrtFree(pGeneration);
 		return NULL;
 	}
@@ -282,47 +274,19 @@ static bool XS_GenerationIsPublished(const XS_ServerGeneration* pGeneration)
 	       xrtAtomic32Load(&pGeneration->tPublishState, XMEMORY_ACQUIRE) == XS_GENERATION_PUBLISHED;
 }
 
-static bool XS_GenerationWaitPublished(XS_ServerGeneration* pGeneration)
-{
-	uint32 iState;
-
-	if ( pGeneration == NULL || pGeneration->pPublishLock == NULL ) return false;
-	xrtMutexLock(pGeneration->pPublishLock);
-	while ( (iState = xrtAtomic32Load(&pGeneration->tPublishState,
-		XMEMORY_ACQUIRE)) == XS_GENERATION_PREPARING ) {
-		if ( xrtCondWait(pGeneration->pPublishCond,
-			pGeneration->pPublishLock) == XWAIT_ERROR ) break;
-	}
-	iState = xrtAtomic32Load(&pGeneration->tPublishState, XMEMORY_ACQUIRE);
-	xrtMutexUnlock(pGeneration->pPublishLock);
-	return iState == XS_GENERATION_PUBLISHED;
-}
-
 static bool XS_GenerationPublish(XS_ServerGeneration* pGeneration)
 {
-	uint32 iExpected = XS_GENERATION_PREPARING;
-	bool bPublished;
-
-	if ( pGeneration == NULL || pGeneration->pPublishLock == NULL ) return false;
-	xrtMutexLock(pGeneration->pPublishLock);
-	bPublished = xrtAtomic32CompareExchange(&pGeneration->tPublishState,
-		&iExpected, XS_GENERATION_PUBLISHED, XMEMORY_ACQ_REL, XMEMORY_ACQUIRE);
-	if ( bPublished ) (void)xrtCondBroadcast(pGeneration->pPublishCond);
-	xrtMutexUnlock(pGeneration->pPublishLock);
-	return bPublished || iExpected == XS_GENERATION_PUBLISHED;
+	uint32 expected = XS_GENERATION_PREPARING;
+	return pGeneration && (xrtAtomic32CompareExchange(&pGeneration->tPublishState,
+		&expected, XS_GENERATION_PUBLISHED, XMEMORY_ACQ_REL, XMEMORY_ACQUIRE) ||
+		expected == XS_GENERATION_PUBLISHED);
 }
 
 static void XS_GenerationDiscard(XS_ServerGeneration* pGeneration)
 {
-	uint32 iExpected = XS_GENERATION_PREPARING;
-
-	if ( pGeneration == NULL || pGeneration->pPublishLock == NULL ) return;
-	xrtMutexLock(pGeneration->pPublishLock);
-	if ( xrtAtomic32CompareExchange(&pGeneration->tPublishState,
-		&iExpected, XS_GENERATION_DISCARDED, XMEMORY_ACQ_REL, XMEMORY_ACQUIRE) ) {
-		(void)xrtCondBroadcast(pGeneration->pPublishCond);
-	}
-	xrtMutexUnlock(pGeneration->pPublishLock);
+	uint32 expected = XS_GENERATION_PREPARING;
+	if ( pGeneration ) (void)xrtAtomic32CompareExchange(&pGeneration->tPublishState,
+		&expected, XS_GENERATION_DISCARDED, XMEMORY_ACQ_REL, XMEMORY_ACQUIRE);
 }
 
 static bool XS_GenerationRetain(XS_ServerGeneration* pGeneration)

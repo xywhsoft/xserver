@@ -280,6 +280,7 @@ XS_API bool xsReloadAll(void);
 
 /* 生命周期定时器：绑定 owner 所属 generation，换代自动作废旧代。
  * 只能在 xs 调用的脚本回调中为本脚本的 host 注册，proc 必须属于本脚本。
+ * Init 期间只登记，发布后按原到期时间投递，发布失败自动取消。ID 仅供 xsTimerCancel。
  * After 返回 0 表示未创建；Cancel 只请求取消，不等待在途回调退出。
  * userData 由应用拥有，必须覆盖可能在途的 proc 调用；取消不会释放它。
  * proc 在 Engine Worker 执行，应有界且不得阻塞等待本 Worker 的工作。

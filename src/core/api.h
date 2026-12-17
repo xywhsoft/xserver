@@ -154,10 +154,7 @@ uint64 xsTimerAfter(XS_HostInfo* pOwner, uint32 iMillisecond, XS_TimerProc proc,
 
 bool xsTimerCancel(uint64 iTimerId)
 {
-	if ( g_XS_App == NULL || g_XS_App->Engine == NULL || iTimerId == 0 ) {
-		return false;
-	}
-	return xrtNetEngineTimerCancel(g_XS_App->Engine, iTimerId);
+	return XS_TimerCancel(iTimerId);
 }
 
 xvalue* xsSwapTake(XS_HostInfo* pHost)

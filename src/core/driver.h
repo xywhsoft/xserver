@@ -200,7 +200,6 @@ static bool XS_ServerPrepare(XS_ServerInfo* s, bool bindEndpoint, bool initial, 
 		}
 		if ( initial ) XS_ScriptAttach(h, script);
 		else {
-			XS_ScriptStagePrepared(script);
 			(void)XS_ScriptMountPrepared(h, script);
 		}
 	}
@@ -213,14 +212,17 @@ static bool XS_ServerPrepare(XS_ServerInfo* s, bool bindEndpoint, bool initial, 
 	return true;
 }
 
-static void XS_ServerPublish(XS_ServerInfo* s, bool initial)
+static void XS_ServerPublish(XS_ServerInfo* s)
 {
 	for ( uint32 i = 0; i <= s->HostCount; ++i ) {
 		XS_HostInfo* h = XS_ServerHostAt(s, i);
-		if ( !initial && h->Runtime ) XS_ScriptActivatePrepared(h->Runtime);
 		h->State = h->Enabled && s->Enabled ? XS_RUN_RUNNING : XS_RUN_STOPPED;
 	}
-	(void)XS_GenerationPublish(s->Generation);
+	if ( !XS_GenerationPublish(s->Generation) ) return;
+	for ( uint32 i = 0; i <= s->HostCount; ++i ) {
+		XS_ScriptRuntime* script = XS_ServerHostAt(s, i)->Runtime;
+		if ( script ) XS_TimerFlushPrepared(script, true);
+	}
 #ifdef XS_USE_XRUDP
 	if ( s->Enabled && !strcmp(s->Class, "xrudp") ) XS_RudpPublished(s->Runtime);
 #endif
@@ -285,7 +287,7 @@ static bool XS_AssembleServers(XS_App* pApp)
 	}
 	for ( i = 0; i < pApp->ServerCount; i++ ) {
 		pServer = pApp->Servers[i];
-		XS_ServerPublish(pServer, true);
+		XS_ServerPublish(pServer);
 	}
 	XS_TopologyWriteUnlock();
 	return true;

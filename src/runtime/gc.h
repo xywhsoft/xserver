@@ -66,14 +66,6 @@ static void XS_GenerationFinalize(XS_ServerGeneration* pGeneration)
 		xrtMutexDestroy(pGeneration->pTimerLock);
 		pGeneration->pTimerLock = NULL;
 	}
-	if ( pGeneration->pPublishCond != NULL ) {
-		xrtCondDestroy(pGeneration->pPublishCond);
-		pGeneration->pPublishCond = NULL;
-	}
-	if ( pGeneration->pPublishLock != NULL ) {
-		xrtMutexDestroy(pGeneration->pPublishLock);
-		pGeneration->pPublishLock = NULL;
-	}
 	XS_VHostTableUnit(&pGeneration->tVHosts);
 	xrtFree(pGeneration);
 

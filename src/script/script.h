@@ -22,11 +22,10 @@ typedef struct XS_ScriptRuntime {
 	XS_GScript*		diagnostic;
 	volatile int32		iReferences;	/* host 所有权 1 + 连接/定时器引用 */
 	xatomic32		tRetired;	/* 退役后拒绝新增脚本资源 */
-	xatomic32		tReady;		/* ServiceInit 完整返回后才允许异步回调 */
 	xatomic32		tInitialized;	/* 候选是否已经执行 Init；决定失败补偿是否调用 Unit */
 	xatomic32		tUnitCalled;	/* ServiceUnit 全生命周期至多一次 */
 	xatomic32		tOwnerReleased;	/* host owner 引用至多撤销一次 */
-	xmutex*			pInitLock;	/* 阻挡 ServiceInit 中创建后抢先触发的 timer */
+	struct XS_TimerWrap*	pPendingTimers;	/* Init 内登记，发布后投递 */
 	XS_ServiceInitProc		procInit;
 	XS_ServiceUnitProc		procUnit;
 	XS_ServiceSwapProc		procSwap;
@@ -98,19 +97,7 @@ static bool XS_ScriptRetain(XS_ScriptRuntime* pRuntime)
 	       xrtRefRetain(&pRuntime->iReferences) > 0;
 }
 
-static bool XS_ScriptWaitReady(XS_ScriptRuntime* pRuntime)
-{
-	bool bReady;
-	XS_ServerGeneration* pGeneration;
-
-	if ( pRuntime == NULL || pRuntime->pInitLock == NULL ) return false;
-	xrtMutexLock(pRuntime->pInitLock);
-	bReady = xrtAtomic32Load(&pRuntime->tReady, XMEMORY_ACQUIRE) != 0;
-	xrtMutexUnlock(pRuntime->pInitLock);
-	pGeneration = pRuntime->pHost != NULL && pRuntime->pHost->Server != NULL ?
-		(XS_ServerGeneration*)pRuntime->pHost->Server->Generation : NULL;
-	return bReady && XS_GenerationWaitPublished(pGeneration);
-}
+static void XS_TimerFlushPrepared(XS_ScriptRuntime* script, bool publish);
 
 static void XS_ScriptCallUnit(XS_ScriptRuntime* pRuntime)
 {
@@ -155,7 +142,6 @@ static void XS_ScriptRelease(XS_ScriptRuntime* pRuntime)
 		}
 		if ( pRuntime->diagnostic ) XS_GWRITE(pRuntime->diagnostic->id,0);
 		tcc_delete(pRuntime->pTcc);
-		if ( pRuntime->pInitLock != NULL ) xrtMutexDestroy(pRuntime->pInitLock);
 		xrtFree(pRuntime);
 	}
 }
@@ -168,6 +154,7 @@ static void XS_ScriptBeginRetire(XS_ScriptRuntime* pRuntime)
 			pRuntime->pHost != NULL && pRuntime->pHost->Server != NULL ?
 			(XS_ServerGeneration*)pRuntime->pHost->Server->Generation : NULL;
 
+		XS_TimerFlushPrepared(pRuntime, false);
 		XS_GenerationTimerCancelOwner(pGeneration, pRuntime);
 	}
 }
@@ -381,15 +368,7 @@ static XS_ScriptRuntime* XS_ScriptCompile(XS_HostInfo* pHost)
 	pRuntime->tGeneration = xrtAtomic64FetchAdd(
 		&g_XS_Generation, 1, XMEMORY_RELAXED) + 1u;
 	pRuntime->iReferences = 1;
-	pRuntime->pInitLock = xrtMutexCreate();
-	if ( pRuntime->pInitLock == NULL ) {
-		tcc_delete(pTcc);
-		xrtFree(pRuntime);
-		xrtFree(sDevPath);
-		return NULL;
-	}
 	xrtAtomic32Init(&pRuntime->tRetired, 0);
-	xrtAtomic32Init(&pRuntime->tReady, 0);
 	xrtAtomic32Init(&pRuntime->tInitialized, 0);
 	xrtAtomic32Init(&pRuntime->tUnitCalled, 0);
 	xrtAtomic32Init(&pRuntime->tOwnerReleased, 0);
@@ -401,17 +380,7 @@ static XS_ScriptRuntime* XS_ScriptCompile(XS_HostInfo* pHost)
 	return pRuntime;
 }
 
-/* 候选先进入 staging 并保持 init 锁。reload 会先完成所有脚本编译和 endpoint
- * 预绑定，越过不可逆 staging 线性点后才执行 Swap/Init。 */
-static void XS_ScriptStagePrepared(XS_ScriptRuntime* pRuntime)
-{
-	if ( pRuntime == NULL ) return;
-	xrtMutexLock(pRuntime->pInitLock);
-	/* pInitLock 有意保持到唯一的 Publish/Discard。 */
-}
-
-/* init 锁已由本 controller 线程持有。Init 创建的 timer 会等待同一个锁，
- * 因而在整个 generation 发布前不会进入脚本。 */
+/* Init 可以登记 timer，由发布方统一投递。 */
 static void XS_ScriptInitializePrepared(XS_HostInfo* pHost, XS_ScriptRuntime* pRuntime)
 {
 	if ( pHost == NULL || pRuntime == NULL ) return;
@@ -424,14 +393,6 @@ static void XS_ScriptInitializePrepared(XS_HostInfo* pHost, XS_ScriptRuntime* pR
 	xrtAtomic32Store(&pRuntime->tInitialized, 1, XMEMORY_RELEASE);
 }
 
-static void XS_ScriptPrepare(XS_HostInfo* pHost, XS_ScriptRuntime* pRuntime)
-{
-	XS_ScriptStagePrepared(pRuntime);
-	XS_ScriptInitializePrepared(pHost, pRuntime);
-}
-
-/* 把已持有 init 锁的脚本装入候选 host，但不设 ready。server 候选驱动可以
- * 在此后绑定脚本符号；Init 中创建的 timer 仍被 pInitLock 阻挡。 */
 static XS_ScriptRuntime* XS_ScriptMountPrepared(
 	XS_HostInfo* pHost,
 	XS_ScriptRuntime* pRuntime)
@@ -446,25 +407,6 @@ static XS_ScriptRuntime* XS_ScriptMountPrepared(
 	return pPrevious;
 }
 
-/* 只做极短的 ready 发布；调用方已将 host/拓扑/listener 切到新代。 */
-static void XS_ScriptActivatePrepared(XS_ScriptRuntime* pRuntime)
-{
-	if ( pRuntime == NULL ) return;
-	xrtAtomic32Store(&pRuntime->tReady, 1, XMEMORY_RELEASE);
-	xrtMutexUnlock(pRuntime->pInitLock);
-}
-
-/* host 级换代使用：指针与 ready 在同一个极短提交段内发布。 */
-static XS_ScriptRuntime* XS_ScriptPublishPrepared(
-	XS_HostInfo* pHost,
-	XS_ScriptRuntime* pRuntime)
-{
-	XS_ScriptRuntime* pPrevious = XS_ScriptMountPrepared(pHost, pRuntime);
-
-	XS_ScriptActivatePrepared(pRuntime);
-	return pPrevious;
-}
-
 static void XS_ScriptDiscardPrepared(XS_ScriptRuntime* pRuntime)
 {
 	if ( pRuntime == NULL ) return;
@@ -472,8 +414,6 @@ static void XS_ScriptDiscardPrepared(XS_ScriptRuntime* pRuntime)
 	if ( xrtAtomic32Load(&pRuntime->tInitialized, XMEMORY_ACQUIRE) == 0 ) {
 		xrtAtomic32Store(&pRuntime->tUnitCalled, 1, XMEMORY_RELEASE);
 	}
-	XS_ScriptBeginRetire(pRuntime);
-	xrtMutexUnlock(pRuntime->pInitLock);
 	XS_ScriptRetire(pRuntime);
 }
 
@@ -486,7 +426,7 @@ static void XS_ScriptDiscardCompiled(XS_ScriptRuntime* pRuntime)
 	XS_ScriptRetire(pRuntime);
 }
 
-/* server/all 候选未发布：先从私有 host 槽位拆下，再解锁退役。 */
+/* server/all 候选未发布：先从私有 host 槽位拆下，再退役。 */
 static void XS_ScriptDiscardMountedPrepared(
 	XS_HostInfo* pHost,
 	XS_ScriptRuntime* pRuntime)
@@ -504,8 +444,8 @@ static void XS_ScriptAttach(XS_HostInfo* pHost, XS_ScriptRuntime* pRuntime)
 	XS_ScriptRuntime* pPrevious = NULL;
 
 	if ( pRuntime != NULL ) {
-		XS_ScriptPrepare(pHost, pRuntime);
-		pPrevious = XS_ScriptPublishPrepared(pHost, pRuntime);
+		XS_ScriptInitializePrepared(pHost, pRuntime);
+		pPrevious = XS_ScriptMountPrepared(pHost, pRuntime);
 	} else if ( pHost != NULL ) {
 		xrtMutexLock((xmutex*)pHost->RuntimeLock);
 		pPrevious = (XS_ScriptRuntime*)pHost->Runtime;

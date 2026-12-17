@@ -39,8 +39,6 @@ static void test_finalize(XS_ServerGeneration* generation)
 	assert(XS_GenerationConnectionCount(generation) == 0);
 	assert(xrtAtomic32Load(&generation->tActivities, XMEMORY_ACQUIRE) == 0);
 	xrtMutexDestroy(generation->pTimerLock);
-	xrtCondDestroy(generation->pPublishCond);
-	xrtMutexDestroy(generation->pPublishLock);
 	xrtFree(generation);
 	xrtAtomic32FetchAdd(&finalized, 1, XMEMORY_ACQ_REL);
 }
