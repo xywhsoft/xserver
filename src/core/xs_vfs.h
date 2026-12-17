@@ -225,47 +225,16 @@ static bool XS_VfsNormalizePath(const char* sPath, char* sOut)
 /* 自身 exe 完整路径（引擎契约给的是目录，这里要文件本身）              */
 /* ------------------------------------------------------------------ */
 
-static const char* XS_VfsSelfPath(void)
+/* 调用方释放路径。Linux 直接打开当前进程映像，避免长路径被截断，
+ * 也避免在原文件被替换后误读另一个版本的站点包。 */
+static str XS_VfsSelfPath(void)
 {
-	static char sPath[4096];
-	static bool bInit = false;
-
-	if ( !bInit ) {
-#if defined(_WIN32) || defined(_WIN64)
-		wchar_t arrWide[4096];
-		DWORD iWideLen = GetModuleFileNameW(NULL, arrWide,
-			(DWORD)(sizeof(arrWide) / sizeof(arrWide[0])));
-		int iLen;
-
-		if ( iWideLen == 0 || iWideLen >= sizeof(arrWide) / sizeof(arrWide[0]) ) {
-			sPath[0] = '\0';
-			return sPath;
-		}
-		iLen = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-			arrWide, (int)iWideLen, NULL, 0, NULL, NULL);
-		if ( iLen <= 0 || (size_t)iLen >= sizeof(sPath) ||
-		     WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-			arrWide, (int)iWideLen, sPath, iLen, NULL, NULL) != iLen ) {
-			sPath[0] = '\0';
-			return sPath;
-		}
-		sPath[iLen] = '\0';
+#if defined(__linux__)
+	return xrtStrDup("/proc/self/exe");
 #else
-		ssize_t iLen = readlink("/proc/self/exe", sPath, sizeof(sPath) - 1);
-		if ( iLen <= 0 || (size_t)iLen >= sizeof(sPath) ) {
-			sPath[0] = '\0';
-			return sPath;
-		}
-		sPath[iLen] = '\0';
+	return xrtPathExecutable();
 #endif
-		bInit = true;
-	}
-	return sPath;
 }
-
-#if !defined(_WIN32) && !defined(_WIN64)
-#include <unistd.h>
-#endif
 
 /* ------------------------------------------------------------------ */
 /* Bootstrap：探测 + 索引装载                                          */
@@ -275,9 +244,7 @@ extern bool g_XS_VfsDisabled;
 
 bool XS_VfsBootstrap(void)
 {
-	const char* sSelf = XS_VfsSelfPath();
-
-	if ( g_XS_VfsDisabled ) return false;   /* --no-vfs */
+	if ( g_XS_VfsDisabled || g_XS_Vfs.bActive ) return false;
 	uint8_t aTrailer[XS_VFS_TRAILER_SIZE];
 	uint8_t aHeader[XS_VFS_HEADER_SIZE];
 	uint64_t headerOffset;
@@ -286,10 +253,12 @@ bool XS_VfsBootstrap(void)
 	size_t iPos;
 	uint32_t i;
 
-	if ( g_XS_Vfs.bActive || sSelf == NULL ) return false;
+	str sSelf = XS_VfsSelfPath();
+	if ( !sSelf ) return false;
 	memset(&g_XS_Vfs, 0, sizeof(g_XS_Vfs));
 
 	g_XS_Vfs.hSelf = xrtOpen(sSelf, XFILE_READ | XFILE_SHARE_READ);
+	xrtFree(sSelf);
 	if ( g_XS_Vfs.hSelf == NULL ) return false;
 	if ( !xrtFileSize(g_XS_Vfs.hSelf, &uSelfSize) ||
 	     uSelfSize < XS_VFS_TRAILER_SIZE + XS_VFS_HEADER_SIZE ) goto fail;

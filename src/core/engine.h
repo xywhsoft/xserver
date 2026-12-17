@@ -14,72 +14,12 @@
 
 #include "../sdk/xsbase.h"
 
-#if defined(_WIN32) || defined(_WIN64)
-	#include <windows.h>
-#else
-	#include <unistd.h>
-#endif
+/* 主线程启动时解析一次，所有服务与重载线程只读。根目录保留末尾分隔符。 */
+static str g_XS_AppDir;
 
-/* 应用路径（xs 可执行文件所在目录，末尾不带分隔符）；失败返回 "." */
 static const char* XS_AppPath(void)
 {
-	static char sPath[4096];
-	static bool bInit = false;
-
-	if ( !bInit ) {
-	#if defined(_WIN32) || defined(_WIN64)
-		wchar_t arrWide[4096];
-		DWORD iWideLen = GetModuleFileNameW(NULL, arrWide,
-			(DWORD)(sizeof(arrWide) / sizeof(arrWide[0])));
-		int iLen;
-		char* sSlash;
-
-		if ( iWideLen == 0 || iWideLen >= sizeof(arrWide) / sizeof(arrWide[0]) ) {
-			snprintf(sPath, sizeof(sPath), ".");
-			return sPath;
-		}
-		iLen = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-			arrWide, (int)iWideLen, NULL, 0, NULL, NULL);
-		if ( iLen <= 0 || (size_t)iLen >= sizeof(sPath) ||
-		     WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-			arrWide, (int)iWideLen, sPath, iLen, NULL, NULL) != iLen ) {
-			snprintf(sPath, sizeof(sPath), ".");
-			return sPath;
-		}
-		sPath[iLen] = '\0';
-		sSlash = strrchr(sPath, '\\');
-		if ( sSlash == NULL ) {
-			sSlash = strrchr(sPath, '/');
-		}
-		if ( sSlash != NULL ) {
-			/* 驱动器根目录必须保留反斜杠，否则 "C:" 是相对路径。 */
-			if ( sSlash == sPath + 2 && sPath[1] == ':' ) {
-				sSlash[1] = '\0';
-			} else {
-				*sSlash = '\0';
-			}
-		} else {
-			snprintf(sPath, sizeof(sPath), ".");
-		}
-	#else
-		ssize_t iLen = readlink("/proc/self/exe", sPath, sizeof(sPath) - 1);
-		char* sSlash;
-		if ( iLen <= 0 ) {
-			snprintf(sPath, sizeof(sPath), ".");
-			return sPath;
-		}
-		sPath[iLen] = '\0';
-		sSlash = strrchr(sPath, '/');
-		if ( sSlash != NULL ) {
-			if ( sSlash == sPath ) sPath[1] = '\0';
-			else *sSlash = '\0';
-		} else {
-			snprintf(sPath, sizeof(sPath), ".");
-		}
-	#endif
-		bInit = true;
-	}
-	return sPath;
+	return g_XS_AppDir ? g_XS_AppDir : ".";
 }
 
 /* 契约 API：xsAppPath */

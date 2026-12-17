@@ -37,10 +37,6 @@ int XS_PackMain(int argc, char** argv);
 #include <string.h>
 #include <stdlib.h>
 
-#if !defined(_WIN32) && !defined(_WIN64)
-#include <unistd.h>
-#endif
-
 /* ------------------------------------------------------------------ */
 /* 基础助手                                                            */
 /* ------------------------------------------------------------------ */
@@ -556,44 +552,11 @@ nopack:
 }
 
 /* ------------------------------------------------------------------ */
-/* 自身 exe 路径                                                       */
-/* ------------------------------------------------------------------ */
-
-static const char* XS_PackSelfPath(void)
-{
-	static char sPath[4096];
-	static bool bInit = false;
-
-	if ( !bInit ) {
-#if defined(_WIN32) || defined(_WIN64)
-		wchar_t aWide[4096];
-		DWORD n = GetModuleFileNameW(NULL, aWide,
-			(DWORD)(sizeof(aWide) / sizeof(aWide[0])));
-		int iLen;
-		if ( n == 0 || n >= sizeof(aWide) / sizeof(aWide[0]) ) { sPath[0] = 0; return sPath; }
-		iLen = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-			aWide, (int)n, NULL, 0, NULL, NULL);
-		if ( iLen <= 0 || (size_t)iLen >= sizeof(sPath) ) { sPath[0] = 0; return sPath; }
-		WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-			aWide, (int)n, sPath, iLen, NULL, NULL);
-		sPath[iLen] = 0;
-#else
-		ssize_t n = readlink("/proc/self/exe", sPath, sizeof(sPath) - 1);
-		if ( n <= 0 ) { sPath[0] = 0; return sPath; }
-		sPath[n] = 0;
-#endif
-		bInit = true;
-	}
-	return sPath;
-}
-
-/* ------------------------------------------------------------------ */
 /* pack                                                                */
 /* ------------------------------------------------------------------ */
 
 static int XS_PackDoPack(const char* sSiteDir, const char* sOut)
 {
-	const char* sSelf = XS_PackSelfPath();
 	XS_PackList tList;
 	XS_PackParsed tBase;
 	char sErr[256];
@@ -610,10 +573,6 @@ static int XS_PackDoPack(const char* sSiteDir, const char* sOut)
 	int iExit = 1;
 
 	memset(&tList, 0, sizeof(tList));
-	if ( sSelf == NULL || sSelf[0] == 0 ) {
-		printf("[pack] cannot locate self executable\n");
-		return 1;
-	}
 	/* 站点须含 xs.json */
 	{
 		char sCfg[4096];
@@ -631,7 +590,14 @@ static int XS_PackDoPack(const char* sSiteDir, const char* sOut)
 		xrtClose(h);
 	}
 	/* 基底 = 自身（剥旧） */
-	if ( !XS_PackParse(sSelf, false, &tBase, sErr, sizeof(sErr)) ) {
+	str sSelf = XS_VfsSelfPath();
+	if ( !sSelf ) {
+		printf("[pack] cannot locate self executable\n");
+		return 1;
+	}
+	bool parsed = XS_PackParse(sSelf, false, &tBase, sErr, sizeof(sErr));
+	xrtFree(sSelf);
+	if ( !parsed ) {
 		printf("[pack] %s\n", sErr);
 		return 1;
 	}

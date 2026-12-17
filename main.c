@@ -118,6 +118,8 @@ static int XS_MainExit(int iCode, char** pOwnedArgv, int iOwnedArgc)
 	(void)pOwnedArgv;
 	(void)iOwnedArgc;
 #endif
+	xrtFree(g_XS_AppDir);
+	g_XS_AppDir = NULL;
 	return iCode;
 }
 
@@ -309,6 +311,7 @@ int main(int argc, char** argv)
 	/* vectored(1=最先)：抢在 CRT 的 SEH→信号翻译之前抓致命异常写 dump（启动期即生效） */
 	PVOID crashHandler=AddVectoredExceptionHandler(1, XS_CrashVectored);
 #endif
+	g_XS_AppDir = xrtPathAppDir();
 #if !defined(_WIN32) && !defined(_WIN64)
 	/* Linux sendfile 没有 MSG_NOSIGNAL；对端 RST 必须作为连接发送失败返回，
 	 * 不能让默认 SIGPIPE 终止整个服务器进程。 */

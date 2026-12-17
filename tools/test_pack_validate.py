@@ -243,6 +243,35 @@ class Archive:
                          zlib.crc32(trailer_crc_buf) & 0xFFFFFFFF)
 
 
+def check_deep_executable(exe: Path, base: Path) -> None:
+    # A relative launch can succeed even when readlink of the full path fails.
+    if not sys.platform.startswith('linux'):
+        return
+    site = base/'deep-site'
+    site.mkdir()
+    (site/'xs.json').write_text('{', encoding='utf8')
+    saved = Path.cwd()
+    try:
+        os.chdir(base)
+        for _ in range(22):
+            name = 'xs-' + 'a'*192
+            os.mkdir(name)
+            os.chdir(name)
+        shutil.copy2(exe, 'xs')
+        r = subprocess.run(['./xs', 'pack', str(site), '-o', 'embedded'],
+                           capture_output=True, timeout=15)
+        check('deep executable packs its own image', r.returncode == 0, str(r.stdout))
+        if r.returncode:
+            return
+        shutil.copymode(exe, 'embedded')
+        r = subprocess.run(['./embedded'], capture_output=True, timeout=10)
+        check('deep executable reads the embedded configuration',
+              r.returncode != 0 and b'config load failed (from app pack)' in r.stdout,
+              str(r.stdout))
+    finally:
+        os.chdir(saved)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", default="release/xs.exe")
@@ -266,6 +295,7 @@ def main() -> int:
               by_path.get("wwwroot/a.txt", {}).get("method") == 0,
               str(by_path))
         check_unicode_paths(exe, tmp_path)
+        check_deep_executable(exe.resolve(), tmp_path.resolve())
         check_lzma_trailing_data(exe, tmp_path)
 
         # ---- 正向:校验不误伤合法归档 ----
