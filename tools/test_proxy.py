@@ -37,6 +37,13 @@ class Backend(http.server.BaseHTTPRequestHandler):
         if self.path == '/wait':
             self.server.entered.set()
             self.server.release.wait(3)
+        if self.path == '/login':
+            self.send_response(302)
+            self.send_header('Location', f'http://127.0.0.1:{self.server.server_port}/profile?q=1')
+            self.send_header('Set-Cookie', 'sid=123; Domain=internal.test; Path=/; HttpOnly')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
         if self.path == '/events':
             self.wfile.write(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n'
                              b'Content-Type: text/event-stream\r\n\r\n9\r\ndata: 1\n\n\r\n')
@@ -251,6 +258,17 @@ class Proxy(unittest.TestCase):
         self.group.update(tls_name='wrong.example')
         with self.running():
             self.assertEqual(self.get('/')[0].status, 502)
+
+    def test_rewrite(self):
+        self.route.update(strip_prefix=True, rewrite_location=True, cookie_path=True,
+                          cookie_domain='internal.test')
+        with self.running():
+            r, _ = self.get('/api/login', host='www.test')
+            self.assertEqual(r.status, 302)
+            self.assertEqual(r.headers['Location'], '/api/profile?q=1')
+            self.assertEqual(r.headers['Set-Cookie'], 'sid=123; Path=/api/; HttpOnly')
+            self.assertEqual(json.loads(self.get('/api?x=2', host='www.test')[1])[0], '/?x=2')
+            self.assertEqual(json.loads(self.get('/api/a?x=2', host='www.test')[1])[0], '/a?x=2')
 
     def test_streaming(self):
         self.full.update(stream_request=True, body_limit=3000000)

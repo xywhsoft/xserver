@@ -24,10 +24,48 @@ static bool XS_PLine(xstrbuf* buf, xstrview name, xstrview value)
 		XS_PADD(buf,"\r\n");
 }
 
+/* Rewrite only a root-relative path or the selected backend's own origin.
+ * Never turn //other.site or a prefix of a different authority into a redirect. */
+static bool XS_PLocation(xstrbuf* b,xstrview value,XS_PRoute* r,XS_PBackend* e)
+{
+	if ( xrtStrCaseStarts(value,e->url) ) {
+		xstrview tail=xrtStrViewN(value.Data+e->url.Size,value.Size-e->url.Size);
+		if ( tail.Size && tail.Data[0]!='/' && tail.Data[0]!='?' && tail.Data[0]!='#' )
+			return xrtStrBufAppend(b,value);
+		value=tail;
+	} else if ( !value.Size || value.Data[0]!='/' ) return xrtStrBufAppend(b,value);
+	if ( value.Size>1 && value.Data[0]=='/' && (value.Data[1]=='/' || value.Data[1]=='\\') )
+		return xrtStrBufAppend(b,value);
+	return (!r->strip || xrtStrBufAppend(b,r->path)) &&
+		((value.Size && value.Data[0]=='/') || XS_PADD(b,"/")) && xrtStrBufAppend(b,value);
+}
+
+/* Scope backend cookies to this mount and optionally drop a matching
+ * Domain attribute to turn it into a host-only cookie. */
+static bool XS_PCookie(xstrbuf* b,xstrview value,XS_PRoute* r)
+{
+	xstrsplit parts;
+	xstrview part;
+	if ( !xrtStrSplitInit(&parts,value,XRT_STR_LITERAL(";")) ||
+	     !xrtStrSplitNext(&parts,&part) || !xrtStrBufAppend(b,part) ) return false;
+	while ( xrtStrSplitNext(&parts,&part) ) {
+		xstrview attr=xrtStrTrim(part);
+		if ( r->cookieDomain.Size && xrtStrCaseStarts(attr,XRT_STR_LITERAL("Domain=")) &&
+		     xrtHttpTokenEqual(xrtStrViewN(attr.Data+7,attr.Size-7),r->cookieDomain) ) continue;
+		if ( !XS_PADD(b,";") ) return false;
+		if ( r->cookiePath && xrtStrCaseStarts(attr,XRT_STR_LITERAL("Path=/")) ) {
+			if ( !XS_PADD(b," Path=") || !xrtStrBufAppend(b,r->path) ||
+			     !xrtStrBufAppend(b,xrtStrViewN(attr.Data+5,attr.Size-5)) ) return false;
+		} else if ( !xrtStrBufAppend(b,part) ) return false;
+	}
+	return true;
+}
+
 /* Connection options name additional hop-by-hop fields. Check all copies
  * before forwarding anything. Framing and authority cannot be nominated. */
-static bool XS_PFields(xstrbuf* buf, const xhttp1head* h, bool request)
+static bool XS_PFields(xstrbuf* buf, const xhttp1head* h, XS_PRoute* route, XS_PBackend* peer)
 {
+	bool request=!peer;
 	xstrview remove[64];
 	unsigned count=0;
 	for ( size_t i=0;i<h->FieldCount;++i ) {
@@ -55,7 +93,13 @@ static bool XS_PFields(xstrbuf* buf, const xhttp1head* h, bool request)
 		unsigned j=0;
 		while ( j<count && !xrtHttpTokenEqual(n,remove[j]) ) ++j;
 		if ( j<count ) continue;
-		if ( !XS_PLine(buf,n,f.Value) ) return false;
+		if ( !request && route->location && XS_PEqual(n,"Location") ) {
+			if ( !XS_PADD(buf,"Location: ") || !XS_PLocation(buf,f.Value,route,peer) ||
+			     !XS_PADD(buf,"\r\n") ) return false;
+		} else if ( !request && (route->cookiePath || route->cookieDomain.Size) && XS_PEqual(n,"Set-Cookie") ) {
+			if ( !XS_PADD(buf,"Set-Cookie: ") || !XS_PCookie(buf,f.Value,route) ||
+			     !XS_PADD(buf,"\r\n") ) return false;
+		} else if ( !XS_PLine(buf,n,f.Value) ) return false;
 	}
 	return true;
 }
@@ -74,8 +118,11 @@ static bool XS_PRequestHead(XS_HttpRecord* r, xstrbuf* b)
 	xhttp1head* h=&r->tHead;
 	xnetaddr remote;
 	if ( !xrtNetStreamRemote(XS_HttpTransport(&r->tReg),&remote) ) return false;
-	if ( !xrtStrBufAppend(b,h->Method) || !XS_PADD(b," ") || !xrtStrBufAppend(b,h->Target) ||
-	     !XS_PADD(b," HTTP/1.1\r\n") || !XS_PFields(b,h,true) ||
+	size_t skip=r->route->strip?r->route->path.Size:0;
+	xstrview target=xrtStrViewN(h->Target.Data+skip,h->Target.Size-skip);
+	if ( !xrtStrBufAppend(b,h->Method) || !XS_PADD(b," ") ||
+	     ((!target.Size || target.Data[0]!='/') && !XS_PADD(b,"/")) || !xrtStrBufAppend(b,target) ||
+	     !XS_PADD(b," HTTP/1.1\r\n") || !XS_PFields(b,h,r->route,NULL) ||
 	     !XS_PFraming(b,h,r->tPlan) ) return false;
 	str ip=xrtNetAddrString(&remote);
 	bool ok=ip && xrtStrBufAppendFormat(b,"X-Forwarded-For: %s\r\nX-Forwarded-Proto: %s\r\n\r\n",
@@ -84,10 +131,11 @@ static bool XS_PRequestHead(XS_HttpRecord* r, xstrbuf* b)
 	return ok;
 }
 
-static bool XS_PResponseHead(xstrbuf* b, xhttp1head* h, xhttp1bodyplan plan, bool close)
+static bool XS_PResponseHead(xstrbuf* b, xhttp1head* h, xhttp1bodyplan plan, bool close,
+	XS_PRoute* route,XS_PBackend* peer)
 {
 	return xrtStrBufAppendFormat(b,"HTTP/1.1 %u ",(unsigned)h->Status) &&
-		xrtStrBufAppend(b,h->Reason) && XS_PADD(b,"\r\n") && XS_PFields(b,h,false) &&
+		xrtStrBufAppend(b,h->Reason) && XS_PADD(b,"\r\n") && XS_PFields(b,h,route,peer) &&
 		XS_PFraming(b,h,plan) && (!close || XS_PADD(b,"Connection: close\r\n")) && XS_PADD(b,"\r\n");
 }
 

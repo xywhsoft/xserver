@@ -289,7 +289,7 @@ static int XS_PReadHead(XS_PTx* t)
 	t->closeBackend=(h.Flags&XHTTP1_CONNECTION_CLOSE) || t->plan.Mode==XHTTP1_BODY_CLOSE ||
 		h.Version==XHTTP_VERSION_1_0 || !t->sent;
 	if ( !t->sent ) t->closeClient=true;
-	if ( !XS_PResponseHead(&t->response.bytes,&h,t->plan,t->closeClient) ||
+	if ( !XS_PResponseHead(&t->response.bytes,&h,t->plan,t->closeClient,t->client->route,&p->group->endpoint) ||
 	     !xrtHttp1BodyInit(&t->reader,&t->plan,t->trailers,XS_HTTP_MAX_TRAILERS,NULL) ) return -1;
 	t->responseDone=xrtHttp1BodyDone(&t->reader) || t->plan.Mode==XHTTP1_BODY_NONE;
 	return XS_PConsume(p->wire,h.Bytes) ? 1 : -1;

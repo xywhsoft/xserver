@@ -80,7 +80,8 @@ typedef struct XS_PGroup {
 
 typedef struct XS_PRoute {
 	xstrview path;
-	bool exact, stream;
+	bool exact, stream, strip, location, cookiePath;
+	xstrview cookieDomain;
 	uint32 bodyLimit;
 	XS_PGroup* group;
 } XS_PRoute;
@@ -252,7 +253,7 @@ static bool XS_PSiteBuild(XS_PConfig* cfg, XS_PSite* site, xvalue* routes)
 	for ( unsigned i=0;i<site->count;i++ ) {
 		XS_PRoute* r=&site->routes[i];
 		xvalue* v=xrtValueArrayGet(routes,i);
-		if ( !XS_PKeys(v,"upstream prefix exact stream_request body_limit") ||
+		if ( !XS_PKeys(v,"upstream prefix exact stream_request body_limit strip_prefix rewrite_location cookie_path cookie_domain") ||
 		     !XS_PBool(v,"stream_request",&r->stream) ||
 		     (XS_PGet(v,"body_limit") && (!r->stream || !XS_PNumber(v,"body_limit",&r->bodyLimit,0,1,INT_MAX))) ) return false;
 		xvalue *prefix=XS_PGet(v,"prefix"), *exact=XS_PGet(v,"exact");
@@ -260,6 +261,12 @@ static bool XS_PSiteBuild(XS_PConfig* cfg, XS_PSite* site, xvalue* routes)
 		if ( !!prefix==!!exact || !XS_PText(prefix?prefix:exact,&r->path,2048) ||
 		     !XS_PPath(r->path,true) || !XS_PText(XS_PGet(v,"upstream"),&name,95) ) return false;
 		r->exact=exact!=NULL;
+		if ( !XS_PBool(v,"strip_prefix",&r->strip) || !XS_PBool(v,"rewrite_location",&r->location) ||
+		     !XS_PBool(v,"cookie_path",&r->cookiePath) || (r->cookiePath && !r->strip) ||
+		     (r->strip && (r->exact || r->path.Data[r->path.Size-1]=='/' ||
+		                   memchr(r->path.Data,';',r->path.Size))) ) return false;
+		if ( XS_PGet(v,"cookie_domain") && (!XS_PText(XS_PGet(v,"cookie_domain"),&r->cookieDomain,253) ||
+		     !xrtHttpTokenValid(r->cookieDomain)) ) return false;
 		if ( !r->exact && r->path.Size==1 ) site->exclusive=true;
 		for ( unsigned j=0;j<i;j++ )
 			if ( r->exact==site->routes[j].exact && xrtStrEqual(r->path,site->routes[j].path) ) return false;
