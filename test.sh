@@ -108,6 +108,7 @@ python3 tools/lifecycle_reload_test.py --exe release/xs
 python3 tools/reload_matrix_test.py --exe release/xs
 python3 tools/test_site_vfs.py --exe release/xs
 python3 tools/test_packed_reload.py --exe release/xs
+python3 tools/test_guard.py --exe release/xs
 python3 tools/test_pack_validate.py --exe release/xs
 
 echo "SMOKE PASS"
