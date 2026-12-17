@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 import gen_tcc_resources as vfs
-from build_provenance import source_digest, write_metadata
+from build_provenance import file_digest, source_digest, write_metadata
 from compiler_paths import linux_tcc_triplet
 from xs_extensions import ROOT, host_header, load_registry, select_extensions
 
@@ -45,13 +45,26 @@ def run(command: list[str], dry_run: bool = False) -> None:
         subprocess.run(command, cwd=ROOT, check=True)
 
 
-def link(cc: str, objects: list[str], options: list[str], output: Path) -> None:
+def link(cc: str, objects: list[str], options: list[str], output: Path,
+         symbols: bool = False) -> None:
     """Keep hundreds of object paths below Windows' process command limit."""
     response = output.parent / "link.rsp"
     response.write_text("\n".join('"' + path.replace("\\", "\\\\")
                                   .replace('"', '\\"') + '"' for path in objects)
                         + "\n", encoding="utf-8", newline="\n")
-    run([cc, "@" + str(response), "-O2", "-s", "-o", str(output), *options])
+    run([cc, "@" + str(response), "-O2", *([] if symbols else ["-s"]), "-o", str(output), *options])
+
+
+def split_symbols(cc: str, output: Path, directory: Path) -> dict:
+    """Archive symbols by stripped executable digest, outside the site/pack inputs."""
+    objcopy = subprocess.check_output([cc, "-print-prog-name=objcopy"], text=True).strip()
+    debug = output.with_name(output.name + ".debug")
+    run([objcopy, "--only-keep-debug", str(output), str(debug)])
+    run([objcopy, "--strip-all", str(output)])
+    archive = directory / "symbols" / file_digest(output) / debug.name
+    publish(debug, archive)
+    print(f"[build] archived {archive}", flush=True)
+    return {"debug_sha256": file_digest(archive)}
 
 
 def publish(source: Path, output: Path) -> None:
@@ -139,6 +152,9 @@ def build(args: argparse.Namespace, selected: dict) -> Path:
         triplet = "<compiler-triplet>" if args.dry_run else linux_tcc_triplet(args.cc)
         flags.append(f'-DCONFIG_TRIPLET="{triplet}"')
     objects: list[str] = []
+    symbols = getattr(args, "debug_symbols", False)
+    if symbols:
+        flags.append("-g1")
 
     def compile_source(source: str, name: str, extra: list[str],
                        lang: str = "c") -> None:
@@ -186,17 +202,19 @@ def build(args: argparse.Namespace, selected: dict) -> Path:
         libraries += shlex.split(args.link_extra)
     if args.dry_run:
         staged = directory / "link-stage" / ("xs" + suffix)
-        run([args.cc, *objects, "-O2", "-s", "-o", str(staged), *libraries], True)
+        strip_flags = [] if symbols else ["-s"]
+        run([args.cc, *objects, "-O2", *strip_flags, "-o", str(staged), *libraries], True)
         if platform == "windows":
             # GUI 子系统变体：同一批 objects 重链为无控制台的 xsw.exe
             staged_gui = directory / "link-stage" / "xsw.exe"
-            run([args.cc, *objects, "-O2", "-s", "-mwindows",
+            run([args.cc, *objects, "-O2", *strip_flags, "-mwindows",
                  "-o", str(staged_gui), *libraries], True)
     else:
         # Even --output=<variant>/xs is protected from a failed linker.
         with tempfile.TemporaryDirectory(prefix="xs-link-", dir=directory) as temp:
             staged = Path(temp) / ("xs" + suffix)
-            link(args.cc, objects, libraries, staged)
+            link(args.cc, objects, libraries, staged, symbols)
+            debug = split_symbols(args.cc, staged, directory) if symbols else {}
             if source_digest(ROOT) != source_hash:
                 raise RuntimeError("build inputs changed while compiling; retry from stable sources")
             publish(staged, linked)
@@ -206,16 +224,17 @@ def build(args: argparse.Namespace, selected: dict) -> Path:
             write_metadata(output, source_hash=source_hash, commit=commit,
                            platform=platform, extensions=list(selected), banner=banner,
                            build_options={"compiler": args.cc, "cflags": getattr(args, "cflag", []),
-                                          "link_extra": args.link_extra or ""})
+                                          "link_extra": args.link_extra or "", **debug})
             if platform == "windows":
                 staged_gui = Path(temp) / "xsw.exe"
-                link(args.cc, objects, ["-mwindows", *libraries], staged_gui)
+                link(args.cc, objects, ["-mwindows", *libraries], staged_gui, symbols)
+                debug = split_symbols(args.cc, staged_gui, directory) if symbols else {}
                 publish(staged_gui, output.with_name("xsw.exe"))
                 write_metadata(output.with_name("xsw.exe"), source_hash=source_hash,
                                commit=commit, platform=platform,
                                extensions=list(selected), banner=banner,
                                build_options={"compiler": args.cc, "cflags": getattr(args, "cflag", []),
-                                              "link_extra": args.link_extra or ""})
+                                              "link_extra": args.link_extra or "", **debug})
                 print(f"[build] built {output.with_name('xsw.exe')}", flush=True)
     print(f"[build] {'would publish' if args.dry_run else 'built'} {output}", flush=True)
     return output
@@ -228,6 +247,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("extensions", nargs="*", metavar="LIB")
     parser.add_argument("--list-extensions", action="store_true", help="list registered libraries")
     parser.add_argument("--dry-run", action="store_true", help="print commands without writing/building")
+    parser.add_argument("--debug-symbols", action="store_true",
+                        help="archive matching host DWARF symbols under the build directory")
     parser.add_argument("--build-dir", type=Path, default=ROOT / ".build",
                         help="artifact root; platform/extension variants are isolated below it")
     parser.add_argument("--output", type=Path, help="output executable (default: release/xs[.exe])")
