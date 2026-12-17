@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import signal
 import ssl
+import struct
 import socket
 import socketserver
 import subprocess
@@ -380,6 +381,63 @@ class Proxy(unittest.TestCase):
         with self.running():
             self.assertIn(self.get('/post', method='POST', body=b'x')[0].status, (502, 504))
             self.assertEqual(self.get('/ok')[0].status, 200)
+
+    def test_client_reset(self):
+        self.group.update(max_connections=1, queue_timeout=1000)
+
+        def reset(path):
+            s = connect(self.front)
+            fmt = 'HH' if os.name == 'nt' else 'ii'
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack(fmt, 1, 0))
+            s.sendall(f'GET {path} HTTP/1.1\r\nHost: api.test\r\n\r\n'.encode())
+            return s
+
+        with self.running():
+            with reset('/wait'):
+                self.assertTrue(self.back.entered.wait(1))
+            # The only slot must be available before the backend is released.
+            self.assertEqual(self.get('/chunks')[1], b'abcde')
+            self.back.release.set()
+            for _ in range(8):
+                with reset('/large') as c, c.makefile('rb') as f:
+                    self.assertIn(b'200', f.readline())
+            self.assertEqual(self.get('/chunks')[1], b'abcde')
+
+    def test_udp_reload(self):
+        from test_guard import SCRIPT
+        self.s['host_default'].update(devfile='app.c', devlang='c')
+        (self.root/'app.c').write_text(SCRIPT, encoding='utf8')
+        with contextlib.ExitStack() as stack:
+            client, a, b = [stack.enter_context(socket.socket(type=socket.SOCK_DGRAM)) for _ in range(3)]
+            for s in (client, a, b):
+                s.bind(('127.0.0.1', 0))
+                s.settimeout(1)
+            p = port(True)
+            opts = {'endpoint': f'udp://127.0.0.1:{a.getsockname()[1]}'}
+            self.cfg['services'].append({'name': 'datagram', 'class': 'udp', 'ip': '127.0.0.1',
+                                         'port': p, 'proxy': opts})
+            with self.running():
+                client.connect(('127.0.0.1', p))
+                client.send(b'old')
+                msg, old = a.recvfrom(1024)
+                self.assertEqual(msg, b'old')
+                opts['endpoint'] = f'udp://127.0.0.1:{b.getsockname()[1]}'
+                self.save()
+                self.assertEqual(self.get('/reload', host='www.test')[1], b'ready')
+                b.settimeout(.05)
+                for _ in range(40):
+                    client.send(b'new')
+                    try:
+                        msg, new = b.recvfrom(1024)
+                        break
+                    except socket.timeout:
+                        pass
+                else:
+                    self.fail('new UDP peer not selected')
+                self.assertEqual(msg, b'new')
+                a.sendto(b'stale', old)
+                b.sendto(b'fresh', new)
+                self.assertEqual(client.recv(1024), b'fresh')
 
     def test_udp_limits(self):
         with socket.socket(type=socket.SOCK_DGRAM) as back, socket.socket(type=socket.SOCK_DGRAM) as a:
