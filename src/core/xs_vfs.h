@@ -77,23 +77,12 @@ int XS_VfsEntryCount(void);
 static const uint8_t XS_VFS_TRAILER_MAGIC[8] = { 'X','S','V','P','A','C','K',0 };
 static const uint8_t XS_VFS_HEADER_MAGIC[8]  = { 'X','S','V','F','H','D','R',0 };
 
-typedef struct XS_VfsTrailer {
-	uint64_t HeaderOffset;
-	uint32_t Crc32;
-	uint32_t Flags;
-} XS_VfsTrailer;
-
 typedef struct XS_VfsHeader {
-	uint16_t Version;
-	uint16_t HeaderSize;
 	uint32_t EntryCount;
 	uint64_t DataOffset;      /* 相对归档头 */
 	uint64_t IndexOffset;     /* 相对归档头 */
 	uint64_t ArchiveSize;
 	uint32_t IndexCrc32;
-	uint32_t Flags;
-	uint64_t Reserved0;
-	uint64_t Reserved1;
 } XS_VfsHeader;
 
 typedef struct XS_VfsEntry {
@@ -157,6 +146,26 @@ static uint32_t XS_VfsRd32(const uint8_t* p)
 static uint64_t XS_VfsRd64(const uint8_t* p)
 {
 	return (uint64_t)XS_VfsRd32(p) | ((uint64_t)XS_VfsRd32(p + 4) << 32);
+}
+
+/* 打包、重打包与启动共享同一份 v1 格式约束。 */
+static uint32_t XS_VfsHeaderCrc(const uint8_t* trailer, const uint8_t* header)
+{
+	return XS_VfsCrc32(XS_VfsCrc32(0, trailer, 16), header, XS_VFS_HEADER_SIZE);
+}
+
+static bool XS_VfsHeaderValid(const uint8_t* trailer, const uint8_t* header)
+{
+	return memcmp(header, XS_VFS_HEADER_MAGIC, 8) == 0 &&
+		XS_VfsRd16(header + 8) == 1 && XS_VfsRd16(header + 10) == XS_VFS_HEADER_SIZE &&
+		XS_VfsRd32(trailer + 20) == 0 && XS_VfsRd32(header + 44) == 0 &&
+		XS_VfsRd64(header + 48) == 0 && XS_VfsRd64(header + 56) == 0 &&
+		XS_VfsHeaderCrc(trailer, header) == XS_VfsRd32(trailer + 16);
+}
+
+static bool XS_VfsCompressedSizeValid(uint32_t compressed, uint64_t original)
+{
+	return compressed > LZMA_PROPS_SIZE && compressed < original;
 }
 
 /* ------------------------------------------------------------------ */
@@ -271,7 +280,7 @@ bool XS_VfsBootstrap(void)
 	if ( g_XS_VfsDisabled ) return false;   /* --no-vfs */
 	uint8_t aTrailer[XS_VFS_TRAILER_SIZE];
 	uint8_t aHeader[XS_VFS_HEADER_SIZE];
-	XS_VfsTrailer tTrailer;
+	uint64_t headerOffset;
 	uint8_t* pIndex = NULL;
 	uint64_t uSelfSize = 0;
 	size_t iPos;
@@ -290,23 +299,12 @@ bool XS_VfsBootstrap(void)
 	/* 尾标：magic + CRC（尾标前 16B ‖ 归档头 64B） */
 	if ( memcmp(aTrailer, XS_VFS_TRAILER_MAGIC, 8) != 0 ) goto fail;
 	g_XS_VfsInvalid = true; /* A recognized trailer must never silently downgrade. */
-	tTrailer.HeaderOffset = XS_VfsRd64(aTrailer + 8);
-	tTrailer.Crc32 = XS_VfsRd32(aTrailer + 16);
-	if ( tTrailer.HeaderOffset == 0 || !XS_U64Range(tTrailer.HeaderOffset,
+	headerOffset = XS_VfsRd64(aTrailer + 8);
+	if ( headerOffset == 0 || !XS_U64Range(headerOffset,
 	     XS_VFS_HEADER_SIZE + XS_VFS_TRAILER_SIZE, uSelfSize) )
 		goto fail;
-	if ( !XS_VfsReadAt(tTrailer.HeaderOffset, aHeader, sizeof(aHeader)) ) goto fail;
-	{
-		uint8_t aCrcBuf[16 + XS_VFS_HEADER_SIZE];
-		memcpy(aCrcBuf, aTrailer, 16);
-		memcpy(aCrcBuf + 16, aHeader, XS_VFS_HEADER_SIZE);
-		if ( XS_VfsCrc32(0, aCrcBuf, sizeof(aCrcBuf)) != tTrailer.Crc32 ) goto fail;
-	}
-
-	/* 归档头 */
-	if ( memcmp(aHeader, XS_VFS_HEADER_MAGIC, 8) != 0 ) goto fail;
-	g_XS_Vfs.Header.Version = XS_VfsRd16(aHeader + 8);
-	if ( g_XS_Vfs.Header.Version != 1 ) goto fail;
+	if ( !XS_VfsReadAt(headerOffset, aHeader, sizeof(aHeader)) ) goto fail;
+	if ( !XS_VfsHeaderValid(aTrailer, aHeader) ) goto fail;
 	g_XS_Vfs.Header.EntryCount = XS_VfsRd32(aHeader + 12);
 	g_XS_Vfs.Header.DataOffset = XS_VfsRd64(aHeader + 16);
 	g_XS_Vfs.Header.IndexOffset = XS_VfsRd64(aHeader + 24);
@@ -314,13 +312,13 @@ bool XS_VfsBootstrap(void)
 	g_XS_Vfs.Header.IndexCrc32 = XS_VfsRd32(aHeader + 40);
 	if ( g_XS_Vfs.Header.EntryCount == 0 ||
 	     g_XS_Vfs.Header.EntryCount > XS_VFS_MAX_ENTRIES ) goto fail;
-	if ( g_XS_Vfs.Header.ArchiveSize != uSelfSize - tTrailer.HeaderOffset ) goto fail;
+	if ( g_XS_Vfs.Header.ArchiveSize != uSelfSize - headerOffset ) goto fail;
 	if ( g_XS_Vfs.Header.ArchiveSize < XS_VFS_HEADER_SIZE + XS_VFS_TRAILER_SIZE ||
 	     g_XS_Vfs.Header.DataOffset < XS_VFS_HEADER_SIZE ||
 	     g_XS_Vfs.Header.IndexOffset <= g_XS_Vfs.Header.DataOffset ||
 	     g_XS_Vfs.Header.IndexOffset >= g_XS_Vfs.Header.ArchiveSize - XS_VFS_TRAILER_SIZE ) goto fail;
 
-	g_XS_Vfs.uArchiveStart = tTrailer.HeaderOffset;
+	g_XS_Vfs.uArchiveStart = headerOffset;
 
 	/* 索引区 = [IndexOffset, ArchiveSize - TRAILER) */
 	{
@@ -355,14 +353,14 @@ bool XS_VfsBootstrap(void)
 			iPos += uPathLen;
 			pE->Method = pIndex[iPos];
 			if ( pE->Method > 1 ) goto fail;                /* 仅 0=STORE 1=LZMA */
-			iPos += 1;
-			iPos += 1;                                       /* flags */
+			if ( pIndex[iPos + 1] != 0 ) goto fail;           /* v1 flags */
+			iPos += 2;
 			pE->DataOffset = XS_VfsRd64(pIndex + iPos); iPos += 8;
 			pE->CompSize = XS_VfsRd32(pIndex + iPos); iPos += 4;
 			pE->OrigSize = XS_VfsRd64(pIndex + iPos); iPos += 8;
 			pE->OrigCrc32 = XS_VfsRd32(pIndex + iPos); iPos += 4;
 			if ( pE->OrigSize > XS_VFS_MAX_ENTRY_ORIG_SIZE ) goto fail;
-			if ( pE->Method == 1 && (pE->CompSize <= LZMA_PROPS_SIZE || pE->CompSize >= pE->OrigSize) ) goto fail;
+			if ( pE->Method == 1 && !XS_VfsCompressedSizeValid(pE->CompSize, pE->OrigSize) ) goto fail;
 			if ( pE->Method == 0 && pE->CompSize != (uint32_t)pE->OrigSize ) goto fail;
 			if ( pE->DataOffset < g_XS_Vfs.Header.DataOffset ||
 			     !XS_U64Range(pE->DataOffset, pE->CompSize, g_XS_Vfs.Header.IndexOffset) )
@@ -501,8 +499,7 @@ static unsigned char* XS_VfsLoadEntry(XS_VfsEntry* pE)
 	unsigned char* pComp;
 	unsigned char* pOut;
 	/* XS pack stores entries unless compression reduces their size. */
-	if ( pE->Method == 1 && (pE->CompSize <= LZMA_PROPS_SIZE ||
-	     pE->CompSize >= pE->OrigSize) ) return NULL;
+	if ( pE->Method == 1 && !XS_VfsCompressedSizeValid(pE->CompSize, pE->OrigSize) ) return NULL;
 	/* 读压缩区间 */
 	/* 空 STORE 条目也必须返回有效视图，不能与“未命中/读取失败”混淆。 */
 	pComp = (unsigned char*)xrtMalloc(pE->CompSize > 0 ? pE->CompSize : 1);

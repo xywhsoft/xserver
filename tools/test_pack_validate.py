@@ -215,6 +215,8 @@ class Archive:
         base = self.index_abs + e["pos"] + e["nrel"]
         if "method" in kw:
             self.data[base] = kw["method"]
+        if "flags" in kw:
+            self.data[base + 1] = kw["flags"]
         if "doff" in kw:
             struct.pack_into("<Q", self.data, base + 2, kw["doff"])
         if "csize" in kw:
@@ -351,6 +353,21 @@ def main() -> int:
                   lambda a: a.patch_entry(a.entries()[0], method=1, csize=0, osize=1),
                   'compressed entry invalid')
 
+        malicious('header-size', lambda a: struct.pack_into('<H', a.data, a.header_off+10, 48),
+                  'archive header invalid', boot=True)
+        malicious('header-flags', lambda a: struct.pack_into('<I', a.data, a.header_off+44, 1),
+                  'archive header invalid', boot=True)
+        malicious('trailer-flags', lambda a: struct.pack_into('<I', a.data, len(a.data)-4, 1),
+                  'archive header invalid', boot=True)
+        malicious('entry-flags', lambda a: a.patch_entry(a.entries()[0], flags=1),
+                  'entry flags invalid', boot=True)
+        malicious('lzma-props-only',
+                  lambda a: a.patch_entry(a.entries()[0], method=1, csize=5, osize=12),
+                  'compressed entry invalid', boot=True)
+        malicious('lzma-not-smaller',
+                  lambda a: a.patch_entry(a.entries()[0], method=1, csize=8, osize=8),
+                  'compressed entry invalid', boot=True)
+
         broken_boot = tmp_path/'invalid-boot.exe'
         corrupt = bytearray(packed.read_bytes())
         struct.pack_into('<Q', corrupt, len(corrupt)-16, (1 << 64)-8)
@@ -365,6 +382,19 @@ def main() -> int:
         # before an output stream has been opened.
         preserved = tmp_path / 'preserved.exe'
         preserved.write_bytes(b'previous valid output')
+        # Recognized but corrupt self archives must never become the next base.
+        for name in ['offset', 'checksum']:
+            broken = bytearray(packed.read_bytes())
+            if name == 'offset':
+                struct.pack_into('<Q', broken, len(broken)-16, (1 << 64)-8)
+            else:
+                broken[-8] ^= 1
+            broken_boot.write_bytes(broken)
+            r = run_xs(broken_boot, 'pack', str(site), '-o', str(preserved))
+            check(f'repack rejects bad {name}', r.returncode != 0 and 'archive' in r.stdout,
+                  r.stdout + r.stderr)
+            check(f'repack preserves output on bad {name}',
+                  preserved.read_bytes() == b'previous valid output')
         broken_site = tmp_path / 'broken-site'
         broken_site.mkdir()
         (broken_site/'xs.json').write_text('{}', encoding='utf-8')

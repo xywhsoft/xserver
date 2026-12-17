@@ -53,28 +53,6 @@ static char* XS_PackStrDup(const char* s)
 	return p;
 }
 
-static uint32_t s_XS_PackCrcTable[256];
-static int s_XS_PackCrcReady = 0;
-
-static uint32_t XS_PackCrc32(uint32_t uCrc, const void* pData, size_t iSize)
-{
-	const uint8_t* p = (const uint8_t*)pData;
-
-	if ( !s_XS_PackCrcReady ) {
-		for ( uint32_t i = 0; i < 256; i++ ) {
-			uint32_t e = i;
-			for ( int j = 0; j < 8; j++ )
-				e = (e & 1) ? (0xEDB88320u ^ (e >> 1)) : (e >> 1);
-			s_XS_PackCrcTable[i] = e;
-		}
-		s_XS_PackCrcReady = 1;
-	}
-	uCrc = ~uCrc;
-	while ( iSize-- > 0 )
-		uCrc = s_XS_PackCrcTable[(uCrc ^ *p++) & 0xFF] ^ (uCrc >> 8);
-	return ~uCrc;
-}
-
 static void XS_PackWr16(uint8_t* p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 static void XS_PackWr32(uint8_t* p, uint32_t v)
 {
@@ -86,19 +64,6 @@ static void XS_PackWr64(uint8_t* p, uint64_t v)
 	XS_PackWr32(p, (uint32_t)v);
 	XS_PackWr32(p + 4, (uint32_t)(v >> 32));
 }
-static uint16_t XS_PackRd16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
-static uint32_t XS_PackRd32(const uint8_t* p)
-{
-	return (uint32_t)p[0] | ((uint32_t)p[1] << 8)
-		| ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-static uint64_t XS_PackRd64(const uint8_t* p)
-{
-	return (uint64_t)XS_PackRd32(p) | ((uint64_t)XS_PackRd32(p + 4) << 32);
-}
-
-static const uint8_t XS_PACK_TRAILER_MAGIC[8] = { 'X','S','V','P','A','C','K',0 };
-static const uint8_t XS_PACK_HEADER_MAGIC[8]  = { 'X','S','V','F','H','D','R',0 };
 
 /* LZMA 分配器（工具模式用 libc，不占 xrt 池） */
 static void* XS_PackLzmaAlloc(ISzAllocPtr pAlloc, size_t size)
@@ -439,29 +404,27 @@ static bool XS_PackParse(const char* sExe, bool bRequireArchive,
 	if ( pOut->iWholeSize < XS_VFS_TRAILER_SIZE + XS_VFS_HEADER_SIZE ) goto nopack;
 	memcpy(aTrailer, pOut->pWhole + pOut->iWholeSize - XS_VFS_TRAILER_SIZE,
 	       sizeof(aTrailer));
-	if ( memcmp(aTrailer, XS_PACK_TRAILER_MAGIC, 8) != 0 ) goto nopack;
+	if ( memcmp(aTrailer, XS_VFS_TRAILER_MAGIC, 8) != 0 ) goto nopack;
 	/* 归档头在尾标指向的归档起点（[base][头][数据][索引][尾标]） */
-	uHeaderOff = XS_PackRd64(aTrailer + 8);
+	/* 尾标已识别。损坏的旧包不能作为裸基底再次追加，也不能覆盖目标。 */
+	uHeaderOff = XS_VfsRd64(aTrailer + 8);
 	if ( uHeaderOff == 0 || !XS_U64Range(uHeaderOff,
-	     XS_VFS_HEADER_SIZE + XS_VFS_TRAILER_SIZE, pOut->iWholeSize) ) goto nopack;
+	     XS_VFS_HEADER_SIZE + XS_VFS_TRAILER_SIZE, pOut->iWholeSize) ) {
+		snprintf(sErr, iErrCap, "archive header offset invalid");
+		goto malformed;
+	}
 	memcpy(aHeader, pOut->pWhole + uHeaderOff, sizeof(aHeader));
-	{
-		uint8_t aBuf[16 + XS_VFS_HEADER_SIZE];
-		memcpy(aBuf, aTrailer, 16);
-		memcpy(aBuf + 16, aHeader, XS_VFS_HEADER_SIZE);
-		if ( memcmp(aHeader, XS_PACK_HEADER_MAGIC, 8) != 0 ||
-		     XS_PackRd16(aHeader + 8) != 1 ||
-		     XS_PackCrc32(0, aBuf, sizeof(aBuf)) != XS_PackRd32(aTrailer + 16) )
-			goto nopack;                                        /* 损坏当无包 */
+	if ( !XS_VfsHeaderValid(aTrailer, aHeader) ) {
+		snprintf(sErr, iErrCap, "archive header invalid");
+		goto malformed;
 	}
 	pOut->uArchiveStart = uHeaderOff;
-	pOut->nCount = XS_PackRd32(aHeader + 12);
+	pOut->nCount = XS_VfsRd32(aHeader + 12);
 	{
-		uint64_t uArchiveSize = XS_PackRd64(aHeader + 32);
-		uIndexOff = XS_PackRd64(aHeader + 24);
-		uDataOff = XS_PackRd64(aHeader + 16);
-		if ( pOut->uArchiveStart != uHeaderOff ||
-		     uArchiveSize != (uint64_t)pOut->iWholeSize - uHeaderOff ) {
+		uint64_t uArchiveSize = XS_VfsRd64(aHeader + 32);
+		uIndexOff = XS_VfsRd64(aHeader + 24);
+		uDataOff = XS_VfsRd64(aHeader + 16);
+		if ( uArchiveSize != (uint64_t)pOut->iWholeSize - uHeaderOff ) {
 			snprintf(sErr, iErrCap, "archive size mismatch (corrupt?)");
 			XS_PackParsedUnit(pOut);
 			return false;
@@ -485,8 +448,8 @@ static bool XS_PackParse(const char* sExe, bool bRequireArchive,
 		return false;
 	}
 	pIndex = pOut->pWhole + uHeaderOff + uIndexOff;
-	uIndexCrc = XS_PackRd32(aHeader + 40);
-	if ( XS_PackCrc32(0, pIndex, (size_t)uIndexLen) != uIndexCrc ) {
+	uIndexCrc = XS_VfsRd32(aHeader + 40);
+	if ( XS_VfsCrc32(0, pIndex, (size_t)uIndexLen) != uIndexCrc ) {
 		snprintf(sErr, iErrCap, "index CRC mismatch");
 		XS_PackParsedUnit(pOut);
 		return false;
@@ -506,7 +469,7 @@ static bool XS_PackParse(const char* sExe, bool bRequireArchive,
 				snprintf(sErr, iErrCap, "index malformed");
 				goto malformed;
 			}
-			nRel = XS_PackRd16(pIndex + iPos);
+			nRel = XS_VfsRd16(pIndex + iPos);
 			iPos += 2;
 			if ( nRel == 0 || iPos + nRel + 26 > uIndexLen ) {
 				snprintf(sErr, iErrCap, "index malformed");
@@ -526,11 +489,15 @@ static bool XS_PackParse(const char* sExe, bool bRequireArchive,
 			}
 			iPos += nRel;
 			pOut->pEntries[i].Method = pIndex[iPos];
+			if ( pIndex[iPos + 1] != 0 ) {
+				snprintf(sErr, iErrCap, "entry flags invalid");
+				goto malformed;
+			}
 			iPos += 2;                                           /* method + flags */
-			pOut->pEntries[i].DataOffset = XS_PackRd64(pIndex + iPos); iPos += 8;
-			pOut->pEntries[i].CompSize = XS_PackRd32(pIndex + iPos); iPos += 4;
-			pOut->pEntries[i].OrigSize = XS_PackRd64(pIndex + iPos); iPos += 8;
-			pOut->pEntries[i].OrigCrc32 = XS_PackRd32(pIndex + iPos); iPos += 4;
+			pOut->pEntries[i].DataOffset = XS_VfsRd64(pIndex + iPos); iPos += 8;
+			pOut->pEntries[i].CompSize = XS_VfsRd32(pIndex + iPos); iPos += 4;
+			pOut->pEntries[i].OrigSize = XS_VfsRd64(pIndex + iPos); iPos += 8;
+			pOut->pEntries[i].OrigCrc32 = XS_VfsRd32(pIndex + iPos); iPos += 4;
 			/* 条目级校验与运行时装载器一致：方法号、原始大小上限、
 			 * STORE 大小一致、数据须落在数据区内——CRC32 可被构造者
 			 * 重算，不构成对抗边界，越界读/写必须在解析期拒绝 */
@@ -540,7 +507,7 @@ static bool XS_PackParse(const char* sExe, bool bRequireArchive,
 				goto malformed;
 			}
 			if ( pOut->pEntries[i].Method == 1 &&
-			     (pOut->pEntries[i].CompSize < LZMA_PROPS_SIZE || pOut->pEntries[i].OrigSize == 0) ) {
+			     !XS_VfsCompressedSizeValid(pOut->pEntries[i].CompSize, pOut->pEntries[i].OrigSize) ) {
 				snprintf(sErr, iErrCap, "compressed entry invalid: %s", pOut->pEntries[i].sPath);
 				goto malformed;
 			}
@@ -727,7 +694,7 @@ static int XS_PackDoPack(const char* sSiteDir, const char* sOut)
 			goto done;
 		}
 		uCacheBytes += iOrig;
-		uCrc = XS_PackCrc32(0, pOrig, iOrig);
+		uCrc = XS_VfsCrc32(0, pOrig, iOrig);
 		if ( iOrig > 64 ) {
 			size_t iC = 0;
 			uint8_t* pTry = XS_PackLzma(pOrig, iOrig, &iC);
@@ -776,7 +743,7 @@ static int XS_PackDoPack(const char* sSiteDir, const char* sOut)
 	printf("\r[pack] %u/%u compressed\n", tList.nCount, tList.nCount);
 
 	{
-		uint32_t uIndexCrc = XS_PackCrc32(0, pIndex, iIndexLen);
+		uint32_t uIndexCrc = XS_VfsCrc32(0, pIndex, iIndexLen);
 		uint64_t uArchiveSize = XS_VFS_HEADER_SIZE + uDataCursor
 			+ iIndexLen + XS_VFS_TRAILER_SIZE;
 		uint64_t uHeaderAbs = tBase.uArchiveStart;
@@ -793,7 +760,7 @@ static int XS_PackDoPack(const char* sSiteDir, const char* sOut)
 			goto done;
 		}
 		/* 归档头 */
-		memcpy(aHeader, XS_PACK_HEADER_MAGIC, 8);
+		memcpy(aHeader, XS_VFS_HEADER_MAGIC, 8);
 		XS_PackWr16(aHeader + 8, 1);
 		XS_PackWr16(aHeader + 10, XS_VFS_HEADER_SIZE);
 		XS_PackWr32(aHeader + 12, tList.nCount);
@@ -826,14 +793,9 @@ static int XS_PackDoPack(const char* sSiteDir, const char* sOut)
 			printf("[pack] write index failed\n");
 			goto done;
 		}
-		memcpy(aTrailer, XS_PACK_TRAILER_MAGIC, 8);
+		memcpy(aTrailer, XS_VFS_TRAILER_MAGIC, 8);
 		XS_PackWr64(aTrailer + 8, uHeaderAbs);
-		{
-			uint8_t aBuf[16 + XS_VFS_HEADER_SIZE];
-			memcpy(aBuf, aTrailer, 16);
-			memcpy(aBuf + 16, aHeader, XS_VFS_HEADER_SIZE);
-			XS_PackWr32(aTrailer + 16, XS_PackCrc32(0, aBuf, sizeof(aBuf)));
-		}
+		XS_PackWr32(aTrailer + 16, XS_VfsHeaderCrc(aTrailer, aHeader));
 		XS_PackWr32(aTrailer + 20, 0);
 		if ( !XS_PackWriteFile(fOut, aTrailer, sizeof(aTrailer)) ) {
 			printf("[pack] write trailer failed\n");
@@ -941,7 +903,7 @@ static int XS_PackDoExtract(const char* sExe, const char* sDir)
 				t.pEntries[i].OrigSize);
 		}
 		if ( pOutBuf == NULL ||
-		     XS_PackCrc32(0, pOutBuf, (size_t)t.pEntries[i].OrigSize)
+		     XS_VfsCrc32(0, pOutBuf, (size_t)t.pEntries[i].OrigSize)
 		       != t.pEntries[i].OrigCrc32 ) {
 			printf("[pack] decode/CRC failed: %s\n", t.pEntries[i].sPath);
 			free(pOutBuf);
