@@ -286,6 +286,8 @@ static void XS_SignalProc(int iSignal)
 	XS_RequestStop();
 }
 
+#include "src/guard/supervisor.h"
+
 static void XS_Usage(void)
 {
 	printf("xs - xrt deployment host\n");
@@ -350,9 +352,14 @@ int main(int argc, char** argv)
 	int i;
 
 	setvbuf(stdout, NULL, _IONBF, 0);
+	if ( !XS_GAttach() ) {
+		fprintf(stderr,"[guard] private channel handshake failed\n");
+		return 1;
+	}
 #if defined(_WIN32) || defined(_WIN64)
+	if ( g_GuardBus && g_GuardBus->dumpHandle ) return XS_GDumpHelper(g_GuardBus);
 	/* vectored(1=最先)：抢在 CRT 的 SEH→信号翻译之前抓致命异常写 dump（启动期即生效） */
-	AddVectoredExceptionHandler(1, XS_CrashVectored);
+	PVOID crashHandler=AddVectoredExceptionHandler(1, XS_CrashVectored);
 #endif
 #if !defined(_WIN32) && !defined(_WIN64)
 	/* Linux sendfile 没有 MSG_NOSIGNAL；对端 RST 必须作为连接发送失败返回，
@@ -480,6 +487,41 @@ int main(int argc, char** argv)
 	}
 	if ( tApp.ServerCount == 0 ) {
 		printf("[xs] warning: no services configured\n");
+	}
+	if ( tApp.Guard || g_GuardBus ) {
+		str abs=xrtPathAbs(sConfigPath);
+		str base=abs ? xrtPathParent(abs) : NULL;
+		unsigned char digest[32];
+		bool valid=base && XS_GParse(&tApp,base);
+		xrtFree(abs);
+		xrtFree(base);
+		if ( !valid || (g_GuardBus && (!g_GuardPlan.enabled || !XS_GPolicyHash(&tApp,digest) ||
+			memcmp(g_GuardBus->policy,digest,sizeof(digest)) || !XS_GDiagnosticsSafe(&tApp))) ) {
+			fprintf(stderr,"[guard] %s\n",tApp.ParseError[0]?tApp.ParseError:
+				"policy changed or diagnostics path unsafe; restart supervisor");
+			goto FreeConfig;
+		}
+		if ( g_GuardPlan.enabled && !g_GuardBus ) {
+			iExit=XS_GRun(&tApp,argc,argv);
+			goto FreeConfig;
+		}
+#ifdef _WIN32
+		if ( g_GuardBus && !g_GuardPlan.crash && crashHandler )
+			RemoveVectoredExceptionHandler(crashHandler);
+#else
+		if ( g_GuardBus && !g_GuardPlan.crash ) {
+			struct rlimit core={0,0};
+			if ( setrlimit(RLIMIT_CORE,&core)!=0 ) {
+				fprintf(stderr,"[guard] failed to disable core files\n");
+				goto FreeConfig;
+			}
+		}
+#ifdef PR_SET_PTRACER
+		if ( g_GuardBus && g_GuardPlan.dump &&
+			prctl(PR_SET_PTRACER,(unsigned long)g_GuardBus->parent,0,0,0)!=0 )
+			fprintf(stderr,"[guard] live stack capture may be unavailable\n");
+#endif
+#endif
 	}
 	XS_ConfigDump(&tApp);
 
