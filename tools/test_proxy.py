@@ -604,6 +604,42 @@ class Proxy(unittest.TestCase):
             self.back.release.set()
             self.assertEqual(r.read(), b'')
 
+    def test_reload_drain(self):
+        from test_guard import SCRIPT
+        self.cfg['engine']['retired_limit'] = 1
+        self.s.update(idle_timeout=0, retire_timeout=800)
+        self.s['host_default'].update(devfile='app.c', devlang='c')
+        (self.root/'app.c').write_text(SCRIPT, encoding='utf8')
+        with backend() as other, self.running():
+            idle = self.client()
+            self.assertEqual(self.get('/ok', idle)[0].status, 200)
+            stream = self.client()
+            stream.request('GET', '/events', headers={'Host': 'api.test'})
+            response = stream.getresponse()
+            self.assertEqual(response.read(9), b'data: 1\n\n')
+            self.group['endpoints'] = [f'http://127.0.0.1:{other.server_port}']
+            self.save()
+            self.assertEqual(self.get('/reload', host='www.test')[1], b'ready')
+            idle.sock.settimeout(2)
+            self.assertEqual(idle.sock.recv(1), b'')
+            with self.assertRaises(http.client.IncompleteRead):
+                response.read()
+            self.back.release.set()
+            for _ in range(100):
+                if b"generation finalized: server 'edge'" in (self.root/'xs.log').read_bytes():
+                    break
+                time.sleep(.02)
+            self.assertEqual(json.loads(self.get('/ok')[1])[-1], other.server_port)
+            self.group['endpoints'] = [f'http://127.0.0.1:{self.back.server_port}']
+            self.save()
+            self.assertEqual(self.get('/reload', host='www.test')[1], b'ready')
+            for _ in range(100):
+                if json.loads(self.get('/ok')[1])[-1] == self.back.server_port:
+                    break
+                time.sleep(.02)
+            else:
+                self.fail((self.root/'xs.log').read_text(errors='replace'))
+
     def test_reload_rollback(self):
         from test_guard import SCRIPT
         self.s['host_default'].update(devfile='app.c', devlang='c')
@@ -638,6 +674,8 @@ class Proxy(unittest.TestCase):
                 self.fail('new backend not selected')
             self.back.release.set()
             self.assertEqual(json.loads(c.getresponse().read())[-1], self.back.server_port)
+            if c.sock is not None:
+                self.assertEqual(c.sock.recv(1), b"")
 
     def test_validation(self):
         self.route['upstream'] = 'missing'

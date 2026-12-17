@@ -22,6 +22,7 @@ typedef struct XS_ConnRecord {
 	xnetstream*		pTcp;		/* 与 pTls 二选一 */
 	xtlsstream*		pTls;
 	xatomic64		tLastActive;	/* 单调毫秒，跨 worker 原子快照 */
+	xatomic32		tProxyIdle;	/* 0 busy, 1 between proxy requests, 2 draining */
 	xatomic32		tApplicationIdle; /* 接管协议由应用负责心跳及空闲期限 */
 } XS_ConnRecord;
 
@@ -29,7 +30,7 @@ typedef struct XS_ConnRegistry {
 	xmutex*			pLock;
 	XS_ConnRecord*		pHead;
 	bool			bClosing;
-	uint64			iIdleMs;
+	uint64			iIdleMs, iRetireMs;
 	uint64			iNextSweep;
 	uint32			iInterval;
 	bool			bScanning;
@@ -55,18 +56,13 @@ static void XS_RegistryInterval(XS_ConnRegistry* p, uint64 ms)
 	if ( !p->iInterval || ms < p->iInterval ) p->iInterval = (uint32)ms;
 }
 
-static uint64 XS_IdleNow(void)
-{
-	double t = xrtTimer();
-	return t > 0 ? (uint64)(t * 1000.0) : 0;
-}
-
 /* 仅在驱动完整装配后登记。锁顺序为管理链 → 单代，网络回调只取单代锁。 */
 static void XS_RegistryWatch(XS_ConnRegistry* pReg,
 	xwsstream* (*procWsRef)(XS_ConnRecord*))
 {
 	pReg->procWsRef = procWsRef;
 	XS_RegistryInterval(pReg, pReg->iIdleMs);
+	XS_RegistryInterval(pReg, pReg->iRetireMs);
 	xrtMutexLock(g_XS_RegistryLock);
 	pReg->ppLink = &g_XS_Registries;
 	pReg->pNext = g_XS_Registries;
@@ -91,6 +87,7 @@ static bool XS_RegistryAdd(XS_ConnRegistry* pReg, XS_ConnRecord* pRecord)
 	if ( !pReg->bClosing ) {
 		xrtAtomic64Init(&pRecord->tLastActive, pReg->iIdleMs ? XS_IdleNow() : 0);
 		xrtAtomic32Init(&pRecord->tApplicationIdle, 0);
+		xrtAtomic32Init(&pRecord->tProxyIdle, 0);
 		pRecord->pRegistry = pReg;
 		pRecord->pNext = pReg->pHead;
 		pRecord->ppLink = &pReg->pHead;
@@ -135,6 +132,17 @@ typedef enum { XS_SWEEP_IDLE, XS_SWEEP_CLOSE, XS_SWEEP_ABORT } XS_SweepMode;
 
 static XS_SweepMode XS_RegistryDue(XS_ConnRegistry* p, XS_ConnRecord* r, uint64 now)
 {
+	XS_ServerGeneration* gen=r->pGeneration;
+	if ( gen && xrtAtomic32Load(&gen->tRetired,XMEMORY_ACQUIRE)==2 ) {
+		uint64 age=now>=gen->iRetiredAt ? now-gen->iRetiredAt : 0;
+		if ( p->iRetireMs && age>=p->iRetireMs )
+			return age-p->iRetireMs>=XS_STREAM_DRAIN_MS ? XS_SWEEP_ABORT : XS_SWEEP_CLOSE;
+		/* Race the next HTTP head only at a completed response boundary. */
+		uint32 expected=1;
+		if ( xrtAtomic32CompareExchange(&r->tProxyIdle,&expected,2,
+		     XMEMORY_ACQ_REL,XMEMORY_ACQUIRE) || expected==2 )
+			return age>=XS_STREAM_DRAIN_MS ? XS_SWEEP_ABORT : XS_SWEEP_CLOSE;
+	}
 	if ( xrtAtomic32Load(&r->tApplicationIdle, XMEMORY_ACQUIRE) ) return XS_SWEEP_IDLE;
 	if ( p->procExpired && p->procExpired(r, now) ) return XS_SWEEP_ABORT;
 	if ( !p->iIdleMs ) return XS_SWEEP_IDLE;

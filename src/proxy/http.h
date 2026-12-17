@@ -470,7 +470,7 @@ static void XS_PFinish(XS_PTx* t)
 {
 	XS_HttpRecord* r=t->client;
 	XS_PGroup* g=t->watch.lane->group;
-	bool close=t->closeClient || t->error || r->bEnd;
+	bool close=t->closeClient || t->error || r->bEnd || XS_GenerationIsRetired(g->gen);
 	r->proxy=NULL;
 	XS_PUnwatch(&t->watch);
 	if ( t->waiting ) xrtAtomic32FetchSub(&g->quota->waiting,1,XMEMORY_RELEASE);
@@ -487,6 +487,7 @@ static void XS_PFinish(XS_PTx* t)
 	xrtStrBufFree(&t->response.bytes);
 	xrtFree(t);
 	if ( r->bClosed ) return;
+	if ( !close ) xrtAtomic32Store(&r->tReg.tProxyIdle,1,XMEMORY_RELEASE);
 	XS_HttpFinishRequestNow(r,close);
 	if ( !close && !r->bClosed ) {
 		if ( XS_HttpAvail(r) && !XS_HttpYield(r) ) XS_HttpDrive(r);

@@ -714,6 +714,8 @@ static bool XS_WsStartEx(
 	XS_ByteBudgetInit(&pRuntime->tMessageBudget, iVal);
 	if ( !XS_CustomReadUIntDefault(pServer->Custom, "idle_timeout", &iVal,
 		XS_IDLE_TIMEOUT_DEFAULT_MS, sErr, iErrCap) ) return false;
+	if ( !XS_CustomReadUInt(pServer->Custom, "retire_timeout", &pRuntime->tRegistry.iRetireMs,
+		sErr, iErrCap) ) return false;
 	pRuntime->tRegistry.iIdleMs = iVal;
 	{
 		if ( pServer->Custom != NULL ) {

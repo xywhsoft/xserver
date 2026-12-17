@@ -44,6 +44,7 @@ struct XS_GenerationTimer {
 struct XS_ServerGeneration {
 	volatile int32		iReferences;	/* 管理引用 1 + 所有异步资源 */
 	uint64			iCookie;	/* 进程内单调唯一；TLS 选择与 Accept 绑定 */
+	uint64			iRetiredAt;	/* published by tRetired == 2 */
 	xatomic32		tRetired;	/* 0 active；1 正在发布终态；2 已完整发布 */
 	xatomic32		tConnections;	/* 仅用于状态/测试；安全性由引用决定 */
 	uint32			iConnectionLimit;
@@ -78,6 +79,12 @@ static XS_GenerationReaper g_XS_GenerationReaper;
 static xatomic64 g_XS_ServerGenerationCookie;
 static xatomic32 g_XS_RetiredGenerations;
 static uint32 g_XS_RetiredLimit = XS_RETIRED_GENERATIONS_LIMIT;
+
+static uint64 XS_IdleNow(void)
+{
+	double t = xrtTimer();
+	return t > 0 ? (uint64)(t * 1000.0) : 0;
+}
 
 static bool XS_GenerationRetirementFits(uint32 iAdditional)
 {
@@ -478,6 +485,7 @@ static void XS_GenerationRetire(
 		xrtMutexUnlock(pGeneration->pTimerLock);
 		return;
 	}
+	pGeneration->iRetiredAt = XS_IdleNow();
 	pGeneration->pDriverRuntime = pDriverRuntime;
 	pGeneration->pConfigOwner = pConfigOwner;
 	pGeneration->bFreeServer = bFreeServer;

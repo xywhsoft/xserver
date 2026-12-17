@@ -1252,6 +1252,13 @@ static void XS_HttpProcess(XS_HttpRecord* pRec)
 		size_t wire = 0;
 		int status = 1;
 		if ( pRec->iPhase == XS_HTTP_HEAD ) {
+			if ( xrtAtomic32Load(&pRec->tReg.tProxyIdle,XMEMORY_ACQUIRE) && XS_HttpAvail(pRec) ) {
+				uint32 phase=xrtAtomic32Exchange(&pRec->tReg.tProxyIdle,0,XMEMORY_ACQ_REL);
+				if ( phase==2 || XS_GenerationIsRetired(pRuntime->pGeneration) ) {
+					XS_HttpFinishRequestNow(pRec,true);
+					return;
+				}
+			}
 			if ( requests == 32 ) {
 				if ( !XS_HttpAvail(pRec) || XS_HttpYield(pRec) ) return;
 				requests = 0;
@@ -1850,6 +1857,8 @@ static bool XS_HttpStartEx(
 	}
 	if ( !XS_CustomReadUIntDefault(pServer->Custom, "idle_timeout", &iVal,
 		XS_IDLE_TIMEOUT_DEFAULT_MS, sErr, iErrCap) ) return false;
+	if ( !XS_CustomReadUInt(pServer->Custom, "retire_timeout", &pRuntime->tRegistry.iRetireMs,
+		sErr, iErrCap) ) return false;
 	pRuntime->tRegistry.iIdleMs = iVal;
 	if ( !XS_CustomReadUInt(pServer->Custom, "header_timeout", &pRuntime->iHeaderMs, sErr, iErrCap) ||
 	     !XS_CustomReadUInt(pServer->Custom, "body_timeout", &pRuntime->iBodyMs, sErr, iErrCap) ||
@@ -1860,6 +1869,7 @@ static bool XS_HttpStartEx(
 		return false;
 	}
 #endif
+	if ( pRuntime->proxy.count ) XS_RegistryInterval(&pRuntime->tRegistry, 1000);
 	XS_RegistryInterval(&pRuntime->tRegistry, pRuntime->iHeaderMs);
 	XS_RegistryInterval(&pRuntime->tRegistry, pRuntime->iBodyMs);
 	XS_RegistryInterval(&pRuntime->tRegistry, pRuntime->iSendMs);

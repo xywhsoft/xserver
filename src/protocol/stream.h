@@ -439,6 +439,8 @@ static bool XS_TcpStartEx(
 	}
 	if ( !XS_CustomReadUIntDefault(pServer->Custom, "idle_timeout", &iIdle,
 		XS_IDLE_TIMEOUT_DEFAULT_MS, sErr, iErrCap) ) return false;
+	if ( !XS_CustomReadUInt(pServer->Custom, "retire_timeout", &pRuntime->tRegistry.iRetireMs,
+		sErr, iErrCap) ) return false;
 	pRuntime->tRegistry.iIdleMs = iIdle;
 
 	if ( pServer->TLS ) {
