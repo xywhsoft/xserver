@@ -50,8 +50,7 @@ struct XS_ServerGeneration {
 	xatomic32		tConnections;	/* 仅用于状态/测试；安全性由引用决定 */
 	uint32			iConnectionLimit;
 	uint64			iStreamBytes;
-	xatomic32		tActivities;	/* 会进入脚本的连接/UDP 回调/lifecycle timer */
-	xatomic32		tQuiesced;	/* 0 未排队，1 reaper 中，2 已通知 */
+	xatomic32		tActivities;	/* 管理活动 1 + 连接/UDP 回调/lifecycle timer */
 	xmutex*			pTimerLock;
 	xnetpost		tCancelTimers;	/* 每代只启动一条取消链 */
 	xatomic32		tPublishState;	/* 0 preparing, 1 published, 2 discarded */
@@ -105,7 +104,6 @@ static void XS_GenerationReaperRun(
 		if ( pGeneration->procQuiesce != NULL ) {
 			pGeneration->procQuiesce(pGeneration);
 		}
-		xrtAtomic32Store(&pGeneration->tQuiesced, 2, XMEMORY_RELEASE);
 		/* quiesce work item 自身的保活引用；若这是最后一个引用，下一项
 		 * 会在当前项已经出队后重新排入 finalizer。 */
 		XS_GenerationRelease(pGeneration);
@@ -273,8 +271,7 @@ static XS_ServerGeneration* XS_GenerationCreate(XS_ServerInfo* pServer)
 	}
 	xrtAtomic32Init(&pGeneration->tRetired, 0);
 	xrtAtomic32Init(&pGeneration->tConnections, 0);
-	xrtAtomic32Init(&pGeneration->tActivities, 0);
-	xrtAtomic32Init(&pGeneration->tQuiesced, 0);
+	xrtAtomic32Init(&pGeneration->tActivities, 1);
 	xrtAtomic32Init(&pGeneration->tPublishState, XS_GENERATION_PREPARING);
 	pGeneration->pServer = pServer;
 	pServer->Generation = pGeneration;
@@ -313,32 +310,17 @@ static bool XS_GenerationIsRetired(const XS_ServerGeneration* pGeneration)
 	       xrtAtomic32Load(&pGeneration->tRetired, XMEMORY_ACQUIRE) != 0;
 }
 
-/* 调用点必须仍持有至少一个 generation 引用，防止 quiesce 回调释放外部 lease 后归零。 */
-static void XS_GenerationMaybeQuiesce(XS_ServerGeneration* pGeneration)
-{
-	uint32 iExpected = 0;
-
-	if ( pGeneration != NULL &&
-	     xrtAtomic32Load(&pGeneration->tRetired, XMEMORY_ACQUIRE) == 2 &&
-	     xrtAtomic32Load(&pGeneration->tActivities, XMEMORY_ACQUIRE) == 0 &&
-	     pGeneration->procQuiesce != NULL &&
-	     xrtAtomic32CompareExchange(&pGeneration->tQuiesced, &iExpected, 1,
-		XMEMORY_ACQ_REL, XMEMORY_ACQUIRE) ) {
-		/* 调用方仍持有 generation 引用，因此这个保活 retain 必定成功。
-		 * ServiceUnit 只在 reaper 线程执行，不阻塞网络终态回调。 */
-		if ( XS_GenerationRetain(pGeneration) ) {
-			XS_GenerationReaperEnqueue(pGeneration, XS_GENERATION_REAPER_QUIESCE);
-		} else {
-			xrtAtomic32Store(&pGeneration->tQuiesced, 2, XMEMORY_RELEASE);
-		}
-	}
-}
-
+/* 每个活动都持有一个总引用。管理活动等到封住新增并发布退役字段后再撤销，
+ * 与最后一个连接/定时器在同一计数器上交接。唯一的 1 -> 0 直接把自己的
+ * 总引用转给 reaper，不能等外部 lease 归零才调用可能负责释放它的 ServiceUnit。 */
 static void XS_GenerationActivityRelease(XS_ServerGeneration* pGeneration)
 {
-	if ( pGeneration == NULL ) return;
-	xrtAtomic32FetchSub(&pGeneration->tActivities, 1, XMEMORY_ACQ_REL);
-	XS_GenerationMaybeQuiesce(pGeneration);
+	if ( xrtAtomic32FetchSub(&pGeneration->tActivities, 1, XMEMORY_ACQ_REL) == 1 &&
+	     pGeneration->procQuiesce != NULL ) {
+		XS_GenerationReaperEnqueue(pGeneration, XS_GENERATION_REAPER_QUIESCE);
+	} else {
+		XS_GenerationRelease(pGeneration);
+	}
 }
 
 static void XS_GenerationRelease(XS_ServerGeneration* pGeneration)
@@ -394,12 +376,8 @@ static uint64 XS_GenerationTimerSchedule(
 		}
 	}
 	xrtMutexUnlock(pGeneration->pTimerLock);
-	/* MaybeQuiesce 可调用 ServiceUnit，而 ServiceUnit 允许再次调用 xsAfter；
-	 * 因此失败引用必须在 timer 锁外撤销，避免同锁重入。 */
-	if ( bReleaseFailed ) {
-		XS_GenerationActivityRelease(pGeneration);
-		XS_GenerationRelease(pGeneration);
-	}
+	/* 撤销失败投递的活动及其总引用。 */
+	if ( bReleaseFailed ) XS_GenerationActivityRelease(pGeneration);
 	return iId;
 }
 
@@ -479,7 +457,6 @@ static void XS_GenerationConnectionRelease(XS_ServerGeneration* pGeneration)
 	}
 	xrtAtomic32FetchSub(&pGeneration->tConnections, 1, XMEMORY_RELAXED);
 	XS_GenerationActivityRelease(pGeneration);
-	XS_GenerationRelease(pGeneration);
 }
 
 static uint32 XS_GenerationConnectionCount(const XS_ServerGeneration* pGeneration)
@@ -503,8 +480,7 @@ static void XS_GenerationRetire(
 	}
 	XS_GenerationDiscard(pGeneration);
 	xrtMutexLock(pGeneration->pTimerLock);
-	/* 先用 preparing 状态封住新 timer/activity，再发布全部终态字段。
-	 * MaybeQuiesce 只接受状态 2，因此不会并发读取尚未写完的回调指针。 */
+	/* 先用 preparing 状态封住新 timer/activity，再发布全部终态字段。 */
 	if ( !xrtAtomic32CompareExchange(&pGeneration->tRetired, &iExpected, 1,
 	     XMEMORY_ACQ_REL, XMEMORY_ACQUIRE) ) {
 		xrtMutexUnlock(pGeneration->pTimerLock);
@@ -525,8 +501,7 @@ static void XS_GenerationRetire(
 		if ( !xrtNetPost(worker, &pGeneration->tCancelTimers,
 		     XS_GenerationCancelTimers, pGeneration) ) XS_GenerationRelease(pGeneration);
 	}
-	XS_GenerationMaybeQuiesce(pGeneration);
-	XS_GenerationRelease(pGeneration);	/* 撤销唯一的管理引用 */
+	XS_GenerationActivityRelease(pGeneration);	/* 撤销唯一的管理活动 */
 }
 
 #endif

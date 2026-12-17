@@ -1319,7 +1319,6 @@ static void XS_TimerFire(xnetworker* pWorker, uint64 iId, xnetresult iResult, pt
 	XS_ScriptRelease(pScript);
 	xrtFree(pWrap);
 	XS_GenerationActivityRelease(pGeneration);
-	XS_GenerationRelease(pGeneration);
 }
 
 static bool XS_TimerSubmitLocked(XS_TimerWrap* w, XS_ServerGeneration* gen)

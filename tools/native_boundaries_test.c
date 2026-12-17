@@ -62,6 +62,51 @@ static int32 race_acquire(ptr data)
 	return 0;
 }
 
+static int32 release_last_connection(ptr data)
+{
+	xrtAtomic32Store(&ready, 1, XMEMORY_RELEASE);
+	while ( !xrtAtomic32Load(&run_workers, XMEMORY_ACQUIRE) ) xrtSleep(0);
+	XS_GenerationConnectionRelease(data);
+	return 0;
+}
+
+static void check_last_activity(void)
+{
+	/* A public lease can only be released by ServiceUnit. Quiesce has to
+	 * run before the lease is dropped, including when retirement races
+	 * the very last connection. Try both serial orders and the race. */
+	for ( unsigned i = 0; i < 100; ++i ) {
+		XS_ServerInfo server = {0};
+		XS_ServerGeneration* gen = XS_GenerationCreate(&server);
+		uint32 before = xrtAtomic32Load(&finalized, XMEMORY_ACQUIRE);
+		assert(gen && XS_GenerationPublish(gen) && XS_GenerationRetain(gen));
+		assert(XS_GenerationConnectionAcquire(gen));
+		xthread* thread = NULL;
+		if ( i == 0 ) XS_GenerationConnectionRelease(gen);
+		if ( i > 1 ) {
+			xrtAtomic32Store(&ready, 0, XMEMORY_RELEASE);
+			xrtAtomic32Store(&run_workers, 0, XMEMORY_RELEASE);
+			thread = xrtThreadCreate(release_last_connection, gen, 0);
+			assert(thread);
+			while ( !xrtAtomic32Load(&ready, XMEMORY_ACQUIRE) ) xrtSleep(0);
+			xrtAtomic32Store(&run_workers, 1, XMEMORY_RELEASE);
+		}
+		XS_GenerationRetire(gen, NULL, NULL, false, test_quiesce, test_finalize);
+		if ( i == 1 ) XS_GenerationConnectionRelease(gen);
+		if ( thread ) {
+			assert(xrtThreadWait(thread) == XWAIT_OK);
+			xrtThreadDestroy(thread);
+		}
+		XS_GenerationReaperDrain();
+		assert(xrtAtomic32Load(&quiesced, XMEMORY_ACQUIRE) == before + 1);
+		assert(xrtAtomic32Load(&finalized, XMEMORY_ACQUIRE) == before);
+		XS_GenerationRelease(gen);
+		XS_GenerationReaperDrain();
+		assert(xrtAtomic32Load(&finalized, XMEMORY_ACQUIRE) == before + 1);
+	}
+	puts("PASS 100 last-activity and retirement interleavings with an external lease");
+}
+
 static void check_lifetimes(void)
 {
 	assert(XS_GenerationReaperInit());
@@ -107,6 +152,7 @@ static void check_lifetimes(void)
 		assert(xrtAtomic32Load(&g_XS_RetiredGenerations, XMEMORY_ACQUIRE) == 0);
 		assert(xrtAtomic64Load(&shared_budget.Used, XMEMORY_ACQUIRE) == 0);
 	}
+	check_last_activity();
 	xrtAtomic32Store(&g_XS_RetiredGenerations, XS_RETIRED_GENERATIONS_LIMIT, XMEMORY_RELEASE);
 	assert(!XS_GenerationRetirementFits(1));
 	assert(XS_GenerationRetirementFits(0));
