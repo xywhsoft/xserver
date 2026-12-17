@@ -19,6 +19,7 @@ typedef struct XS_ScriptRuntime {
 	uint64			tGeneration;	/* 代际（热重载语义见设计 §10） */
 	xvalue*			pSwap;		/* 旧代 ServiceSwap 导出、新代 xsSwapTake 取走 */
 	XS_HostInfo*		pHost;
+	XS_GScript*		diagnostic;
 	volatile int32		iReferences;	/* host 所有权 1 + 连接/定时器引用 */
 	xatomic32		tRetired;	/* 退役后拒绝新增脚本资源 */
 	xatomic32		tReady;		/* ServiceInit 完整返回后才允许异步回调 */
@@ -66,16 +67,22 @@ static void XS_ScriptSetReadHook(XS_ScriptReadHookProc procRead, void* pContext)
 	g_XS_ScriptReadContext = pContext;
 }
 
-static XS_ScriptRuntime* XS_ScriptEnter(XS_ScriptRuntime* pRuntime)
+static void XS_GTrackCallback(XS_ScriptRuntime* script, XS_ScriptRuntime* context, const char* callback);
+static void XS_GRegisterScript(XS_ScriptRuntime* script, const char* path, unsigned char* digest);
+
+#define XS_ScriptEnter(runtime) XS_ScriptEnterAt((runtime),__func__)
+static XS_ScriptRuntime* XS_ScriptEnterAt(XS_ScriptRuntime* pRuntime, const char* callback)
 {
 	XS_ScriptRuntime* pPrevious = g_XS_CurrentScript;
 
+	if ( g_GuardBus ) XS_GTrackCallback(pRuntime,pRuntime,callback);
 	g_XS_CurrentScript = pRuntime;
 	return pPrevious;
 }
 
 static void XS_ScriptLeave(XS_ScriptRuntime* pPrevious)
 {
+	if ( g_GuardBus ) XS_GTrackCallback(pPrevious,g_XS_CurrentScript,"resumed");
 	g_XS_CurrentScript = pPrevious;
 }
 
@@ -146,6 +153,7 @@ static void XS_ScriptRelease(XS_ScriptRuntime* pRuntime)
 		if ( pRuntime->pSwap != NULL ) {
 			xrtValueRelease(pRuntime->pSwap);
 		}
+		if ( pRuntime->diagnostic ) XS_GWRITE(pRuntime->diagnostic->id,0);
 		tcc_delete(pRuntime->pTcc);
 		if ( pRuntime->pInitLock != NULL ) xrtMutexDestroy(pRuntime->pInitLock);
 		xrtFree(pRuntime);
@@ -194,6 +202,7 @@ extern void XS_AppFree(void* pData, bool bFromVfs);
 /* 编译（不挂载不初始化）；失败返回 NULL。热重载先编译、成功才换代 = 回滚语义 */
 static XS_ScriptRuntime* XS_ScriptCompile(XS_HostInfo* pHost)
 {
+	unsigned char digest[32] = {0};
 	str sDevPath;
 	bytes pData;
 	bool bFromVfs = false;
@@ -220,6 +229,7 @@ static XS_ScriptRuntime* XS_ScriptCompile(XS_HostInfo* pHost)
 		xrtFree(sDevPath);
 		return NULL;
 	}
+	if ( g_GuardBus ) (void)xrtSha256(pData,iSize,digest);
 	pTcc = XS_TccCreateForHost(pHost);	/* 每个候选先拥有独立编译状态 */
 	if ( pTcc == NULL ) {
 		printf("[xs] tcc create failed\n");
@@ -383,6 +393,7 @@ static XS_ScriptRuntime* XS_ScriptCompile(XS_HostInfo* pHost)
 	xrtAtomic32Init(&pRuntime->tInitialized, 0);
 	xrtAtomic32Init(&pRuntime->tUnitCalled, 0);
 	xrtAtomic32Init(&pRuntime->tOwnerReleased, 0);
+	if ( g_GuardBus ) XS_GRegisterScript(pRuntime,sDevPath,digest);
 
 	printf("[xs] script loaded: %s (%.1f KB gen %llu)\n", sDevPath, (double)iSize / 1024.0,
 		(unsigned long long)pRuntime->tGeneration);

@@ -1,6 +1,58 @@
 #ifndef XS_GUARD_CHILD_H
 #define XS_GUARD_CHILD_H
 
+static void XS_GLabel(char* dest, size_t capacity, const char* text)
+{
+	size_t n=strlen(text);
+	if ( n>=capacity ) {
+		n=capacity-1;
+		while ( n && ((unsigned char)text[n]&0xc0)==0x80 ) --n;
+	}
+	memcpy(dest,text,n);
+	dest[n]=0;
+}
+
+/* A script slot survives reload until the LAST user of that specific script
+ * releases it. Assembly and the single reload controller are serial writers. */
+static void XS_GRegisterScript(XS_ScriptRuntime* r, const char* path, unsigned char* digest)
+{
+	for ( unsigned i=0; i<XS_GUARD_SCRIPTS; ++i ) {
+		XS_GScript* d = &g_GuardBus->scripts[i];
+		if ( XS_GREAD(d->id) ) continue;
+		XS_ServerGeneration* gen = r->pHost->Server->Generation;
+		d->cookie = gen ? gen->iCookie : 0;
+		d->request = (uintptr_t)r->procRequest;
+		d->data = (uintptr_t)r->procEventData;
+		d->init = (uintptr_t)r->procInit;
+		d->text = (uintptr_t)r->procWsText;
+		d->binary = (uintptr_t)r->procWsBinary;
+		d->dgram = (uintptr_t)r->procEventDgram;
+		XS_GLabel(d->service,sizeof(d->service),r->pHost->Server->Name);
+		XS_GLabel(d->host,sizeof(d->host),r->pHost->Name ? r->pHost->Name : "");
+		XS_GLabel(d->source,sizeof(d->source),path);
+		for ( unsigned j=0; j<32; ++j ) snprintf(d->hash+2*j,3,"%02x",digest[j]);
+		r->diagnostic = d;
+		XS_GWRITE(d->id,r->tGeneration);
+		return;
+	}
+}
+
+static void XS_GTrackCallback(XS_ScriptRuntime* script, XS_ScriptRuntime* context, const char* callback)
+{
+	if ( !context || !context->pHost || XS_GREAD(g_GuardBus->stopping) ) return;
+	xnetworker* worker = xrtNetEngineCurrent(context->pHost->Server->Engine);
+	if ( !worker || xrtNetWorkerIndex(worker)>=XS_GUARD_WORKERS ) return;
+	XS_GWorker* w = &g_GuardBus->worker[xrtNetWorkerIndex(worker)];
+	if ( script ) {
+		if ( !XS_GREAD(w->tid) ) XS_GWRITE(w->tid,XS_GThread());
+		XS_ServerGeneration* gen=script->pHost->Server->Generation;
+		snprintf(w->callback,sizeof(w->callback),"%s",callback);
+		XS_GWRITE(w->generation,gen ? gen->iCookie : 0);
+		XS_GWRITE(w->entered,XS_IdleNow());
+	}
+	XS_GWRITE(w->script,script ? script->tGeneration : 0);
+}
+
 static bool XS_GuardReloadAllowed(const XS_App* app)
 {
 	return !g_GuardBus || (XS_GTargetsMatch(app) && XS_GDiagnosticsSafe(app));
