@@ -604,6 +604,39 @@ class Proxy(unittest.TestCase):
             self.back.release.set()
             self.assertEqual(r.read(), b'')
 
+    def test_retire_timeout(self):
+        from test_guard import SCRIPT, ROOT
+        from reload_matrix_test import ws_open, ws_echo, tcp_echo
+        self.s['host_default'].update(devfile='app.c', devlang='c')
+        (self.root/'app.c').write_text(SCRIPT, encoding='utf8')
+        endpoints = {}
+        for kind in ('tcp', 'ws'):
+            filename = kind + '_main.c'
+            shutil.copy2(ROOT/'release'/'script'/filename, self.root/filename)
+            endpoints[kind] = port()
+            self.cfg['services'].append({'class': kind, 'ip': '127.0.0.1', 'port': endpoints[kind],
+                                         'name': kind, 'devfile': filename, 'idle_timeout': 0,
+                                         'retire_timeout': 400})
+        with self.running(), connect(endpoints['tcp']) as tcp, ws_open(endpoints['ws']) as ws:
+            self.assertTrue(tcp.recv(256).startswith(b'[xs3-tcp]'))
+            time.sleep(.5)
+            tcp_echo(tcp, b'before')
+            ws_echo(ws, b'before')
+            for service in self.cfg['services'][1:]:
+                service['retire_timeout'] = 0
+            self.save()
+            self.assertEqual(self.get('/reload', host='www.test')[1], b'ready')
+            for old in (tcp, ws):
+                old.settimeout(3)
+                try:
+                    self.assertEqual(old.recv(1), b'')
+                except ConnectionResetError:
+                    pass  # WS retirement uses the registry's abort path.
+            with connect(endpoints['tcp']) as new, ws_open(endpoints['ws']) as new_ws:
+                self.assertTrue(new.recv(256).startswith(b'[xs3-tcp]'))
+                tcp_echo(new, b'after')
+                ws_echo(new_ws, b'after')
+
     def test_reload_drain(self):
         from test_guard import SCRIPT
         self.cfg['engine']['retired_limit'] = 1
