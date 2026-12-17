@@ -12,7 +12,6 @@ typedef struct {
 	uint64 pid, launched, running, lastDump;
 	unsigned restarts;
 	str executable;
-	char log[XS_PATH_BYTES_LIMIT+64];
 	XS_GProbe probes[XS_GUARD_TARGETS];
 	XS_GSample history[60];
 	unsigned samples;
@@ -72,6 +71,26 @@ static uint64 XS_GUnixMs(void)
 	return (uint64)ms;
 }
 
+static XS_LogQueue g_GuardFileLog, g_GuardConsoleLog;
+static char g_GuardLogPath[XS_PATH_BYTES_LIMIT+64];
+
+static void XS_GConsoleLine(const char* line, size_t len)
+{
+	XS_LogWrite(false,line,len);
+}
+
+static void XS_GFileLine(const char* line, size_t n)
+{
+	xfileinfo info;
+	if ( xrtPathStat(g_GuardLogPath,false,&info) && info.Size>=1024*1024 ) {
+		char backup[sizeof(g_GuardLogPath)+8];
+		snprintf(backup,sizeof(backup),"%s.1",g_GuardLogPath);
+		(void)xrtFileMove(g_GuardLogPath,backup,true);
+	}
+	if ( !XS_GWrite(g_GuardLogPath,line,n,true) )
+		XS_LogWrite(true,"[guard] cannot append diagnostics log\n",sizeof("[guard] cannot append diagnostics log\n")-1);
+}
+
 static void XS_GLog(XS_GSupervisor* g, const char* format, ...)
 {
 	char msg[768],line[896];
@@ -81,15 +100,8 @@ static void XS_GLog(XS_GSupervisor* g, const char* format, ...)
 	va_end(args);
 	int n=snprintf(line,sizeof(line),"[guard] %llu pid=%llu %s\n",G_U(XS_GUnixMs()),G_U(g->pid),msg);
 	if ( n<=0 || (size_t)n>=sizeof(line) ) return;
-	printf("%s",line);
-	xfileinfo info;
-	if ( xrtPathStat(g->log,false,&info) && info.Size>=1024*1024 ) {
-		char backup[sizeof(g->log)+8];
-		snprintf(backup,sizeof(backup),"%s.1",g->log);
-		(void)xrtFileMove(g->log,backup,true);
-	}
-	if ( !XS_GWrite(g->log,line,(size_t)n,true) )
-		fprintf(stderr,"[guard] cannot append diagnostics log\n");
+	XS_LogPush(&g_GuardFileLog,line,(size_t)n);
+	XS_LogPush(&g_GuardConsoleLog,line,(size_t)n);
 }
 
 /* Flat, private spool. Never recursively delete directories or touch arbitrary

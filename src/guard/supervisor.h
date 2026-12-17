@@ -304,12 +304,17 @@ static int XS_GRun(XS_App* app,int argc,char** argv)
 		fprintf(stderr,"[guard] invalid, unavailable or web-accessible diagnostics.directory\n");
 		goto done;
 	}
-	snprintf(g->log,sizeof(g->log),"%.*s/guard.log",(int)sizeof(p->directory)-1,p->directory);
+	snprintf(g_GuardLogPath,sizeof(g_GuardLogPath),"%.*s/guard.log",(int)sizeof(p->directory)-1,p->directory);
 	str lockPath=xrtPathJoin(p->directory,"guard.lock");
 	if ( lockPath ) lock=xrtOpen(lockPath,XFILE_READ|XFILE_WRITE|XFILE_CREATE|XFILE_NOFOLLOW);
 	xrtFree(lockPath);
 	if ( !lock || !xrtFileTryLockExclusiveUntilClose(lock) ) {
 		fprintf(stderr,"[guard] diagnostics lock unavailable; use a private directory per instance\n");
+		goto done;
+	}
+	if ( !XS_LogStart(&g_GuardFileLog,XS_GFileLine) ||
+	     !XS_LogStart(&g_GuardConsoleLog,XS_GConsoleLine) ) {
+		fprintf(stderr,"[guard] log initialization failed\n");
 		goto done;
 	}
 #ifdef _WIN32
@@ -351,6 +356,8 @@ static int XS_GRun(XS_App* app,int argc,char** argv)
 	if ( g_XS_Stop ) code=0;
 	XS_GLog(g,"supervisor stopped code=%d",code);
 done:
+	XS_LogStop(&g_GuardFileLog);
+	XS_LogStop(&g_GuardConsoleLog);
 	if ( lock ) xrtClose(lock);
 	if ( g ) xrtFree(g->executable);
 	xrtFree(g);

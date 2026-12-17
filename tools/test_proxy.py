@@ -168,7 +168,7 @@ class Proxy(unittest.TestCase):
         self.path.write_text(json.dumps(self.cfg), encoding='utf8')
 
     @contextlib.contextmanager
-    def running(self, packed=False):
+    def running(self, packed=False, stderr=subprocess.STDOUT):
         self.save()
         cmd = [EXE, self.path]
         if packed:
@@ -181,7 +181,7 @@ class Proxy(unittest.TestCase):
         log = self.root/'xs.log'
         flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0
         with log.open('wb') as out:
-            p = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT,
+            p = subprocess.Popen(cmd, stdout=out, stderr=stderr,
                                  cwd=app.parent if packed else self.root, creationflags=flags)
             try:
                 deadline = time.monotonic()+8
@@ -361,6 +361,26 @@ class Proxy(unittest.TestCase):
         self.assertIn(b'status=200 phase=complete', log)
         self.assertIn(b'queue_p99_le_ms=', log)
         self.assertNotIn(b'private', log)
+
+    def test_access_log_backpressure(self):
+        self.cfg['engine']['workers'] = 1
+        self.group['access_log'] = True
+        # Deliberately leave stderr unread past pipe + queue capacity.
+        for resume in (True, False):
+            output = []
+            with self.running(stderr=subprocess.PIPE) as p:
+                self.addCleanup(p.stderr.close)
+                with contextlib.closing(self.client()) as c:
+                    for _ in range(640):
+                        self.assertEqual(self.get('/chunks', c)[0].status, 200)
+                    self.assertEqual(self.get('/local.txt', c, 'www.test')[1], b'local')
+                    if resume:
+                        reader = threading.Thread(target=lambda: output.append(p.stderr.read()), daemon=True)
+                        reader.start()
+            if resume:
+                reader.join(3)
+                self.assertTrue(output)
+                self.assertIn(b'log backlog dropped=', output[0])
 
     def test_dns(self):
         self.group.update(endpoints=[f'http://localhost:{self.back.server_port}'], dns_refresh=1000)

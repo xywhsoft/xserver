@@ -577,6 +577,7 @@ Drain:
 	XS_ShutdownAfterEngine(&tApp);
 	XS_GenerationReaperDrain();
 	XS_EngineDestroy(&tApp);
+	XS_LogStop(&g_ProxyLog);
 	XS_ReloadRuntimeUnit();
 StopTopology:
 	if ( g_XS_RegistryLock != NULL ) xrtMutexDestroy(g_XS_RegistryLock);

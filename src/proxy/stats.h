@@ -1,6 +1,15 @@
 #ifndef XS_PROXY_STATS_H
 #define XS_PROXY_STATS_H
 
+#include "../core/async_log.h"
+
+static XS_LogQueue g_ProxyLog;
+
+static void XS_POutputLog(const char* line, size_t len)
+{
+	XS_LogWrite(true,line,len);
+}
+
 /* Per-worker counters never contend across cores. Log only configuration
  * identifiers and measurements. No URI, headers, client IP or payload. */
 static unsigned XS_PWaitQuantile(XS_PLane* l,unsigned percent)
@@ -37,7 +46,8 @@ static void XS_PReport(XS_PTx* t)
 		t->resolving?"dns":t->waiting?"queue":!t->link || !t->link->connected?"connect":
 		t->tunnel?"websocket":!t->sent?"upload":!t->received?"header":"body";
 	typedef unsigned long long Count;
-	fprintf(stderr,"[xs] proxy group=%s generation=%llu worker=%u peer=%d status=%d phase=%s "
+	char line[XS_LOG_BYTES];
+	int n=snprintf(line,sizeof(line),"[xs] proxy group=%s generation=%llu worker=%u peer=%d status=%d phase=%s "
 		"queue_ms=%llu first_byte_ms=%lld total_ms=%llu sent=%llu received=%llu "
 		"open=%u waiting=%u active=%u idle=%u requests=%llu reused=%llu retries=%llu "
 		"failures=%llu cancelled=%llu queue_p50_le_ms=%u queue_p99_le_ms=%u\n",
@@ -48,5 +58,6 @@ static void XS_PReport(XS_PTx* t)
 		(unsigned)xrtAtomic32Load(&g->quota->waiting,XMEMORY_RELAXED),
 		l->active,l->cached,(Count)l->finished,(Count)l->reused,(Count)l->retries,
 		(Count)l->failures,(Count)l->cancelled,XS_PWaitQuantile(l,50),XS_PWaitQuantile(l,99));
+	if ( n>0 ) XS_LogPush(&g_ProxyLog,line,(size_t)n);
 }
 #endif
