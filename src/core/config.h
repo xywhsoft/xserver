@@ -776,7 +776,7 @@ static bool XS_ConfigBuild(const char* sSource, xvalue* pRoot, XS_App* pApp)
 			return false;
 		}
 
-		if ( sBase == NULL || sBase[0] == '\0' ) {
+		if ( sBase[0] == '\0' ) {
 			xrtFree(sBase);
 			sBase = xrtStrDup(xsAppPath());
 		} else if ( !xrtPathIsAbs(sBase) ) {

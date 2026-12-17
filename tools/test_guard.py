@@ -113,9 +113,9 @@ class Site:
         return [json.loads(f.read_text(encoding='utf8')) for f in self.diag.glob('xs-incident-*.json')]
 
     @contextmanager
-    def running(self, packed=False, ready=True):
+    def running(self, packed=False, ready=True, relative=False):
         self.save()
-        cmd = [self.exe, self.config]
+        cmd = [self.exe, self.config.relative_to(self.site.parent) if relative else self.config]
         if packed:
             app = self.site.parent / ('packed.exe' if WINDOWS else 'packed')
             subprocess.run([self.exe, 'pack', self.site, '-o', app], check=True, capture_output=True)
@@ -226,6 +226,26 @@ def service_checks(s):
     with s.running():
         s.wait('ready workers=', 2)
         assert len(set(s.pids())) == 2
+
+
+def relative_config(s):
+    # The executable, working directory and config directory are all distinct.
+    (s.site/'web'/'local.txt').write_bytes(b'from site')
+    with s.running(relative=True):
+        s.wait('probe ok service=http')
+        assert get(s.port, '/local.txt') == (200, b'from site')
+        fresh = SCRIPT.replace('xsGuardProgress(req->host);', r'printf("relative script reloaded\n");')
+        (s.site/'app.c').write_text(fresh, encoding='utf8')
+        assert get(s.port, '/reload') == (200, b'ready')
+        s.wait('probe ok service=http', 2)
+        assert get(s.port, '/touch') == (200, b'ready')
+        s.wait('relative script reloaded')
+        fire(s.port, '/exit')
+        s.wait('ready workers=', 2)
+        assert get(s.port, '/touch') == (200, b'ready')
+        s.wait('relative script reloaded', 2)
+        assert get(s.port, '/local.txt') == (200, b'from site')
+        assert len(set(s.pids())) == 2, s.log()
 
 
 def reload_checks(s):
@@ -716,7 +736,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--exe', type=Path, required=True)
     args = parser.parse_args()
-    cases = [config_checks, lifecycle, stalled, partial, service_checks, reload_checks,
+    cases = [config_checks, lifecycle, stalled, partial, service_checks, reload_checks, relative_config,
              protocols, packed, startup_failure, progress, parent_death, startup_timeout,
              retention, chunked, informational, tls_probe, worker_policy, worker_progress, stop_backoff, disabled, timer_owner, shutdown_order, init_timers,
              timer_unlink, timer_retirement_pressure, init_timer_pressure, init_timer_shutdown]

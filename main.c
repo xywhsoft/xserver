@@ -379,7 +379,15 @@ int main(int argc, char** argv)
 
 	/* 两种启动模式共用实际配置路径，供配置相对路径解析与 reload 快照使用。 */
 	if ( sArgConfig != NULL ) {
-		i = snprintf(sConfigPath, sizeof(sConfigPath), "%s", sArgConfig);
+		/* 命令行的相对路径以启动目录为准。固定为绝对路径后，首次读取、
+		 * 站点资源、守卫与后续 reload 快照不会各自选用不同的基准目录。 */
+		str absolute = xrtPathAbs(sArgConfig);
+		if ( !absolute ) {
+			printf("[xs] cannot resolve config path: %s\n", sArgConfig);
+			return XS_MainExit(1, pOwnedArgv, iOwnedArgc);
+		}
+		i = snprintf(sConfigPath, sizeof(sConfigPath), "%s", absolute);
+		xrtFree(absolute);
 	} else {
 		const char* sAppPath = XS_AppPath();
 
