@@ -678,6 +678,8 @@ static bool XS_ServerCanHandoffEndpoint(XS_ServerInfo* pOld, XS_ServerInfo* pNew
 	       XS_ServerEndpointPort(pOld) == XS_ServerEndpointPort(pNew) &&
 	       pOld->TLS == pNew->TLS && pOld->Backlog == pNew->Backlog &&
 	       pOld->RecvLimit == pNew->RecvLimit &&
+	       (strcmp(pOld->Class,"udp") ||
+	        !!XS_PGet(pOld->Custom,"proxy")==!!XS_PGet(pNew->Custom,"proxy")) &&
 	       (!pOld->TLS || (pOld->PortTLS == pNew->PortTLS &&
 	        XS_BindIpEquals(XS_ServerTlsBindIp(pOld), XS_ServerTlsBindIp(pNew))));
 }

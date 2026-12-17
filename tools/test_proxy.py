@@ -349,6 +349,22 @@ class Proxy(unittest.TestCase):
             self.assertIn(self.get('/post', method='POST', body=b'x')[0].status, (502, 504))
             self.assertEqual(self.get('/ok')[0].status, 200)
 
+    def test_udp_limits(self):
+        with socket.socket(type=socket.SOCK_DGRAM) as back, socket.socket(type=socket.SOCK_DGRAM) as a:
+            back.bind(('127.0.0.1', 0))
+            back.settimeout(.35)
+            p = port(True)
+            self.cfg['services'] = [{'name': 'grams', 'class': 'udp', 'ip': '127.0.0.1', 'port': p,
+                                     'proxy': {'endpoint': f'udp://127.0.0.1:{back.getsockname()[1]}',
+                                               'packets_per_second': 1, 'max_datagram': 8192}}]
+            with self.running():
+                data = bytes(range(256))*32
+                a.sendto(data, ('127.0.0.1', p))
+                self.assertEqual(back.recv(9000), data)
+                a.sendto(b'extra', ('127.0.0.1', p))
+                with self.assertRaises(socket.timeout):
+                    back.recv(9000)
+
     def test_udp(self):
         for ip in ['127.0.0.1', '0.0.0.0']:
             with self.subTest(ip=ip), socket.socket(type=socket.SOCK_DGRAM) as back:

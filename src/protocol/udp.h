@@ -105,6 +105,9 @@ static bool XS_UdpStartEx(
 			snprintf(sErr,iErrCap,"udp server '%s' invalid proxy",pServer->Name);
 			return false;
 		}
+		/* The listener survives reloads. Only recv_limit is immutable.
+		 * Apply max_datagram on each generation after checking truncation. */
+		if ( !pServer->RecvLimit ) tCfg.ReceiveSize=65507;
 		if ( pRuntime->proxy.wildcard ) tCfg.ReceiveMeta=XNET_DGRAM_META_DESTINATION;
 	} else pRuntime->pScript = XS_ScriptAcquireHost(pServer->DefaultHost);
 	if ( !proxy && pRuntime->pScript == NULL ) {
