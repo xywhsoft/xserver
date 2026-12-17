@@ -33,6 +33,7 @@ static bool XS_GuardReloadAllowed(const XS_App* app);
 #include "src/core/appnode.h"
 #include "src/core/xs_version.h"
 #include "src/guard/child.h"
+#include "src/guard/probe.h"
 
 #define XS_PACK_IMPLEMENTATION
 #include "src/core/xs_pack.h"
