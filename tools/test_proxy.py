@@ -267,6 +267,16 @@ class Proxy(unittest.TestCase):
         with self.running():
             self.assertEqual(self.get('/')[0].status, 502)
 
+    def test_dns(self):
+        self.group.update(endpoints=[f'http://localhost:{self.back.server_port}'], dns_refresh=1000)
+        with self.running():
+            self.assertEqual(json.loads(self.get('/ok')[1])[-1], self.back.server_port)
+            time.sleep(1.1)
+            self.assertEqual(json.loads(self.get('/new')[1])[-1], self.back.server_port)
+        self.group.update(endpoints=[f'http://localhost:{self.front}'])
+        with self.running():
+            self.assertEqual(self.get('/loop')[0].status, 502)
+
     def test_balance(self):
         with backend() as other:
             self.group['endpoints'].append(f'http://127.0.0.1:{other.server_port}')

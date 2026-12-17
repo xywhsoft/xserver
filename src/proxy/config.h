@@ -66,6 +66,11 @@ typedef struct XS_PBackend {
 	xstrview url, host;
 	bool tls;
 	xatomic64 failedUntil;
+	str dns;
+	uint16 port;
+	xnetresolveop* operation;
+	xmutex* lock;
+	uint64 refresh, expire;
 } XS_PBackend;
 
 typedef struct XS_PGroup {
@@ -74,7 +79,8 @@ typedef struct XS_PGroup {
 	XS_PQuota* quota;
 	XS_PBackend endpoint; /* fixed L4 target */
 	XS_PBackend* peers;
-	uint32 count, cooldown;
+	uint32 count, cooldown, dnsMs, staleMs;
+	xnetresolver* resolver;
 	xatomic32 cursor;
 	bool retry;
 	xtlsverifier* verifier;
@@ -99,6 +105,7 @@ typedef struct XS_PSite {
 
 typedef struct XS_PConfig {
 	XS_PGroup* groups;
+	xnetresolver* resolver;
 	XS_PSite* sites;
 	uint32 count, siteCount;
 } XS_PConfig;
@@ -197,8 +204,29 @@ static bool XS_PEndpoint(XS_PBackend* e, xvalue* v, XS_ServerInfo* s)
 	     !xrtHttpHostParse(xrtStrViewN(e->url.Data+skip,e->url.Size-skip),&a) ) return false;
 	e->host=a.Host;
 	uint16 port=(a.Flags&XHTTP_AUTHORITY_HAS_PORT)?a.Port:(e->tls?443:80);
-	return port && xrtNetAddrTryParse(&e->addr,a.Host,port) &&
-		!xrtNetAddrIsUnspecified(&e->addr) && !xrtNetAddrIsMulticast(&e->addr) && !XS_PSelf(s,&e->addr);
+	if ( !port ) return false;
+	if ( xrtNetAddrTryParse(&e->addr,a.Host,port) )
+		return !xrtNetAddrIsMapped(&e->addr) && !xrtNetAddrIsUnspecified(&e->addr) &&
+			!xrtNetAddrIsMulticast(&e->addr) && !XS_PSelf(s,&e->addr);
+	if ( !a.Host.Size || a.Host.Size>253 ) return false;
+	bool alpha=false;
+	size_t label=0;
+	for ( size_t i=0;i<a.Host.Size;++i ) {
+		unsigned char c=a.Host.Data[i];
+		if ( c=='.' ) {
+			if ( !label || a.Host.Data[i-1]=='-' ) return false;
+			label=0;
+			continue;
+		}
+		if ( (c>='a' && c<='z') || (c>='A' && c<='Z') ) alpha=true;
+		else if ( !(c>='0' && c<='9') && !(label && c=='-') ) return false;
+		if ( ++label>63 ) return false;
+	}
+	if ( !alpha || !label || a.Host.Data[a.Host.Size-1]=='-' ) return false;
+	e->port=port;
+	e->dns=xrtStrDupN(a.Host.Data,a.Host.Size);
+	e->lock=xrtMutexCreate();
+	return e->dns && e->lock;
 }
 
 /* No insecure fallback. Resolve trust files once on the config thread. */
@@ -335,13 +363,15 @@ static bool XS_PConfigBuild(XS_PConfig* cfg, XS_ServerInfo* s, char* err, size_t
 		XS_PGroup* g=&cfg->groups[i];
 		xstrview name;
 		xvalue* v=xrtValueObjectAt(upstreams,i,&name);
-		if ( !XS_PKeys(v,"endpoints max_connections max_idle_per_worker max_waiting queue_timeout connect_timeout response_header_timeout read_idle_timeout write_idle_timeout keepalive_timeout tls_name ca failure_timeout retry_connect") ||
+		if ( !XS_PKeys(v,"endpoints max_connections max_idle_per_worker max_waiting queue_timeout connect_timeout response_header_timeout read_idle_timeout write_idle_timeout keepalive_timeout tls_name ca failure_timeout retry_connect dns_refresh dns_stale") ||
 		     !name.Size || name.Size>=sizeof(g->name) || !xrtHttpTokenValid(name) || !XS_POptions(g,v) ) goto invalid;
 		memcpy(g->name,name.Data,name.Size);
 		g->gen=s->Generation;
 		xvalue* list=XS_PGet(v,"endpoints");
 		if ( !list || xrtValueType(list)!=XVALUE_ARRAY || !xrtValueCount(list) || xrtValueCount(list)>64 ||
 		     !XS_PNumber(v,"failure_timeout",&g->cooldown,5000,50,3600000) ||
+		     !XS_PNumber(v,"dns_refresh",&g->dnsMs,60000,1000,86400000) ||
+		     !XS_PNumber(v,"dns_stale",&g->staleMs,30000,0,86400000) ||
 		     !XS_PBool(v,"retry_connect",&g->retry) ||
 		     !(g->quota=XS_PShare(s->Name,g->name)) ) goto invalid;
 		g->count=(uint32)xrtValueCount(list);
@@ -353,6 +383,18 @@ static bool XS_PConfigBuild(XS_PConfig* cfg, XS_ServerInfo* s, char* err, size_t
 			if ( !XS_PEndpoint(e,xrtValueArrayGet(list,j),s) || e->tls!=g->peers[0].tls ) goto invalid;
 			for ( unsigned k=0;k<j;++k )
 				if ( xrtStrCaseEqual(e->url,g->peers[k].url) ) goto invalid;
+			if ( e->dns ) {
+				if ( !cfg->resolver ) {
+					xnetresolverconfig options;
+					xrtNetResolverConfigInit(&options);
+					options.SuccessTTL=options.FailureTTL=0;
+					options.Workers=2;
+					cfg->resolver=xrtNetResolverCreate(&options);
+					if ( !cfg->resolver ) goto invalid;
+				}
+				g->resolver=cfg->resolver;
+				e->operation=xrtNetResolverResolve(g->resolver,e->dns,XNET_FAMILY_UNSPEC,NULL,NULL);
+			}
 			xrtAtomic64Init(&e->failedUntil,0);
 		}
 		if ( !XS_PTrust(g,v) ) {
@@ -375,10 +417,17 @@ static void XS_PConfigFree(XS_PConfig* cfg)
 	if ( cfg->sites ) for ( unsigned i=0;i<cfg->siteCount;i++ ) xrtFree(cfg->sites[i].routes);
 	if ( cfg->groups ) for ( unsigned i=0;i<cfg->count;i++ ) {
 		if ( cfg->groups[i].verifier ) xrtTlsVerifierRelease(cfg->groups[i].verifier);
+		if ( cfg->groups[i].peers ) for ( unsigned j=0;j<cfg->groups[i].count;++j ) {
+			XS_PBackend* e=&cfg->groups[i].peers[j];
+			if ( e->operation ) xrtNetResolveOpDestroy(e->operation);
+			if ( e->lock ) xrtMutexDestroy(e->lock);
+			xrtFree(e->dns);
+		}
 		xrtFree(cfg->groups[i].peers);
 		XS_PUnshare(cfg->groups[i].quota);
 		xrtFree(cfg->groups[i].lanes);
 	}
+	if ( cfg->resolver ) xrtNetResolverDestroy(cfg->resolver);
 	xrtFree(cfg->groups);
 	xrtFree(cfg->sites);
 }

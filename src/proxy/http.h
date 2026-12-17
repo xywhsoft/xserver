@@ -2,6 +2,7 @@
 #define XS_PROXY_HTTP_H
 
 #include "http_fields.h"
+#include "dns.h"
 
 typedef struct XS_PTx XS_PTx;
 typedef struct XS_PLink {
@@ -10,6 +11,7 @@ typedef struct XS_PLink {
 	XS_PGroup* group;
 	XS_PBackend* peer;
 	XS_PWire wire;
+	xnetaddr address;
 	XS_PTx* tx;
 	uint64 expires;
 	unsigned site, refs;
@@ -22,7 +24,7 @@ struct XS_PTx {
 	XS_PLink* link;
 	XS_PBackend* peer;
 	unsigned next, attempts;
-	bool wrote;
+	bool wrote, resolving;
 	XS_POutput request, response;
 	xhttp1bodyplan plan;
 	xhttp1body reader;
@@ -177,11 +179,11 @@ static bool XS_PDial(XS_PLink* p, XS_PLane* l)
 		cfg.VerifyName=g->verifyName.Size ? g->verifyName : p->peer->host;
 		xnetaddr literal;
 		if ( !xrtNetAddrTryParse(&literal,cfg.VerifyName,0) ) cfg.ServerName=cfg.VerifyName;
-		p->wire.tls=xrtTlsStreamConnect(g->gen->pServer->Engine,&p->peer->addr,l->index,
+		p->wire.tls=xrtTlsStreamConnect(g->gen->pServer->Engine,&p->address,l->index,
 			&tcp,&cfg,NULL,&g_PTlsEvents,p);
 		return p->wire.tls!=NULL;
 	}
-	p->wire.tcp=xrtNetStreamConnect(g->gen->pServer->Engine,&p->peer->addr,l->index,&tcp,&g_PEvents,p);
+	p->wire.tcp=xrtNetStreamConnect(g->gen->pServer->Engine,&p->address,l->index,&tcp,&g_PEvents,p);
 	return p->wire.tcp!=NULL;
 }
 
@@ -199,8 +201,17 @@ static int XS_PAcquire(XS_PTx* t, uint64 now)
 		}
 		if ( !t->peer ) return 503;
 	}
+	xnetaddr target;
+	int dns=XS_PAddress(g,t->peer,now,&target);
+	if ( dns<0 ) return 502;
+	t->resolving=!dns;
+	if ( !dns ) {
+		if ( !t->waiting && !XS_PAdmit(&g->quota->waiting,g->maxWait) ) return 503;
+		t->waiting=true;
+		return 0;
+	}
 	XS_PLink* p=l->idle;
-	while ( p && (p->site!=t->client->iSite || p->peer!=t->peer) ) p=p->next;
+	while ( p && (p->site!=t->client->iSite || p->peer!=t->peer || !xrtNetAddrEqual(&p->address,&target)) ) p=p->next;
 	if ( p ) XS_PUncache(p);
 	else {
 		if ( !XS_PReserve(g) ) {
@@ -216,6 +227,7 @@ static int XS_PAcquire(XS_PTx* t, uint64 now)
 		}
 		p->group=g;
 		p->peer=t->peer;
+		p->address=target;
 		p->site=t->client->iSite;
 		p->refs=1;
 		if ( !XS_PDial(p,l) ) {
@@ -242,7 +254,9 @@ static void XS_PTick(XS_PWatch* w, uint64 now)
 	XS_PGroup* g=w->lane->group;
 	if ( now==UINT64_MAX ) t->error=503;
 	else if ( !t->link ) {
-		if ( now-t->start>=g->waitMs ) t->error=503;
+		if ( t->resolving ) {
+			if ( now-t->start>=g->connectMs ) t->error=504;
+		} else if ( now-t->start>=g->waitMs ) t->error=503;
 	} else if ( !t->link->connected ) {
 		if ( now-t->start>=g->connectMs ) t->error=504;
 		else return;
