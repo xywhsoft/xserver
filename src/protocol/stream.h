@@ -19,7 +19,10 @@
 #include "../runtime/registry.h"
 #include "../script/script.h"
 
+#include "../proxy/io.h"
+
 typedef struct XS_TcpRuntime {
+	XS_PGroup proxy;
 	XS_ServerInfo*		pServer;
 	XS_HostInfo*		pHost;		/* DefaultHost：回调挂载点 */
 	bool			bTls;
@@ -152,6 +155,8 @@ static void XS_TcpRecordRelease(XS_ConnRecord* pRecord)
 	if ( pRecord && xrtRefRelease(&pRecord->iReferences) == 0 ) XS_StreamFree(pRecord);
 }
 
+#include "../proxy/tcp.h"
+
 /* —— 明文流事件 shim —— */
 
 static void XS_TcpOnOpen(xnetstream* pStream, ptr pData)
@@ -245,6 +250,11 @@ static bool XS_TcpAccept(XS_ListenerSlot* pSlot, xnetstream* pTcp, xtlsstream* p
 	if ( !r ) return false;
 	XS_TcpRuntime* pRuntime = runtime;
 	r->pHost = pRuntime->pHost;
+	if ( pRuntime->proxy.quota ) {
+		if ( XS_PRelayAccept(pRuntime,r) ) return true;
+		XS_TcpRecordRelease(r);
+		return false;
+	}
 	r->pScript = XS_ScriptAcquireHost(r->pHost);
 	if ( !r->pScript || !XS_StreamBind(&pRuntime->tRegistry, r, &g_XS_TlsStreamEvents) ) {
 		XS_TcpRecordRelease(r);
@@ -402,7 +412,14 @@ static bool XS_TcpStartEx(
 	pRuntime->pGeneration = (XS_ServerGeneration*)pServer->Generation;
 	pServer->Runtime = pRuntime;
 
-	if ( pScript == NULL || pScript->procEventData == NULL ) {
+	xvalue* proxy=XS_PGet(pServer->Custom,"proxy");
+	if ( proxy ) {
+		if ( pScript || !XS_PKeys(proxy,"endpoint max_connections connect_timeout") ||
+		     !XS_PTarget(&pRuntime->proxy,pServer,proxy,false) ) {
+			snprintf(sErr,iErrCap,"tcp server '%s' invalid proxy",pServer->Name);
+			return false;
+		}
+	} else if ( pScript == NULL || pScript->procEventData == NULL ) {
 		snprintf(sErr, iErrCap, "tcp server '%s' requires script exporting EventData", pServer->Name);
 		return false;
 	}
@@ -564,6 +581,7 @@ static void XS_TcpUnit(void* data)
 	if ( pRuntime == NULL ) {
 		return;
 	}
+	XS_PUnshare(pRuntime->proxy.quota);
 	XS_RegistryUnit(&pRuntime->tRegistry);
 	XS_TlsTableUnit(&pRuntime->tTls);
 	if ( pRuntime->pListenerSlot != NULL ) {

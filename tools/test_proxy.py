@@ -267,6 +267,33 @@ class Proxy(unittest.TestCase):
         with self.running():
             self.assertEqual(self.get('/')[0].status, 502)
 
+    def test_tcp(self):
+        class Echo(socketserver.StreamRequestHandler):
+            def handle(self):
+                self.wfile.write(b'ready')
+                data = self.rfile.read()
+                self.wfile.write(data[::-1])
+        with socketserver.ThreadingTCPServer(('127.0.0.1', 0), Echo) as server:
+            server.daemon_threads = True
+            t = threading.Thread(target=server.serve_forever, args=(.03,), daemon=True)
+            t.start()
+            self.cfg['services'] = [{'name': 'tcp', 'class': 'tcp', 'port': self.front, 'ip': '127.0.0.1',
+                                     'proxy': {'endpoint': f'tcp://127.0.0.1:{server.server_address[1]}'}}]
+            try:
+                with self.running(), connect(self.front) as s, s.makefile('rb') as f:
+                    self.assertEqual(f.read(5), b'ready')
+                    data = bytes(range(256))*8192
+                    s.sendall(data)
+                    s.shutdown(socket.SHUT_WR)
+                    response = f.read()
+                    self.assertEqual(len(response), len(data))
+                    self.assertEqual(response, data[::-1])
+            finally:
+                server.shutdown()
+                t.join()
+            self.cfg['services'][0]['devfile'] = 'bad.c'
+            self.reject('cannot combine proxy')
+
     def test_websocket(self):
         self.full.update(websocket=True)
         with self.running():

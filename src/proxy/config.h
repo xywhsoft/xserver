@@ -165,6 +165,23 @@ static bool XS_PSelf(XS_ServerInfo* s, const xnetaddr* addr)
 	return false;
 }
 
+/* L4 listeners have exactly one destination. No client-supplied address
+ * or implicit DNS lookup is accepted in the packet path. */
+static bool XS_PTarget(XS_PGroup* g,XS_ServerInfo* s,xvalue* opts,bool udp)
+{
+	XS_PBackend* e=&g->endpoint;
+	xhttpauthority a;
+	g->gen=s->Generation;
+	if ( s->TLS || s->HostCount || !XS_PText(XS_PGet(opts,"endpoint"),&e->url,512) ||
+	     e->url.Size<=6 || memcmp(e->url.Data,udp?"udp://":"tcp://",6) ||
+	     !xrtHttpHostParse(xrtStrViewN(e->url.Data+6,e->url.Size-6),&a) ||
+	     !(a.Flags&XHTTP_AUTHORITY_HAS_PORT) || !a.Port || !xrtNetAddrTryParse(&e->addr,a.Host,a.Port) ||
+	     xrtNetAddrIsUnspecified(&e->addr) || xrtNetAddrIsMulticast(&e->addr) || XS_PSelf(s,&e->addr) ||
+	     !XS_POptions(g,opts) ) return false;
+	g->quota=XS_PShare(s->Name,udp?"@udp":"@tcp");
+	return g->quota!=NULL;
+}
+
 static bool XS_PEndpoint(XS_PBackend* e, xvalue* v, XS_ServerInfo* s)
 {
 	xhttpauthority a;
