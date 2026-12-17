@@ -162,34 +162,42 @@ static void XS_WriteCrashDump(EXCEPTION_POINTERS* pException)
 {
 	HMODULE hDbgHelp;
 	XS_MiniDumpProc pfnDump;
-	const char* sDir;
-	char sPath[480], sExe[480], sName[64];
+	wchar_t sPath[XS_PATH_BYTES_LIMIT+80], sName[64];
 	SYSTEMTIME stTime;
 	HANDLE hFile;
 
-	hDbgHelp = LoadLibraryA("dbghelp.dll");
+	hDbgHelp = LoadLibraryExW(L"dbghelp.dll",NULL,LOAD_LIBRARY_SEARCH_SYSTEM32);
 	if ( hDbgHelp == NULL ) return;
 	pfnDump = (XS_MiniDumpProc)(void*)GetProcAddress(hDbgHelp, "MiniDumpWriteDump");
 	if ( pfnDump == NULL ) return;
 
 	GetSystemTime(&stTime);
-	_snprintf(sName, sizeof(sName) - 1, "crash_%lu_%04u%02u%02u_%02u%02u%02u.dmp",
-		GetCurrentProcessId(), stTime.wYear, stTime.wMonth, stTime.wDay,
-		stTime.wHour, stTime.wMinute, stTime.wSecond);
-	sName[sizeof(sName) - 1] = '\0';
-
-	sDir = getenv("XS_CRASH_DUMP_DIR");
-	if ( sDir != NULL && sDir[0] != '\0' ) {
-		_snprintf(sPath, sizeof(sPath) - 1, "%s\\%s", sDir, sName);
-	} else if ( GetModuleFileNameA(NULL, sExe, sizeof(sExe)) != 0 && strrchr(sExe, '\\') != NULL ) {
-		*strrchr(sExe, '\\') = '\0';
-		_snprintf(sPath, sizeof(sPath) - 1, "%s\\%s", sExe, sName);
+	if ( g_GuardBus ) {
+		FILETIME ft;
+		ULARGE_INTEGER stamp;
+		GetSystemTimeAsFileTime(&ft);
+		stamp.HighPart=ft.dwHighDateTime;
+		stamp.LowPart=ft.dwLowDateTime;
+		_snwprintf(sName,63,L"xs-incident-%llu-%lu-0.dmp",
+			(unsigned long long)(stamp.QuadPart/10000-11644473600000ULL),GetCurrentProcessId());
 	} else {
-		_snprintf(sPath, sizeof(sPath) - 1, "%s", sName);
+		_snwprintf(sName, 63, L"crash_%lu_%04u%02u%02u_%02u%02u%02u.dmp",
+			GetCurrentProcessId(), stTime.wYear, stTime.wMonth, stTime.wDay,
+			stTime.wHour, stTime.wMinute, stTime.wSecond);
 	}
-	sPath[sizeof(sPath) - 1] = '\0';
+	sName[63] = 0;
+	DWORD nDir=GetEnvironmentVariableW(L"XS_CRASH_DUMP_DIR",sPath,XS_PATH_BYTES_LIMIT+1);
+	if ( nDir>XS_PATH_BYTES_LIMIT ) return;
+	if ( nDir ) sPath[nDir++]=L'\\';
+	else {
+		DWORD n=GetModuleFileNameW(NULL,sPath,XS_PATH_BYTES_LIMIT+1);
+		if ( !n || n>XS_PATH_BYTES_LIMIT ) return;
+		wchar_t* slash=wcsrchr(sPath,L'\\');
+		nDir=slash ? (DWORD)(slash+1-sPath) : 0;
+	}
+	wcscpy(sPath+nDir,sName);
 
-	hFile = CreateFileA(sPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+	hFile = CreateFileW(sPath, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
 	if ( hFile == INVALID_HANDLE_VALUE ) return;
 	{
 		/* dbghelp 的 MINIDUMP_EXCEPTION_INFORMATION（本地声明避免引 dbghelp.h）；
@@ -215,11 +223,11 @@ static void XS_WriteCrashDump(EXCEPTION_POINTERS* pException)
 	/* sidecar：异常元数据（dump 不带异常信息时的崩溃现场索引） */
 	{
 		char sTxt[480];
-		size_t n = strlen(sPath);
-		if ( n > 5 && strcmp(sPath + n - 4, ".dmp") == 0 )
-			strcpy(sPath + n - 4, ".txt");
+		size_t n = wcslen(sPath);
+		if ( n > 5 && wcscmp(sPath + n - 4, L".dmp") == 0 )
+			wcscpy(sPath + n - 4, L".txt");
 		{
-			HANDLE hTxt = CreateFileA(sPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+			HANDLE hTxt = CreateFileW(sPath, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
 			if ( hTxt != INVALID_HANDLE_VALUE ) {
 				CONTEXT* pCtxRec = pException->ContextRecord;
 				_snprintf(sTxt, sizeof(sTxt) - 1,
