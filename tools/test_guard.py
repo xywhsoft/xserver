@@ -483,10 +483,15 @@ def init_timers(s):
     (s.site / 'app.c').write_text(src, encoding='utf8')
     with s.running():
         (s.site / 'app.c').write_text(src + r'''
-static void Tick(void* arg) { printf("timer %s\n", (const char*)arg); }
+static uint64 delayed;
+static void Tick(void* arg) {
+    if (xsTimerCancel(delayed)) printf("cancel after publish\n");
+    printf("timer %s\n", (const char*)arg);
+}
 void ServiceInit(XS_HostInfo* h) {
     uint64 id = xsTimerAfter(h, 10, Tick, "cancelled");
     if (xsTimerCancel(id)) printf("cancel ok\n");
+    delayed = xsTimerAfter(h, 60000, Tick, "cancelled");
     xsTimerAfter(h, 10, Tick, "delivered");
     printf("slow init begin\n");
     xrtSleep(900);
@@ -501,11 +506,15 @@ void ServiceInit(XS_HostInfo* h) {
         s.wait('timer delivered')
         log = s.log()
         assert log.index('cancel ok') < log.index('slow init end') < log.index('timer delivered')
-        assert 'timer cancelled' not in log and len(s.pids()) == 1, log
+        assert 'cancel after publish' in log and 'timer cancelled' not in log and len(s.pids()) == 1, log
 
 
 def shutdown_order(s):
     code = SCRIPT + r'''
+static void Late(void* unused) { printf("unexpected late timer\n"); }
+void ServiceInit(XS_HostInfo* h) {
+    if (xsTimerAfter(h, 60000, Late, NULL)) printf("timer accepted %s\n", h->Server->Name);
+}
 void ServiceUnit(XS_HostInfo* h) {
     xrtSleep(120);
     printf("unit complete %s\n", h->Server->Name);
@@ -517,7 +526,9 @@ void ServiceUnit(XS_HostInfo* h) {
 
     def check():
         log = s.log()
+        assert 'unexpected late timer' not in log
         for name in ('http', 'another'):
+            assert log.count('timer accepted ' + name) == 1, log
             marker = 'unit complete ' + name
             assert log.count(marker) == 1 and log.index(marker) < log.index('engine stopped'), log
 
