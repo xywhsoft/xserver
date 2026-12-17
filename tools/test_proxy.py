@@ -267,6 +267,40 @@ class Proxy(unittest.TestCase):
         with self.running():
             self.assertEqual(self.get('/')[0].status, 502)
 
+    def test_udp(self):
+        for ip in ['127.0.0.1', '0.0.0.0']:
+            with self.subTest(ip=ip), socket.socket(type=socket.SOCK_DGRAM) as back:
+                back.bind(('127.0.0.1', 0))
+                back.settimeout(1)
+                p = port(True)
+                options = {'endpoint': f'udp://127.0.0.1:{back.getsockname()[1]}',
+                           'max_connections': 2, 'idle_timeout': 300, 'max_datagram': 32}
+                self.cfg['services'] = [{'name': 'udp', 'class': 'udp', 'ip': ip,
+                                         'port': p, 'proxy': options}]
+                with self.running(), contextlib.ExitStack() as stack:
+                    a, b, c = [stack.enter_context(socket.socket(type=socket.SOCK_DGRAM)) for _ in range(3)]
+                    for s in [a, b, c]:
+                        s.connect(('127.0.0.1', p))
+                        s.settimeout(1)
+                    a.send(b'a')
+                    data, first = back.recvfrom(64)
+                    self.assertEqual(data, b'a')
+                    b.send(b'b')
+                    data, second = back.recvfrom(64)
+                    self.assertEqual(data, b'b')
+                    self.assertNotEqual(first, second)
+                    back.sendto(b'two', second)
+                    back.sendto(b'one', first)
+                    self.assertEqual(a.recv(32), b'one')
+                    self.assertEqual(b.recv(32), b'two')
+                    c.send(b'full')
+                    a.send(b'x'*33)
+                    a.send(b'next')
+                    self.assertEqual(back.recvfrom(64), (b'next', first))
+                    time.sleep(.42)
+                    c.send(b'after')
+                    self.assertEqual(back.recv(64), b'after')
+
     def test_tcp(self):
         class Echo(socketserver.StreamRequestHandler):
             def handle(self):

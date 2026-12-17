@@ -15,6 +15,8 @@
 #include "../runtime/listener_slot.h"
 #include "../script/script.h"
 
+#include "../proxy/udp.h"
+
 typedef struct XS_UdpRuntime {
 	XS_ServerInfo*		pServer;
 	XS_HostInfo*		pHost;		/* DefaultHost：回调挂载点 */
@@ -22,6 +24,7 @@ typedef struct XS_UdpRuntime {
 	XS_ServerGeneration*	pGeneration;
 	XS_ScriptRuntime*	pScript;
 	xatomic32		tStopping;
+	XS_PMap proxy;
 } XS_UdpRuntime;
 
 static void XS_UdpOnReceive(xnetudp* pUdp, const xnetudpmessage* pMsg, ptr pData)
@@ -37,7 +40,8 @@ static void XS_UdpOnReceive(xnetudp* pUdp, const xnetudpmessage* pMsg, ptr pData
 		return;
 	}
 	pScript = pRuntime->pScript;
-	if ( pScript != NULL && pScript->procEventDgram != NULL ) {
+	if ( pRuntime->proxy.buckets ) XS_PDatagramSend(&pRuntime->proxy,pUdp,pMsg);
+	else if ( pScript != NULL && pScript->procEventDgram != NULL ) {
 		XS_ScriptRuntime* pPrevious = XS_ScriptEnter(pScript);
 
 		pScript->procEventDgram(pRuntime->pHost, pUdp, pMsg);
@@ -83,7 +87,8 @@ static bool XS_UdpStartEx(
 	pRuntime->pGeneration = (XS_ServerGeneration*)pServer->Generation;
 	xrtAtomic32Init(&pRuntime->tStopping, 0);
 	pServer->Runtime = pRuntime;
-	if ( pScript == NULL || pScript->procEventDgram == NULL ) {
+	xvalue* proxy=XS_PGet(pServer->Custom,"proxy");
+	if ( !proxy && (pScript == NULL || pScript->procEventDgram == NULL) ) {
 		snprintf(sErr, iErrCap, "udp server '%s' requires script exporting EventDgram", pServer->Name);
 		return false;
 	}
@@ -95,8 +100,14 @@ static bool XS_UdpStartEx(
 	if ( pServer->RecvLimit > 0 ) {
 		tCfg.ReceiveSize = pServer->RecvLimit;
 	}
-	pRuntime->pScript = XS_ScriptAcquireHost(pServer->DefaultHost);
-	if ( pRuntime->pScript == NULL ) {
+	if ( proxy ) {
+		if ( pScript || !XS_PMapInit(&pRuntime->proxy,pServer,proxy,xrtNetAddrIsUnspecified(&tAddr)) ) {
+			snprintf(sErr,iErrCap,"udp server '%s' invalid proxy",pServer->Name);
+			return false;
+		}
+		if ( pRuntime->proxy.wildcard ) tCfg.ReceiveMeta=XNET_DGRAM_META_DESTINATION;
+	} else pRuntime->pScript = XS_ScriptAcquireHost(pServer->DefaultHost);
+	if ( !proxy && pRuntime->pScript == NULL ) {
 		snprintf(sErr, iErrCap, "udp server '%s' cannot acquire generation", pServer->Name);
 		return false;
 	}
@@ -156,6 +167,9 @@ static void XS_UdpUnit(void* data)
 {
 	XS_UdpRuntime* pRuntime = data;
 	if ( pRuntime == NULL ) return;
+	XS_PUnshare(pRuntime->proxy.group.quota);
+	xrtFree(pRuntime->proxy.group.lanes);
+	xrtFree(pRuntime->proxy.buckets);
 	XS_ScriptRelease(pRuntime->pScript);
 	if ( pRuntime->pListenerSlot != NULL ) {
 		XS_ListenerSlotDestroyEmpty(pRuntime->pListenerSlot);

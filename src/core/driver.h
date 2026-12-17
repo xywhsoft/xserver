@@ -178,7 +178,7 @@ static bool XS_ServerPrepare(XS_ServerInfo* s, bool bindEndpoint, bool initial, 
 		XS_HostInfo* h = XS_ServerHostAt(s, i);
 		if ( !initial ) h->State = h->Enabled ? XS_RUN_STARTING : XS_RUN_STOPPED;
 		if ( !h->Enabled ) continue;
-		if ( !strcmp(s->Class,"tcp") && XS_PGet(s->Custom,"proxy") ) {
+		if ( (!strcmp(s->Class,"tcp") || !strcmp(s->Class,"udp")) && XS_PGet(s->Custom,"proxy") ) {
 			if ( !XS_HostHasScript(h) ) continue;
 			snprintf(error,cap,"server '%s' cannot combine proxy and devfile",s->Name);
 			return false;
