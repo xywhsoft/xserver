@@ -267,6 +267,16 @@ class Proxy(unittest.TestCase):
         with self.running():
             self.assertEqual(self.get('/')[0].status, 502)
 
+    def test_access_log(self):
+        self.group['access_log'] = True
+        with self.running():
+            self.assertEqual(self.get('/ok?secret=private', Cookie='private')[0].status, 200)
+        log = (self.root/'xs.log').read_bytes()
+        self.assertIn(b'proxy group=python', log)
+        self.assertIn(b'status=200 phase=complete', log)
+        self.assertIn(b'queue_p99_le_ms=', log)
+        self.assertNotIn(b'private', log)
+
     def test_dns(self):
         self.group.update(endpoints=[f'http://localhost:{self.back.server_port}'], dns_refresh=1000)
         with self.running():

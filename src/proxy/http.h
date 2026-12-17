@@ -24,7 +24,9 @@ struct XS_PTx {
 	XS_PLink* link;
 	XS_PBackend* peer;
 	unsigned next, attempts;
-	bool wrote, resolving;
+	bool wrote, resolving, reused;
+	int status;
+	uint64 created, acquired, first, uploaded, downloaded;
 	XS_POutput request, response;
 	xhttp1bodyplan plan;
 	xhttp1body reader;
@@ -35,6 +37,8 @@ struct XS_PTx {
 	bool waiting, driving, again, sent, received, committed;
 	bool tunnel, requestDone, responseDone, closeClient, closeBackend;
 };
+
+#include "stats.h"
 
 static void XS_PDrive(XS_PTx* t);
 
@@ -212,7 +216,7 @@ static int XS_PAcquire(XS_PTx* t, uint64 now)
 	}
 	XS_PLink* p=l->idle;
 	while ( p && (p->site!=t->client->iSite || p->peer!=t->peer || !xrtNetAddrEqual(&p->address,&target)) ) p=p->next;
-	if ( p ) XS_PUncache(p);
+	if ( p ) { t->reused=true; XS_PUncache(p); }
 	else {
 		if ( !XS_PReserve(g) ) {
 			if ( !t->waiting && !XS_PAdmit(&g->quota->waiting,g->maxWait) ) return 503;
@@ -241,6 +245,7 @@ static int XS_PAcquire(XS_PTx* t, uint64 now)
 		xrtAtomic32FetchSub(&g->quota->waiting,1,XMEMORY_RELEASE);
 		t->waiting=false;
 	}
+	if ( !t->acquired ) t->acquired=now;
 	++p->refs;
 	p->tx=t;
 	t->link=p;
@@ -299,6 +304,7 @@ static int XS_PReadHead(XS_PTx* t)
 	const xnetbuf* b=XS_PInput(p->wire);
 	size_t n=xrtNetBufSize(b);
 	if ( !n ) return p->eof ? -1 : 0;
+	if ( !t->first ) t->first=XS_IdleNow();
 	unsigned char bytes[XS_PROXY_HEAD];
 	if ( n>sizeof(bytes) ) n=sizeof(bytes);
 	if ( xrtNetBufPeek(b,0,bytes,n)!=n ) return -1;
@@ -311,6 +317,7 @@ static int XS_PReadHead(XS_PTx* t)
 	xrtHttp1HeadInit(&h,fields,96);
 	xhttp1status rc=xrtHttp1ResponseParse((xbytesview){bytes,n},&h,&limits,&err);
 	if ( rc==XHTTP1_MORE ) return n==sizeof(bytes) || p->eof || !XS_PReadMore(p->wire) ? -1 : 0;
+	if ( rc==XHTTP1_READY ) t->status=h.Status;
 	if ( rc==XHTTP1_READY && h.Status==101 ) {
 		XS_HttpRecord* r=t->client;
 		if ( !t->sent || !r->route->websocket || !XS_PField(&r->tHead,"Upgrade") ||
@@ -346,7 +353,7 @@ static int XS_PStep(XS_PTx* t)
 	if ( !t->sent && !t->received ) {
 		if ( XS_PHas(&t->request) ) {
 			rc=XS_PFlush(p->wire,&t->request);
-			if ( rc>0 ) t->wrote=true;
+			if ( rc>0 ) { t->wrote=true; t->uploaded+=(uint64)rc; }
 			if ( rc<0 ) return 502;
 			if ( rc>0 ) { t->lastUpload=XS_IdleNow(); return 1; }
 			XS_HttpPause(r);
@@ -377,6 +384,7 @@ static int XS_PStep(XS_PTx* t)
 		rc=XS_PFlush(down,&t->response);
 		if ( rc<0 ) return 502;
 		if ( rc>0 ) {
+			t->downloaded+=(uint64)rc;
 			t->committed=true;
 			t->lastWrite=XS_IdleNow();
 			XS_RegistryTouch(&r->tReg);
@@ -394,6 +402,8 @@ static int XS_PStep(XS_PTx* t)
 		int back=XS_PPipe(p->wire,down,&p->paused);
 		if ( back<0 ) return 502;
 		if ( up || back ) {
+			t->uploaded+=(uint64)up;
+			t->downloaded+=(uint64)back;
 			XS_RegistryTouch(&r->tReg);
 			t->lastRead=XS_IdleNow();
 			return 1;
@@ -444,6 +454,7 @@ static void XS_PFinish(XS_PTx* t)
 	r->proxy=NULL;
 	XS_PUnwatch(&t->watch);
 	if ( t->waiting ) xrtAtomic32FetchSub(&g->quota->waiting,1,XMEMORY_RELEASE);
+	XS_PReport(t);
 	XS_PReturn(t,!r->bClosed && !t->error && !t->closeBackend && t->responseDone);
 	XS_HttpReleaseBody(r);
 	if ( !r->bClosed && t->error && !t->committed ) {
@@ -495,7 +506,7 @@ static int XS_PStart(XS_HttpRecord* r)
 	if ( !t ) return 503;
 	t->client=r;
 	t->next=xrtAtomic32FetchAdd(&r->route->group->cursor,1,XMEMORY_RELAXED);
-	t->start=XS_IdleNow();
+	t->created=t->start=XS_IdleNow();
 	t->requestDone=r->tPlan.Mode==XHTTP1_BODY_NONE || xrtHttp1BodyDone(&r->tBody);
 	t->closeClient=(r->tHead.Flags&XHTTP1_CONNECTION_CLOSE)!=0;
 	xrtStrBufInit(&t->request.bytes);
@@ -508,6 +519,7 @@ static int XS_PStart(XS_HttpRecord* r)
 		xrtFree(t);
 		return valid ? 503 : 400;
 	}
+	++t->watch.lane->active;
 	r->iPhase=XS_HTTP_PROXY;
 	r->proxy=t;
 	XS_HttpPause(r);

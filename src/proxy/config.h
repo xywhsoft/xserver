@@ -82,7 +82,7 @@ typedef struct XS_PGroup {
 	uint32 count, cooldown, dnsMs, staleMs;
 	xnetresolver* resolver;
 	xatomic32 cursor;
-	bool retry;
+	bool retry, log;
 	xtlsverifier* verifier;
 	xstrview verifyName;
 	uint32 maxOpen, maxIdle, maxWait, waitMs, connectMs, headerMs, readMs, writeMs, idleMs;
@@ -363,7 +363,7 @@ static bool XS_PConfigBuild(XS_PConfig* cfg, XS_ServerInfo* s, char* err, size_t
 		XS_PGroup* g=&cfg->groups[i];
 		xstrview name;
 		xvalue* v=xrtValueObjectAt(upstreams,i,&name);
-		if ( !XS_PKeys(v,"endpoints max_connections max_idle_per_worker max_waiting queue_timeout connect_timeout response_header_timeout read_idle_timeout write_idle_timeout keepalive_timeout tls_name ca failure_timeout retry_connect dns_refresh dns_stale") ||
+		if ( !XS_PKeys(v,"endpoints max_connections max_idle_per_worker max_waiting queue_timeout connect_timeout response_header_timeout read_idle_timeout write_idle_timeout keepalive_timeout tls_name ca failure_timeout retry_connect access_log dns_refresh dns_stale") ||
 		     !name.Size || name.Size>=sizeof(g->name) || !xrtHttpTokenValid(name) || !XS_POptions(g,v) ) goto invalid;
 		memcpy(g->name,name.Data,name.Size);
 		g->gen=s->Generation;
@@ -372,7 +372,7 @@ static bool XS_PConfigBuild(XS_PConfig* cfg, XS_ServerInfo* s, char* err, size_t
 		     !XS_PNumber(v,"failure_timeout",&g->cooldown,5000,50,3600000) ||
 		     !XS_PNumber(v,"dns_refresh",&g->dnsMs,60000,1000,86400000) ||
 		     !XS_PNumber(v,"dns_stale",&g->staleMs,30000,0,86400000) ||
-		     !XS_PBool(v,"retry_connect",&g->retry) ||
+		     !XS_PBool(v,"access_log",&g->log) || !XS_PBool(v,"retry_connect",&g->retry) ||
 		     !(g->quota=XS_PShare(s->Name,g->name)) ) goto invalid;
 		g->count=(uint32)xrtValueCount(list);
 		g->peers=xrtCalloc(g->count,sizeof(*g->peers));

@@ -15,7 +15,9 @@ struct XS_PLane {
 	XS_PGroup* group;
 	XS_PWatch *head, *cursor;
 	struct XS_PLink* idle;
-	unsigned index, cached;
+	unsigned index, cached, active;
+	uint64 finished, cancelled, failures, reused, retries;
+	uint64 waitHistogram[18];
 	bool armed;
 };
 
