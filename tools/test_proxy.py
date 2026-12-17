@@ -110,8 +110,8 @@ class Server(http.server.ThreadingHTTPServer):
 
 
 @contextlib.contextmanager
-def backend(context=None):
-    with Server(('127.0.0.1', 0), Backend) as server:
+def backend(context=None, listen=0):
+    with Server(('127.0.0.1', listen), Backend) as server:
         if context:
             server.socket = context.wrap_socket(server.socket, server_side=True)
         server.entered = threading.Event()
@@ -266,6 +266,28 @@ class Proxy(unittest.TestCase):
         self.group.update(tls_name='wrong.example')
         with self.running():
             self.assertEqual(self.get('/')[0].status, 502)
+
+    def test_balance(self):
+        with backend() as other:
+            self.group['endpoints'].append(f'http://127.0.0.1:{other.server_port}')
+            with self.running():
+                c = self.client()
+                peers = [json.loads(self.get('/ok', c)[1])[-1] for _ in range(6)]
+                self.assertEqual(peers, [self.back.server_port, other.server_port]*3)
+
+    def test_failover(self):
+        failed = port()
+        self.group['endpoints'].insert(0, f'http://127.0.0.1:{failed}')
+        self.group.update(failure_timeout=400, retry_connect=True, connect_timeout=250)
+        with self.running():
+            self.assertEqual(json.loads(self.get('/ok')[1])[-1], self.back.server_port)
+            with backend(listen=failed):
+                self.assertEqual(json.loads(self.get('/ok')[1])[-1], self.back.server_port)
+                time.sleep(.5)
+                self.assertEqual(json.loads(self.get('/ok')[1])[-1], failed)
+        with self.running():
+            self.assertIn(self.get('/post', method='POST', body=b'x')[0].status, (502, 504))
+            self.assertEqual(self.get('/ok')[0].status, 200)
 
     def test_udp(self):
         for ip in ['127.0.0.1', '0.0.0.0']:

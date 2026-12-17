@@ -8,6 +8,7 @@ typedef struct XS_PLink {
 	XS_PWatch watch;
 	struct XS_PLink *next, **prev;
 	XS_PGroup* group;
+	XS_PBackend* peer;
 	XS_PWire wire;
 	XS_PTx* tx;
 	uint64 expires;
@@ -19,6 +20,9 @@ struct XS_PTx {
 	XS_PWatch watch;
 	XS_HttpRecord* client;
 	XS_PLink* link;
+	XS_PBackend* peer;
+	unsigned next, attempts;
+	bool wrote;
 	XS_POutput request, response;
 	xhttp1bodyplan plan;
 	xhttp1body reader;
@@ -170,14 +174,14 @@ static bool XS_PDial(XS_PLink* p, XS_PLane* l)
 		xtlsclientconfig cfg;
 		xrtTlsClientConfigInit(&cfg);
 		cfg.Verifier=g->verifier;
-		cfg.VerifyName=g->verifyName.Size ? g->verifyName : g->endpoint.host;
+		cfg.VerifyName=g->verifyName.Size ? g->verifyName : p->peer->host;
 		xnetaddr literal;
 		if ( !xrtNetAddrTryParse(&literal,cfg.VerifyName,0) ) cfg.ServerName=cfg.VerifyName;
-		p->wire.tls=xrtTlsStreamConnect(g->gen->pServer->Engine,&g->endpoint.addr,l->index,
+		p->wire.tls=xrtTlsStreamConnect(g->gen->pServer->Engine,&p->peer->addr,l->index,
 			&tcp,&cfg,NULL,&g_PTlsEvents,p);
 		return p->wire.tls!=NULL;
 	}
-	p->wire.tcp=xrtNetStreamConnect(g->gen->pServer->Engine,&g->endpoint.addr,l->index,&tcp,&g_PEvents,p);
+	p->wire.tcp=xrtNetStreamConnect(g->gen->pServer->Engine,&p->peer->addr,l->index,&tcp,&g_PEvents,p);
 	return p->wire.tcp!=NULL;
 }
 
@@ -185,8 +189,18 @@ static int XS_PAcquire(XS_PTx* t, uint64 now)
 {
 	XS_PLane* l=t->watch.lane;
 	XS_PGroup* g=l->group;
+	if ( !t->peer ) {
+		for ( unsigned i=0;i<g->count;++i ) {
+			XS_PBackend* e=&g->peers[t->next++%g->count];
+			if ( xrtAtomic64Load(&e->failedUntil,XMEMORY_ACQUIRE)<=now ) {
+				t->peer=e;
+				break;
+			}
+		}
+		if ( !t->peer ) return 503;
+	}
 	XS_PLink* p=l->idle;
-	while ( p && p->site!=t->client->iSite ) p=p->next;
+	while ( p && (p->site!=t->client->iSite || p->peer!=t->peer) ) p=p->next;
 	if ( p ) XS_PUncache(p);
 	else {
 		if ( !XS_PReserve(g) ) {
@@ -201,6 +215,7 @@ static int XS_PAcquire(XS_PTx* t, uint64 now)
 			return 503;
 		}
 		p->group=g;
+		p->peer=t->peer;
 		p->site=t->client->iSite;
 		p->refs=1;
 		if ( !XS_PDial(p,l) ) {
@@ -286,7 +301,7 @@ static int XS_PReadHead(XS_PTx* t)
 		XS_HttpRecord* r=t->client;
 		if ( !t->sent || !r->route->websocket || !XS_PField(&r->tHead,"Upgrade") ||
 		     !XS_PUpgrade(&r->tHead,&h) ||
-		     !XS_PResponseHead(&t->response.bytes,&h,t->plan,false,r->route,&p->group->endpoint) )
+		     !XS_PResponseHead(&t->response.bytes,&h,t->plan,false,r->route,p->peer) )
 			return -1;
 		t->received=t->tunnel=t->closeClient=t->closeBackend=true;
 		return XS_PConsume(p->wire,h.Bytes) ? 1 : -1;
@@ -298,7 +313,7 @@ static int XS_PReadHead(XS_PTx* t)
 	t->closeBackend=(h.Flags&XHTTP1_CONNECTION_CLOSE) || t->plan.Mode==XHTTP1_BODY_CLOSE ||
 		h.Version==XHTTP_VERSION_1_0 || !t->sent;
 	if ( !t->sent ) t->closeClient=true;
-	if ( !XS_PResponseHead(&t->response.bytes,&h,t->plan,t->closeClient,t->client->route,&p->group->endpoint) ||
+	if ( !XS_PResponseHead(&t->response.bytes,&h,t->plan,t->closeClient,t->client->route,p->peer) ||
 	     !xrtHttp1BodyInit(&t->reader,&t->plan,t->trailers,XS_HTTP_MAX_TRAILERS,NULL) ) return -1;
 	t->responseDone=xrtHttp1BodyDone(&t->reader) || t->plan.Mode==XHTTP1_BODY_NONE;
 	return XS_PConsume(p->wire,h.Bytes) ? 1 : -1;
@@ -317,6 +332,7 @@ static int XS_PStep(XS_PTx* t)
 	if ( !t->sent && !t->received ) {
 		if ( XS_PHas(&t->request) ) {
 			rc=XS_PFlush(p->wire,&t->request);
+			if ( rc>0 ) t->wrote=true;
 			if ( rc<0 ) return 502;
 			if ( rc>0 ) { t->lastUpload=XS_IdleNow(); return 1; }
 			XS_HttpPause(r);
@@ -385,6 +401,27 @@ static int XS_PStep(XS_PTx* t)
 	return rc;
 }
 
+/* Never replay bytes. A connection failure can switch to one other
+ * address only before the first write, for a bodyless GET or HEAD. */
+static bool XS_PRetry(XS_PTx* t)
+{
+	XS_PGroup* g=t->watch.lane->group;
+	XS_HttpRecord* r=t->client;
+	if ( !t->peer || g->count<2 || (t->error!=502 && t->error!=504) ||
+	     (t->error==504 && t->link && t->link->connected && (!t->sent || t->link->paused)) )
+		return false;
+	xrtAtomic64Store(&t->peer->failedUntil,XS_IdleNow()+g->cooldown,XMEMORY_RELEASE);
+	if ( !g->retry || t->attempts || t->wrote || t->committed || t->received ||
+	     r->tPlan.Mode!=XHTTP1_BODY_NONE || XS_PField(&r->tHead,"Upgrade") ||
+	     (r->tHead.MethodCode!=XHTTP_METHOD_GET && r->tHead.MethodCode!=XHTTP_METHOD_HEAD) ) return false;
+	++t->attempts;
+	XS_PReturn(t,false);
+	t->error=0;
+	t->peer=NULL;
+	t->start=XS_IdleNow();
+	return true;
+}
+
 static void XS_PFinish(XS_PTx* t)
 {
 	XS_HttpRecord* r=t->client;
@@ -423,11 +460,14 @@ static void XS_PDrive(XS_PTx* t)
 	int rc=0;
 	do {
 		t->again=false;
-		if ( !held || r->bClosed || t->error ) break;
-		if ( !t->link ) t->error=XS_PAcquire(t,XS_IdleNow());
-		if ( !t->link || t->error ) break;
-		rc=XS_PStep(t);
+		if ( !held || r->bClosed ) break;
+		if ( !t->link && !t->error ) t->error=XS_PAcquire(t,XS_IdleNow());
+		rc=t->error || !t->link ? 0 : XS_PStep(t);
 		if ( rc>2 ) t->error=rc;
+		if ( t->error ) {
+			if ( r->bClosed || !XS_PRetry(t) ) break;
+			rc=1;
+		}
 	} while ( rc!=2 && (rc==1 || t->again) );
 	if ( t->error || r->bClosed || !held || rc==2 ) XS_PFinish(t);
 	else t->driving=false;
@@ -440,6 +480,7 @@ static int XS_PStart(XS_HttpRecord* r)
 	XS_PTx* t=xrtCalloc(1,sizeof(*t));
 	if ( !t ) return 503;
 	t->client=r;
+	t->next=xrtAtomic32FetchAdd(&r->route->group->cursor,1,XMEMORY_RELAXED);
 	t->start=XS_IdleNow();
 	t->requestDone=r->tPlan.Mode==XHTTP1_BODY_NONE || xrtHttp1BodyDone(&r->tBody);
 	t->closeClient=(r->tHead.Flags&XHTTP1_CONNECTION_CLOSE)!=0;

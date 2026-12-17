@@ -65,13 +65,18 @@ typedef struct XS_PBackend {
 	xnetaddr addr;
 	xstrview url, host;
 	bool tls;
+	xatomic64 failedUntil;
 } XS_PBackend;
 
 typedef struct XS_PGroup {
 	char name[96];
 	XS_ServerGeneration* gen;
 	XS_PQuota* quota;
-	XS_PBackend endpoint;
+	XS_PBackend endpoint; /* fixed L4 target */
+	XS_PBackend* peers;
+	uint32 count, cooldown;
+	xatomic32 cursor;
+	bool retry;
 	xtlsverifier* verifier;
 	xstrview verifyName;
 	uint32 maxOpen, maxIdle, maxWait, waitMs, connectMs, headerMs, readMs, writeMs, idleMs;
@@ -200,7 +205,7 @@ static bool XS_PEndpoint(XS_PBackend* e, xvalue* v, XS_ServerInfo* s)
 static bool XS_PTrust(XS_PGroup* g,xvalue* options)
 {
 	xvalue *ca=XS_PGet(options,"ca"), *verify=XS_PGet(options,"tls_name");
-	if ( !g->endpoint.tls ) return !ca && !verify;
+	if ( !g->peers[0].tls ) return !ca && !verify;
 	xstrview file;
 	if ( verify && !XS_PText(verify,&g->verifyName,253) ) return false;
 	if ( ca && !XS_PText(ca,&file,4095) ) return false;
@@ -330,14 +335,26 @@ static bool XS_PConfigBuild(XS_PConfig* cfg, XS_ServerInfo* s, char* err, size_t
 		XS_PGroup* g=&cfg->groups[i];
 		xstrview name;
 		xvalue* v=xrtValueObjectAt(upstreams,i,&name);
-		if ( !XS_PKeys(v,"endpoints max_connections max_idle_per_worker max_waiting queue_timeout connect_timeout response_header_timeout read_idle_timeout write_idle_timeout keepalive_timeout tls_name ca") ||
+		if ( !XS_PKeys(v,"endpoints max_connections max_idle_per_worker max_waiting queue_timeout connect_timeout response_header_timeout read_idle_timeout write_idle_timeout keepalive_timeout tls_name ca failure_timeout retry_connect") ||
 		     !name.Size || name.Size>=sizeof(g->name) || !xrtHttpTokenValid(name) || !XS_POptions(g,v) ) goto invalid;
 		memcpy(g->name,name.Data,name.Size);
 		g->gen=s->Generation;
 		xvalue* list=XS_PGet(v,"endpoints");
-		if ( !list || xrtValueType(list)!=XVALUE_ARRAY || xrtValueCount(list)!=1 ||
-		     !XS_PEndpoint(&g->endpoint,xrtValueArrayGet(list,0),s) ||
+		if ( !list || xrtValueType(list)!=XVALUE_ARRAY || !xrtValueCount(list) || xrtValueCount(list)>64 ||
+		     !XS_PNumber(v,"failure_timeout",&g->cooldown,5000,50,3600000) ||
+		     !XS_PBool(v,"retry_connect",&g->retry) ||
 		     !(g->quota=XS_PShare(s->Name,g->name)) ) goto invalid;
+		g->count=(uint32)xrtValueCount(list);
+		g->peers=xrtCalloc(g->count,sizeof(*g->peers));
+		if ( !g->peers ) goto invalid;
+		xrtAtomic32Init(&g->cursor,0);
+		for ( unsigned j=0;j<g->count;++j ) {
+			XS_PBackend* e=&g->peers[j];
+			if ( !XS_PEndpoint(e,xrtValueArrayGet(list,j),s) || e->tls!=g->peers[0].tls ) goto invalid;
+			for ( unsigned k=0;k<j;++k )
+				if ( xrtStrCaseEqual(e->url,g->peers[k].url) ) goto invalid;
+			xrtAtomic64Init(&e->failedUntil,0);
+		}
 		if ( !XS_PTrust(g,v) ) {
 			snprintf(err,cap,"upstream '%s': invalid TLS options or CA trust store",g->name);
 			return false;
@@ -358,6 +375,7 @@ static void XS_PConfigFree(XS_PConfig* cfg)
 	if ( cfg->sites ) for ( unsigned i=0;i<cfg->siteCount;i++ ) xrtFree(cfg->sites[i].routes);
 	if ( cfg->groups ) for ( unsigned i=0;i<cfg->count;i++ ) {
 		if ( cfg->groups[i].verifier ) xrtTlsVerifierRelease(cfg->groups[i].verifier);
+		xrtFree(cfg->groups[i].peers);
 		XS_PUnshare(cfg->groups[i].quota);
 		xrtFree(cfg->groups[i].lanes);
 	}
