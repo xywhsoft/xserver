@@ -1,0 +1,367 @@
+"""End-to-end supervisor tests on disposable loopback sites. No product files are overwritten."""
+import argparse
+from contextlib import contextmanager
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+WINDOWS = os.name == 'nt'
+
+SCRIPT = r'''
+#include <xsbase.h>
+#include <stdlib.h>
+#include <stdio.h>
+static int Is(XS_HttpReq* req, const char* path) {
+    return req->head->Target.Size == strlen(path) &&
+        !memcmp(req->head->Target.Data, path, strlen(path));
+}
+XS_RequestResult RequestProc(XS_HttpReq* req) {
+    if (Is(req, "/exit")) exit(23);
+    if (Is(req, "/hang")) xrtSleep(10000);
+    if (Is(req, "/pause")) xrtSleep(1500);
+    if (Is(req, "/short")) xrtSleep(120);
+    if (Is(req, "/touch")) xsGuardProgress(req->host);
+    if (Is(req, "/reload")) xsReloadAllSubmit();
+    if (Is(req, "/ready") || Is(req, "/touch") || Is(req, "/short") || Is(req, "/reload")) {
+        static const char reply[]="HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nready";
+        size_t n;
+        if (req->tls) xrtTlsStreamSend(req->tls,reply,sizeof(reply)-1,&n);
+        else xrtNetStreamSend(req->tcp,reply,sizeof(reply)-1);
+        return XS_OK;
+    }
+    return XS_FALLBACK;
+}
+'''
+
+
+def port(udp=False):
+    with socket.socket(type=socket.SOCK_DGRAM if udp else socket.SOCK_STREAM) as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
+def get(endpoint, path='/ready'):
+    conn = http.client.HTTPConnection('127.0.0.1', endpoint, timeout=3)
+    try:
+        conn.request('GET', path)
+        res = conn.getresponse()
+        return res.status, res.read()
+    finally:
+        conn.close()
+
+
+def fire(endpoint, path):
+    with socket.create_connection(('127.0.0.1', endpoint), timeout=2) as s:
+        s.sendall(f'GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n'.encode())
+
+
+class Site:
+    def __init__(self, exe, root):
+        self.exe = exe
+        self.env = os.environ.copy()
+        self.site = root / '站点'
+        self.site.mkdir()
+        self.diag = root / '诊断'
+        self.trace = root / 'trace.log'
+        self.config = self.site / 'xs.json'
+        (self.site / 'web').mkdir()
+        (self.site / 'app.c').write_text(SCRIPT, encoding='utf8')
+        self.port = port()
+        self.guard = {
+            'enabled': True, 'startup_timeout': 8000, 'stop_timeout': 1000,
+            'workers': {'interval': 100, 'warn_after': 400, 'capture_after': 700,
+                        'restart_after': 1000},
+            'restart': {'delay': 100, 'window': 20000, 'max_attempts': 2},
+            'diagnostics': {'directory': '../诊断', 'on_hang': 'off', 'timeout': 3000},
+            'probes': {'interval': 200, 'timeout': 700, 'failures': 2, 'confirm_after': 300,
+                       'targets': [{'service': 'http', 'type': 'http', 'body': 'ready'}]}}
+        self.service = {'class': 'http', 'enabled': True, 'ip': '127.0.0.1', 'name': 'http',
+                        'port': self.port, 'host_default': {'name': 'app', 'path': 'web',
+                        'devfile': 'app.c', 'devlang': 'c'}}
+        self.data = {'engine': {'workers': 2}, 'guard': self.guard, 'services': [self.service]}
+
+    def save(self):
+        self.config.write_text(json.dumps(self.data, ensure_ascii=False), encoding='utf8')
+
+    def log(self):
+        return self.trace.read_text(encoding='utf8', errors='replace')
+
+    def wait(self, token, count=1, timeout=10):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            trace = self.log()
+            if trace.count(token) >= count:
+                return
+            if self.proc.poll() is not None:
+                break
+            time.sleep(.035)
+        raise AssertionError((token, count, self.log()[-3000:]))
+
+    def pids(self):
+        return [int(x) for x in re.findall(r'pid=(\d+) started parent=', self.log())]
+
+    def incidents(self):
+        return [json.loads(f.read_text(encoding='utf8')) for f in self.diag.glob('xs-incident-*.json')]
+
+    @contextmanager
+    def running(self, packed=False, ready=True):
+        self.save()
+        cmd = [self.exe, self.config]
+        if packed:
+            app = self.site.parent / ('packed.exe' if WINDOWS else 'packed')
+            subprocess.run([self.exe, 'pack', self.site, '-o', app], check=True, capture_output=True)
+            shutil.copymode(self.exe, app)
+            cmd = [app]
+            self.diag = self.site.parent / '诊断'
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP if WINDOWS else 0
+        with self.trace.open('wb') as trace:
+            self.proc = subprocess.Popen(cmd, cwd=self.site.parent, stdout=trace, env=self.env,
+                                         stderr=subprocess.STDOUT, creationflags=flags)
+            try:
+                if ready:
+                    self.wait('ready workers=')
+                yield
+            finally:
+                if self.proc.poll() is None:
+                    self.proc.send_signal(signal.CTRL_BREAK_EVENT if WINDOWS else signal.SIGTERM)
+                    try:
+                        self.proc.wait(timeout=8)
+                    except subprocess.TimeoutExpired:
+                        self.proc.kill()
+                        self.proc.wait()
+                        raise
+        if ready:
+            assert self.proc.returncode == 0, self.log()
+            assert 'supervisor stopped code=0' in self.log(), self.log()
+
+    def reject(self, expected):
+        self.save()
+        result = subprocess.run([self.exe, self.config], capture_output=True, timeout=8)
+        assert result.returncode != 0 and expected.encode() in result.stdout + result.stderr, result
+
+
+def config_checks(s):
+    s.guard['workers']['interval'] = -1
+    s.reject('guard.interval')
+    s.guard['workers']['interval'] = 100
+    s.guard['probes']['targets'][0]['service'] = 'typo'
+    s.reject('service/protocol')
+    s.guard['probes']['targets'][0]['service'] = 'http'
+    s.guard['diagnostics']['directory'] = 'web/private'
+    s.reject('diagnostics.directory')
+    s.guard['diagnostics']['directory'] = '../诊断'
+    s.guard['enabled'] = False
+    with s.running(ready=False):
+        s.wait('[xs] running')
+        assert get(s.port) == (200, b'ready')
+        assert '[guard]' not in s.log()
+
+
+def lifecycle(s):
+    with s.running():
+        s.wait('probe ok service=http')
+        assert get(s.port, '/short') == (200, b'ready')
+        s.reject('lock unavailable')
+        for i in range(2):
+            fire(s.port, '/exit')
+            s.wait('probe ok service=http', i + 2)
+            assert get(s.port) == (200, b'ready')
+        fire(s.port, '/exit')
+        s.wait('restart limit reached')
+        assert len(set(s.pids())) == 3
+        assert len([x for x in s.incidents() if x['reason'] == 'unexpected_exit']) == 3
+    assert len(s.pids()) == 3
+
+
+def stalled(s):
+    s.data['engine']['workers'] = 1
+    s.guard['diagnostics']['on_hang'] = 'stacks'
+    with s.running():
+        s.wait('probe ok service=http')
+        fire(s.port, '/hang')
+        s.wait('probe ok service=http', 2, timeout=16)
+        assert len(set(s.pids())) == 2
+        snapshot = next(x for x in s.incidents() if x['reason'] == 'all_workers_stalled')
+        w = snapshot['workers'][0]
+        assert w['posted'] > w['ack'] and w['tid'] and w['script'] and w['callback']
+        assert abs(time.time() - snapshot['time_ms'] / 1000) < 60
+        assert snapshot['history']
+        assert any(row['id'] == w['script'] and row['service'] == 'http' and
+                   row['RequestProc'] != '0' for row in snapshot['scripts'])
+        if WINDOWS:
+            dump = next(s.diag.glob('*.dmp'))
+            assert dump.read_bytes()[:4] == b'MDMP'
+        assert get(s.port) == (200, b'ready')
+
+
+def partial(s):
+    with s.running():
+        s.wait('probe ok service=http')
+        fire(s.port, '/pause')
+        s.wait('incident=worker_stall')
+        s.wait('worker recovered')
+        assert any(x['reason'] == 'worker_stall' for x in s.incidents())
+        assert len(s.pids()) == 1
+
+
+def service_checks(s):
+    s.guard['probes']['targets'][0]['body'] = 'mismatch'
+    s.guard['probes']['targets'][0]['action'] = 'restart_if_confirmed'
+    with s.running():
+        s.wait('incident=probe_failure')
+        assert get(s.port) == (200, b'ready')
+        time.sleep(.45)
+        assert len(s.pids()) == 1 and len(s.incidents()) == 1
+        assert s.incidents()[0]['service'] == 'http'
+    s.guard['probes']['targets'][0]['action'] = 'restart'
+    with s.running():
+        s.wait('ready workers=', 2)
+        assert len(set(s.pids())) == 2
+
+
+def reload_checks(s):
+    with s.running():
+        s.wait('probe ok service=http')
+        s.guard['stop_timeout'] = 1234
+        s.save()
+        get(s.port, '/reload')
+        time.sleep(.4)
+        assert s.log().count('target=http generation=') == 1
+        s.guard['stop_timeout'] = 1000
+        new = port()
+        s.service['port'] = new
+        s.save()
+        get(s.port, '/reload')
+        s.wait('probe ok service=http', 2)
+        assert f'port={new}' in s.log() and get(new) == (200, b'ready')
+        assert 'probe failed' not in s.log()
+
+
+def packed(s):
+    s.guard['diagnostics']['directory'] = '诊断'
+    with s.running(packed=True):
+        s.wait('probe ok service=http')
+        fire(s.port, '/exit')
+        s.wait('probe ok service=http', 2)
+        assert len(s.pids()) == s.log().count('config loaded: app-pack:') - 1 == 2
+
+
+def startup_failure(s):
+    (s.site / 'app.c').write_text('invalid C', encoding='utf8')
+    with s.running(ready=False):
+        assert s.proc.wait(timeout=8) == 1
+        assert len(s.pids()) == 1 and 'incident=startup_failed' in s.log()
+
+
+def parent_death(s):
+    with s.running(ready=False):
+        s.wait('probe ok service=http')
+        if WINDOWS:
+            import ctypes
+            kernel = ctypes.WinDLL('kernel32')
+            kernel.OpenProcess.restype = ctypes.c_void_p
+            process = ctypes.c_void_p(kernel.OpenProcess(0x100000, False, s.pids()[0]))
+            assert process.value
+        s.proc.kill()
+        s.proc.wait(timeout=4)
+        if WINDOWS:
+            try:
+                assert kernel.WaitForSingleObject(process, 5000) == 0, 'orphaned business process'
+            finally:
+                kernel.CloseHandle(process)
+        else:
+            end = time.monotonic() + 5
+            while time.monotonic() < end:
+                try:
+                    with socket.create_connection(('127.0.0.1', s.port), timeout=.5):
+                        pass
+                except ConnectionRefusedError:
+                    break
+                time.sleep(.05)
+            else:
+                raise AssertionError('orphaned business listener')
+    with s.running():
+        s.wait('probe ok service=http')
+
+
+def startup_timeout(s):
+    s.guard['startup_timeout'] = 600
+    s.guard['stop_timeout'] = 300
+    (s.site / 'app.c').write_text(SCRIPT + 'void ServiceInit(XS_HostInfo* h){xrtSleep(8000);}')
+    with s.running(ready=False):
+        s.wait('incident=startup_timeout')
+        s.wait('incident=stop_timeout')
+        s.wait('started parent=', 2)
+        assert len(set(s.pids())) == 2 and 'ready workers=' not in s.log()
+
+
+def retention(s):
+    s.diag.mkdir()
+    s.guard['restart']['on_unexpected_exit'] = False
+    old = s.diag / 'xs-incident-1-2-3.json'
+    old.write_text('{}')
+    os.utime(old, (1000000000, 1000000000))
+    other = s.diag / 'keep.txt'
+    other.write_text('unrelated')
+    s.guard['diagnostics']['max_bytes'] = 8192
+    large = s.diag / 'xs-incident-2-3-4.dmp'
+    large.write_bytes(b'x' * 10000)
+    with s.running(ready=False):
+        s.wait('probe ok service=http')
+        assert not old.exists() and not large.exists() and other.is_file()
+        fire(s.port, '/exit')
+        assert s.proc.wait(timeout=6) == 1
+        assert len(s.pids()) == 1 and s.incidents()[0]['code'] == 23
+
+
+def worker_policy(s):
+    s.guard.pop('probes')
+    s.guard['workers']['single_stall'] = 'restart'
+    with s.running():
+        fire(s.port, '/hang')
+        s.wait('incident=worker_stall')
+        s.wait('ready workers=', 2)
+        assert len(set(s.pids())) == 2 and get(s.port) == (200, b'ready')
+
+
+def stop_backoff(s):
+    s.guard['restart']['delay'] = 5000
+    with s.running():
+        fire(s.port, '/exit')
+        s.wait('backoff_ms=5000')
+    assert len(s.pids()) == 1
+
+
+def disabled(s):
+    s.service['enabled'] = False
+    s.guard['probes']['targets'][0]['action'] = 'restart'
+    with s.running():
+        time.sleep(1)
+        assert 'probe failed' not in s.log() and len(s.pids()) == 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--exe', type=Path, required=True)
+    args = parser.parse_args()
+    cases = [config_checks, lifecycle, stalled, partial, service_checks, reload_checks,
+             packed, startup_failure, parent_death, startup_timeout, retention,
+             worker_policy, stop_backoff, disabled]
+    for case in cases:
+        with tempfile.TemporaryDirectory(prefix='xs-guard-') as root:
+            if case(Site(args.exe.resolve(), Path(root))) is False:
+                continue
+            print('PASS guard', case.__name__, flush=True)
+
+
+if __name__ == '__main__':
+    main()
