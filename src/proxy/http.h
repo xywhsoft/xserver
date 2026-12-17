@@ -14,7 +14,7 @@ typedef struct XS_PLink {
 	xnetaddr address;
 	XS_PTx* tx;
 	uint64 expires;
-	unsigned site, refs;
+	unsigned site, refs, trim;
 	bool connected, eof, closed, paused;
 } XS_PLink;
 
@@ -69,6 +69,7 @@ static void XS_PIdle(XS_PWatch* w, uint64 now)
 {
 	XS_PLink* p=(XS_PLink*)w;
 	if ( now>=p->expires || XS_GenerationIsRetired(p->group->gen) ||
+	     p->trim!=xrtAtomic32Load(&p->group->quota->trim,XMEMORY_RELAXED) ||
 	     xrtAtomic32Load(&p->group->quota->waiting,XMEMORY_RELAXED) ) {
 		XS_PUncache(p);
 		XS_PAbort(p->wire);
@@ -84,6 +85,10 @@ static void XS_PReturn(XS_PTx* t, bool reuse)
 	t->link=NULL;
 	p->tx=NULL;
 	if ( !p->closed ) {
+		/* With no queue, an incompatible idle link must not own the last slot. */
+		p->trim=xrtAtomic32Load(&g->quota->trim,XMEMORY_RELAXED);
+		if ( !g->maxWait && xrtAtomic32Load(&g->quota->open,XMEMORY_ACQUIRE)>=g->maxOpen )
+			reuse=false;
 		if ( reuse && !p->eof && !XS_GenerationIsRetired(g->gen) && l->cached<g->maxIdle &&
 		     !xrtNetBufSize(XS_PInput(p->wire)) && XS_PWatchStart(l,&p->watch,XS_PIdle) ) {
 			p->expires=XS_IdleNow()+g->idleMs;
@@ -218,7 +223,19 @@ static int XS_PAcquire(XS_PTx* t, uint64 now)
 	while ( p && (p->site!=t->client->iSite || p->peer!=t->peer || !xrtNetAddrEqual(&p->address,&target)) ) p=p->next;
 	if ( p ) { t->reused=true; XS_PUncache(p); }
 	else {
-		if ( !XS_PReserve(g) ) {
+		bool reserved=XS_PReserve(g);
+		if ( !reserved && !g->maxWait ) {
+			/* Other workers trim on their own clocks. Keep charging the socket
+			 * until its real Close, including when abort is asynchronous. */
+			xrtAtomic32FetchAdd(&g->quota->trim,1,XMEMORY_RELAXED);
+			if ( l->idle ) {
+				XS_PLink* stale=l->idle;
+				XS_PUncache(stale);
+				XS_PAbort(stale->wire);
+				reserved=XS_PReserve(g);
+			}
+		}
+		if ( !reserved ) {
 			if ( !t->waiting && !XS_PAdmit(&g->quota->waiting,g->maxWait) ) return 503;
 			t->waiting=true;
 			return 0;

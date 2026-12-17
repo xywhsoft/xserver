@@ -247,6 +247,18 @@ class Proxy(unittest.TestCase):
                 self.assertEqual(self.get('/post', c, method='POST', body=b)[1], b'sample')
             self.assertEqual(self.get('/invalid', c)[0].status, 502)
 
+    def test_no_queue_cross_site(self):
+        self.group.update(max_connections=1, max_waiting=0, max_idle_per_worker=1)
+        for workers in (1, 3):
+            self.cfg['engine']['workers'] = workers
+            with self.running():
+                for _ in range(4):
+                    for host in ('api.test', 'www.test'):
+                        with contextlib.closing(self.client()) as c:
+                            res, body = self.get('/api/other', c, host)
+                            self.assertEqual(res.status, 200)
+                            self.assertEqual(json.loads(body)[2]['Host'], host)
+
     def test_timeouts(self):
         self.group.update(max_connections=1, max_waiting=1, queue_timeout=100,
                           response_header_timeout=650)
