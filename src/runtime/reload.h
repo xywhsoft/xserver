@@ -714,6 +714,10 @@ static bool XS_ReloadClassSupported(XS_ServerInfo* pServer, const char* sScope)
 
 static bool XS_ReloadEngineConfigCompatible(const XS_App* pCurrent, const XS_App* pFresh)
 {
+	if ( !XS_ValueEquals(pCurrent->Guard, pFresh->Guard) ) {
+		XS_ReloadSetError("guard policy changed; restart required");
+		return false;
+	}
 	const char* changed =
 		pCurrent->StreamLimit != pFresh->StreamLimit ? "stream_limit" :
 		pCurrent->StreamBufferLimit != pFresh->StreamBufferLimit ? "stream_buffer_limit" :

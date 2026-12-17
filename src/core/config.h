@@ -41,6 +41,7 @@ typedef struct XS_App {
 	int64			RetiredLimit;
 	int64			WsMemoryLimit;
 	uint32			EngineWorkers;		/* 0 = xrt 默认 */
+	xvalue*			Guard;			/* immutable process supervision policy */
 	uint32			ServerCount;
 	XS_ServerInfo**		Servers;
 	xnetengine*		Engine;			/* 引擎装配后由 engine.h 回填 */
@@ -637,6 +638,7 @@ static bool XS_ConfigBuild(const char* sSource, xvalue* pRoot, XS_App* pApp)
 		return false;
 	}
 	pApp->Root = pRoot;
+	pApp->Guard = xrtValueObjectTake(pRoot, XRT_STR_LITERAL("guard"));
 
 	/* 根级 engine 旋钮：进程级 worker 和跨代资源上限，其余留在根 Custom */
 	pEngine = xrtValueObjectGet(pRoot, XRT_STR_LITERAL("engine"));
@@ -840,6 +842,8 @@ static void XS_ConfigFree(XS_App* pApp)
 		xrtFree(pApp->Acme);
 		pApp->Acme = NULL;
 	}
+	xrtValueRelease(pApp->Guard);
+	pApp->Guard = NULL;
 	if ( pApp->Root ) {
 		xrtValueRelease(pApp->Root);
 	}

@@ -24,6 +24,7 @@
 #include "src/sdk/xsbase.h"
 #include "src/core/config.h"
 #include "src/core/engine.h"
+#include "src/guard/config.h"
 #include "src/core/api.h"
 #include "src/core/assemble.h"
 #include "src/core/appnode.h"
