@@ -49,6 +49,7 @@ static void XS_GTrackCallback(XS_ScriptRuntime* script, XS_ScriptRuntime* contex
 		XS_ServerGeneration* gen=script->pHost->Server->Generation;
 		snprintf(w->callback,sizeof(w->callback),"%s",callback);
 		XS_GWRITE(w->generation,gen ? gen->iCookie : 0);
+		XS_GWRITE(w->progressAt,0);
 		XS_GWRITE(w->entered,XS_IdleNow());
 	}
 	XS_GWRITE(w->script,script ? script->tGeneration : 0);
@@ -97,6 +98,16 @@ bool xsGuardProgress(const XS_HostInfo* host)
 		if ( g_GuardPlan.target[i].kind==G_PROGRESS && XS_GREAD(e->generation)==gen->iCookie ) {
 			__atomic_add_fetch(&e->progress,1,__ATOMIC_RELEASE);
 			matched=true;
+		}
+	}
+	/* 后台线程、其他服务和旧代上报的进度不能推迟当前回调的复核。 */
+	if ( matched && g_XS_CurrentScript && g_XS_CurrentScript->pHost==host &&
+	     !XS_GREAD(g_GuardBus->stopping) && !XS_GREAD(g_GuardBus->failed) ) {
+		xnetworker* worker=xrtNetEngineCurrent(host->Server->Engine);
+		if ( worker && xrtNetWorkerIndex(worker)<XS_GUARD_WORKERS ) {
+			XS_GWorker* w=&g_GuardBus->worker[xrtNetWorkerIndex(worker)];
+			if ( XS_GREAD(w->script)==g_XS_CurrentScript->tGeneration &&
+			     XS_GREAD(w->generation)==gen->iCookie ) XS_GWRITE(w->progressAt,XS_IdleNow());
 		}
 	}
 	return matched;

@@ -361,6 +361,31 @@ def chunked(s):
         assert get(s.port) == (200, b'ready')
 
 
+def worker_progress(s):
+    s.guard['probes']['targets'] = [dict(service='http', type='progress', action='log')]
+    s.guard['workers']['single_stall'] = 'restart'
+    s.guard['stop_timeout'] = 3000
+    code = SCRIPT.replace('if (Is(req, "/pause")) xrtSleep(1500);', r'''
+    if (Is(req, "/pause")) {
+        for (int i=0; i<16; i++) {
+            if (xsGuardProgress(req->host)) printf("job unit %d\n", i);
+            xrtSleep(100);
+        }
+    }''')
+    (s.site / 'app.c').write_text(code, encoding='utf8')
+    with s.running():
+        fire(s.port, '/pause')
+        s.wait('incident=worker_stall')
+        s.wait('job unit 15')
+        s.wait('worker recovered')
+        assert len(s.pids()) == 1, s.log()
+    s.guard['workers']['progress_grace'] = 100
+    with s.running():
+        fire(s.port, '/pause')
+        s.wait('ready workers=', 2)
+        assert len(s.pids()) == 2, s.log()
+
+
 def worker_policy(s):
     s.guard.pop('probes')
     s.guard['workers']['single_stall'] = 'restart'
@@ -534,7 +559,7 @@ def main():
     args = parser.parse_args()
     cases = [config_checks, lifecycle, stalled, partial, service_checks, reload_checks,
              protocols, packed, startup_failure, progress, parent_death, startup_timeout,
-             retention, chunked, tls_probe, worker_policy, stop_backoff, disabled, timer_owner, shutdown_order, init_timers]
+             retention, chunked, tls_probe, worker_policy, worker_progress, stop_backoff, disabled, timer_owner, shutdown_order, init_timers]
     if b'xmqtt' in subprocess.check_output([args.exe.resolve(), '--version']):
         cases.append(mqtt)
     for case in cases:

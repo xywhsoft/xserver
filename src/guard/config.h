@@ -20,7 +20,7 @@ typedef struct {
 
 typedef struct {
 	bool enabled, restartExit, crash;
-	int startup, stop, interval, warn, capture, restartAfter;
+	int startup, stop, interval, warn, capture, restartAfter, progressGrace;
 	XS_GuardAction single, all;
 	int probeInterval, timeout, failures, confirm;
 	int delay, maxDelay, attempts, window;
@@ -180,7 +180,7 @@ static bool XS_GParse(XS_App* app, const char* base)
 #define G_OPT(obj,key,out,opts,def) do { opt = XS_GChoice(obj,key,opts,def); \
 	G_REQUIRE(opt >= 0,key); out = opt; } while (0)
 	G_REQUIRE(XS_GKeys(g,"enabled startup_timeout stop_timeout workers probes restart diagnostics"),"keys");
-	G_REQUIRE(XS_GKeys(w,"interval warn_after capture_after restart_after single_stall all_stalled"),"workers");
+	G_REQUIRE(XS_GKeys(w,"interval warn_after capture_after restart_after progress_grace single_stall all_stalled"),"workers");
 	G_REQUIRE(XS_GKeys(q,"interval timeout failures confirm_after targets"),"probes");
 	G_REQUIRE(XS_GKeys(r,"on_unexpected_exit delay max_delay max_attempts window"),"restart");
 	G_REQUIRE(XS_GKeys(d,"on_hang on_crash directory timeout keep_days max_bytes dump_interval"),"diagnostics");
@@ -191,6 +191,7 @@ static bool XS_GParse(XS_App* app, const char* base)
 	G_NUM(w,"warn_after",p->warn,15000,p->interval*2,86400000);
 	G_NUM(w,"capture_after",p->capture,30000,p->warn,86400000);
 	G_NUM(w,"restart_after",p->restartAfter,60000,p->capture,86400000);
+	G_NUM(w,"progress_grace",p->progressGrace,p->restartAfter,0,86400000);
 	G_OPT(w,"single_stall",p->single,"log capture restart_if_confirmed restart",G_CAPTURE);
 	G_OPT(w,"all_stalled",p->all,"log capture restart_if_confirmed restart",G_RESTART);
 	G_NUM(q,"interval",p->probeInterval,5000,100,86400000);

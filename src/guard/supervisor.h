@@ -190,8 +190,13 @@ static bool XS_GCheckRunning(XS_GSupervisor* g, uint64 now)
 		blocked++;
 		if ( first<0 ) first=(int)i;
 		uint64 entered=XS_GREAD(w->entered);
+		uint64 progress=XS_GREAD(w->progressAt);
+		/* A live callback may defer a partial restart, never indefinitely.
+		 * Capture and the independent all-workers policy remain in force. */
+		bool advancing=progress && now<progress+p->restartAfter &&
+			now<entered+p->restartAfter+p->progressGrace;
 		if ( age>=(uint64)p->restartAfter && g->captured[i] && p->single>=G_CONFIRM &&
-			(!XS_GREAD(w->script) || now>=entered+p->restartAfter) ) restart=true;
+			(!XS_GREAD(w->script) || (now>=entered+p->restartAfter && !advancing)) ) restart=true;
 	}
 	if ( count && blocked==count ) {
 		if ( !g->allCaptured && p->all>=G_CAPTURE ) {

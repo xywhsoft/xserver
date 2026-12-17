@@ -193,9 +193,10 @@ static bool XS_GSnapshot(XS_GSupervisor* g, const char* file, const char* reason
 		memcpy(callback,w->callback,sizeof(callback));
 		callback[sizeof(callback)-1]=0;
 		xrtStrBufAppendFormat(&b,"%s{\"index\":%u,\"tid\":%llu,\"posted\":%llu,\"ack\":%llu,"
-			"\"rejected\":%llu,\"queued\":%llu,\"script\":%llu,\"entered\":%llu,\"callback\":",
+			"\"rejected\":%llu,\"queued\":%llu,\"script\":%llu,\"entered\":%llu,\"progress_at\":%llu,\"callback\":",
 			i?",":"",i,G_U(XS_GREAD(w->tid)),G_U(XS_GREAD(w->posted)),G_U(XS_GREAD(w->ack)),
-			G_U(XS_GREAD(w->rejected)),G_U(XS_GREAD(w->pending)),G_U(script),G_U(XS_GREAD(w->entered)));
+			G_U(XS_GREAD(w->rejected)),G_U(XS_GREAD(w->pending)),G_U(script),G_U(XS_GREAD(w->entered)),
+			G_U(XS_GREAD(w->progressAt)));
 		XS_GQuote(&b,script && script==XS_GREAD(w->script) ? callback : "");
 		xrtStrBufAppend(&b,XRT_STR_LITERAL("}"));
 	}

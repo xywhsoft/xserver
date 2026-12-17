@@ -23,7 +23,7 @@
 _Static_assert(__atomic_always_lock_free(8,0), "guard requires lock-free 64-bit counters");
 
 typedef struct {
-	uint64 posted, ack, rejected, pending, tid, script, entered, generation;
+	uint64 posted, ack, rejected, pending, tid, script, entered, progressAt, generation;
 	char callback[80];
 } XS_GWorker;
 
