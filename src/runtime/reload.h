@@ -718,6 +718,10 @@ static bool XS_ReloadEngineConfigCompatible(const XS_App* pCurrent, const XS_App
 		XS_ReloadSetError("guard policy changed; restart required");
 		return false;
 	}
+	if ( !XS_GuardReloadAllowed(pFresh) ) {
+		XS_ReloadSetError("guard target missing, incompatible or unsafe diagnostic directory");
+		return false;
+	}
 	const char* changed =
 		pCurrent->StreamLimit != pFresh->StreamLimit ? "stream_limit" :
 		pCurrent->StreamBufferLimit != pFresh->StreamBufferLimit ? "stream_buffer_limit" :
@@ -969,6 +973,7 @@ static bool XS_ReloadServerNow(XS_App* pApp, const char* sName)
 		goto Done;
 	}
 	XS_ServerDriverStop(pOld);
+	XS_GuardPublish(pApp);
 	(void)XS_GcRetireServer(pOld, pOld->ConfigOwner == NULL);
 	printf("[xs] server reload '%s': candidate active%s; old generation draining\n",
 		sName, bHandoff ? " on retained listener" : "");
@@ -1210,6 +1215,7 @@ static bool XS_ReloadAllAtomicNow(XS_App* pApp)
 		goto Done;
 	}
 	xrtValueRelease(pOldRoot);
+	XS_GuardPublish(pApp);
 	xrtFree(pOldTopology);
 	pOldTopology = NULL;
 	for ( i = 0; i < iDesired; i++ ) {

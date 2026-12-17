@@ -26,10 +26,13 @@
 #include "src/core/engine.h"
 #include "src/guard/config.h"
 #include "src/guard/channel.h"
+static void XS_GuardPublish(XS_App* app);
+static bool XS_GuardReloadAllowed(const XS_App* app);
 #include "src/core/api.h"
 #include "src/core/assemble.h"
 #include "src/core/appnode.h"
 #include "src/core/xs_version.h"
+#include "src/guard/child.h"
 
 #define XS_PACK_IMPLEMENTATION
 #include "src/core/xs_pack.h"
@@ -99,6 +102,12 @@ Failed:
 
 static int XS_MainExit(int iCode, char** pOwnedArgv, int iOwnedArgc)
 {
+	if ( g_GuardBus ) {
+		if ( iCode && !XS_GREAD(g_GuardBus->ready) ) XS_GWRITE(g_GuardBus->failed,1);
+		if ( !iCode ) XS_GWRITE(g_GuardBus->stopping,1);
+		XS_GChannelClose(&g_GuardChild);
+		g_GuardBus=NULL;
+	}
 #if defined(_WIN32) || defined(_WIN64)
 	if ( pOwnedArgv != NULL ) {
 		for ( int i = 0; i < iOwnedArgc; i++ ) xrtFree(pOwnedArgv[i]);
@@ -505,8 +514,8 @@ int main(int argc, char** argv)
 	}
 	if ( tApp.RetiredLimit ) g_XS_RetiredLimit = (uint32)tApp.RetiredLimit;
 	XS_ByteBudgetInit(&g_XS_StreamBuffers, (uint64)tApp.StreamBufferLimit);
-	/* 只开空闲回收时也需要流计数，UINT64_MAX 不限制实际接入数量。 */
-	XS_ByteBudgetInit(&g_XS_StreamBudget, !tApp.StreamLimit && tApp.IdleTrimBytes ?
+	/* 空闲回收和守卫快照也需要流计数，UINT64_MAX 不限制实际接入数量。 */
+	XS_ByteBudgetInit(&g_XS_StreamBudget, !tApp.StreamLimit && (tApp.IdleTrimBytes || g_GuardBus) ?
 		UINT64_MAX : (uint64)tApp.StreamLimit);
 	XS_ByteBudgetInit(&g_XS_HttpBodies, (uint64)tApp.HttpBodyLimit);
 	XS_ByteBudgetInit(&g_XS_WsBudget, (uint64)tApp.WsMemoryLimit);
@@ -522,6 +531,11 @@ int main(int argc, char** argv)
 		printf("[xs] assemble failed, exit\n");
 		XS_AppFrontendFail("服务装配失败，详见控制台日志");
 		goto Drain;
+	}
+	if ( g_GuardBus ) {
+		g_GuardBus->workers=xrtNetEngineWorkerCount(tApp.Engine);
+		if ( !g_GuardBus->workers || g_GuardBus->workers>XS_GUARD_WORKERS ) goto Drain;
+		XS_GuardPublish(&tApp);
 	}
 	XS_ReloadRuntimeStart();
 	if ( !XS_AcmeDaemonStart(&tApp, tApp.Acme,
@@ -539,15 +553,23 @@ int main(int argc, char** argv)
 	signal(SIGTERM, XS_SignalProc);
 
 	printf("[xs] running, press Ctrl+C to stop\n");
+	if ( g_GuardBus ) {
+		XS_GWRITE(g_GuardBus->mainTick,XS_IdleNow());
+		XS_GWRITE(g_GuardBus->ready,1);
+	}
 	while ( !g_XS_Stop ) {
+		if ( g_GuardBus ) XS_GChildTick(&tApp);
 #ifdef XS_HAS_IDLE_TRIM
 		if ( tApp.IdleTrimBytes ) XS_TrimIdleHeap((uint64)tApp.IdleTrimBytes);
 #endif
-		xrtSleep(XS_RegistryPoll(XS_SWEEP_IDLE));
+		uint32 wait=XS_RegistryPoll(XS_SWEEP_IDLE);
+		if ( g_GuardBus && wait>(uint32)g_GuardPlan.interval ) wait=(uint32)g_GuardPlan.interval;
+		xrtSleep(wait);
 	}
 
 	/* 优雅停机：停止接入并退役 builtin → 等待网络终态并停止引擎 →
 	 * 退役 custom → 排空 reaper 上的 ServiceUnit/终析构 → 配置释放。 */
+	if ( g_GuardBus ) XS_GWRITE(g_GuardBus->stopping,1);
 	printf("[xs] stopping\n");
 	XS_AppFrontendUnit();
 	XS_AcmeDaemonStop();	/* 先于服务排空：续签写盘+刷新链不再触达拓扑 */
