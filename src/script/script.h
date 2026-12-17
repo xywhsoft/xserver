@@ -25,7 +25,7 @@ typedef struct XS_ScriptRuntime {
 	xatomic32		tInitialized;	/* 候选是否已经执行 Init；决定失败补偿是否调用 Unit */
 	xatomic32		tUnitCalled;	/* ServiceUnit 全生命周期至多一次 */
 	xatomic32		tOwnerReleased;	/* host owner 引用至多撤销一次 */
-	struct XS_TimerWrap*	pPendingTimers;	/* Init 内登记，发布后投递 */
+	struct XS_TimerBatch*	pPendingTimers;	/* Init 内登记，发布后投递 */
 	XS_ServiceInitProc		procInit;
 	XS_ServiceUnitProc		procUnit;
 	XS_ServiceSwapProc		procSwap;

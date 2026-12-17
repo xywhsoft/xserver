@@ -541,6 +541,64 @@ XS_RequestResult RequestProc''').replace('xsGuardProgress(req->host);', r'''{
         assert 'unexpected late callback' not in s.log() and len(s.pids()) == 1, s.log()
 
 
+def init_timer_pressure(s):
+    # Hold the sole worker in the old generation while the new one publishes.
+    # The number of accepted timers fits the heap, but not the command queue.
+    s.data['engine']['workers'] = 1
+    s.guard['enabled'] = False
+    (s.site/'app.c').write_text(SCRIPT.replace('xsReloadAllSubmit();', '''
+        { xsReloadServerSubmit("http"); xrtSleep(650); }'''), encoding='utf8')
+    with s.running(ready=False):
+        s.wait('[xs] running')
+        (s.site/'app.c').write_text(SCRIPT + r'''
+static unsigned count;
+static void Tick(void* arg) {
+    if (arg) printf("unexpected cancelled init callback\n");
+    if (++count == 6144) printf("delivered all init callbacks\n");
+}
+void ServiceInit(XS_HostInfo* h) {
+    unsigned accepted = 0;
+    for (unsigned i=0; i<6144; ++i)
+        if (xsTimerAfter(h, 1, Tick, NULL)) ++accepted;
+    uint64 id = xsTimerAfter(h, 1, Tick, h);
+    if (xsTimerCancel(id)) printf("accepted %u init timers\n", accepted);
+}
+''', encoding='utf8')
+        assert get(s.port, '/reload') == (200, b'ready')
+        s.wait('accepted 6144 init timers')
+        s.wait('delivered all init callbacks', timeout=4)
+        assert get(s.port) == (200, b'ready')
+    trace = s.log()
+    assert s.proc.returncode == 0 and 'failed to submit' not in trace, trace[-2000:]
+    assert 'unexpected cancelled init callback' not in trace, trace[-2000:]
+
+
+def init_timer_shutdown(s):
+    # Shut down a newly published generation while its batch is still queued.
+    s.data['engine']['workers'] = 1
+    s.guard['enabled'] = False
+    (s.site/'app.c').write_text(SCRIPT.replace('xsReloadAllSubmit();', '''
+        { xsReloadServerSubmit("http"); xrtSleep(850); }'''), encoding='utf8')
+    with s.running(ready=False):
+        s.wait('[xs] running')
+        (s.site/'app.c').write_text(SCRIPT + r'''
+static void Tick(void* arg) { printf("unexpected stale timer\n"); }
+void ServiceInit(XS_HostInfo* h) {
+    unsigned accepted = 0;
+    for (unsigned i=0; i<6144; ++i)
+        if (xsTimerAfter(h, 30000, Tick, NULL)) ++accepted;
+    printf("init batch %u\n", accepted);
+}
+void ServiceUnit(XS_HostInfo* h) { printf("batch unit\n"); }
+''', encoding='utf8')
+        fire(s.port, '/reload')
+        s.wait("server reload 'http': candidate active")
+    trace = s.log()
+    assert s.proc.returncode == 0 and 'init batch 6144' in trace, trace[-2000:]
+    assert trace.count('batch unit') == 1 and 'unexpected stale timer' not in trace, trace[-2000:]
+    assert trace.count("generation finalized: server 'http'") == 2, trace[-2000:]
+
+
 def init_timers(s):
     s.data['engine']['workers'] = 1
     other = port()
@@ -637,7 +695,7 @@ def main():
     cases = [config_checks, lifecycle, stalled, partial, service_checks, reload_checks,
              protocols, packed, startup_failure, progress, parent_death, startup_timeout,
              retention, chunked, tls_probe, worker_policy, worker_progress, stop_backoff, disabled, timer_owner, shutdown_order, init_timers,
-             timer_unlink, timer_retirement_pressure]
+             timer_unlink, timer_retirement_pressure, init_timer_pressure, init_timer_shutdown]
     if b'xmqtt' in subprocess.check_output([args.exe.resolve(), '--version']):
         cases.append(mqtt)
     for case in cases:

@@ -1328,27 +1328,62 @@ static bool XS_TimerSubmitLocked(XS_TimerWrap* w, XS_ServerGeneration* gen)
 		XS_TimerFire, w, w->pScript, &w->tTimer) != 0;
 }
 
-/* 候选脚本持有 owner 引用直至发布或退役。取消与发布使用同一把锁，
- * 未投递项直接释放，已投递项只由 Worker 的唯一终态回调释放。 */
-static void XS_TimerFlushPrepared(XS_ScriptRuntime* script, bool publish)
+/* 每个有 Init 定时器的脚本只分配一次。发布时整批交给所属 Worker，
+ * 避免在拓扑写锁内为每个定时器占用一格普通命令队列。 */
+typedef struct XS_TimerBatch {
+	xnetpost post;
+	XS_ServerGeneration* gen;
+	XS_TimerWrap* head;
+	uint64 failures;
+} XS_TimerBatch;
+
+static void XS_TimerSubmitBatch(xnetworker* worker, ptr data)
 {
-	XS_TimerWrap* w = script->pPendingTimers;
-	script->pPendingTimers = NULL;
-	while ( w ) {
-		XS_TimerWrap* next = w->pending;
+	XS_TimerBatch* batch = data;
+	XS_ServerGeneration* gen = batch->gen;
+	unsigned count = 0;
+	while ( batch->head ) {
+		if ( worker && count == 256 ) {
+			if ( xrtNetPost(worker, &batch->post, XS_TimerSubmitBatch, batch) ) return;
+			worker = NULL; /* 引擎封口，释放尚未提交的项。 */
+		}
+		XS_TimerWrap* w = batch->head;
+		batch->head = w->pending;
+		++count;
 		xrtMutexLock(g_XS_Reload.pTimersLock);
-		bool submit = publish && !w->cancelled;
-		bool live = submit && XS_TimerSubmitLocked(w, script->pHost->Server->Generation);
+		bool submit = gen && !w->cancelled && !XS_ScriptIsRetired(w->pScript) &&
+			!XS_GenerationIsRetired(gen);
+		bool live = worker && submit && XS_TimerSubmitLocked(w, gen);
 		if ( !live ) XS_TimerUnlinkLocked(w);
 		xrtMutexUnlock(g_XS_Reload.pTimersLock);
 		if ( !live ) {
-			if ( submit ) fprintf(stderr, "[xs] failed to submit prepared timer %llu\n",
-				(unsigned long long)w->id);
-			XS_ScriptRelease(script);
+			if ( submit && !XS_GenerationIsRetired(gen) ) ++batch->failures;
+			XS_ScriptRelease(w->pScript);
 			xrtFree(w);
 		}
-		w = next;
 	}
+	if ( batch->failures ) fprintf(stderr, "[xs] failed to submit %llu prepared timers for '%s'\n",
+		(unsigned long long)batch->failures, gen->pServer->Name);
+	xrtFree(batch);
+	if ( gen ) XS_GenerationRelease(gen);
+}
+
+/* 候选由控制线程独占；交接后，只有 Worker 可以摘取未投递项。
+ * 已受理的每一项都持有脚本引用，额外的服务代引用覆盖整个交接期。 */
+static void XS_TimerFlushPrepared(XS_ScriptRuntime* script, bool publish)
+{
+	XS_TimerBatch* batch = script->pPendingTimers;
+	if ( !batch ) return;
+	script->pPendingTimers = NULL;
+	if ( publish ) {
+		XS_ServerInfo* server = script->pHost->Server;
+		if ( XS_GenerationRetain(server->Generation) ) {
+			batch->gen = server->Generation;
+			xnetworker* worker = xrtNetEngineWorker(server->Engine, XS_TIMER_AFFINITY);
+			if ( xrtNetPost(worker, &batch->post, XS_TimerSubmitBatch, batch) ) return;
+		}
+	}
+	XS_TimerSubmitBatch(NULL, batch);
 }
 
 static uint64 XS_TimerAfter(XS_HostInfo* pOwner, uint32 ms, XS_TimerProc proc, void* data)
@@ -1383,12 +1418,21 @@ static uint64 XS_TimerAfter(XS_HostInfo* pOwner, uint32 ms, XS_TimerProc proc, v
 	*bucket = w;
 	/* ServiceInit 和发布由同一控制线程串行执行，Worker 永不等待初始化。 */
 	if ( !xrtAtomic32Load(&script->tInitialized, XMEMORY_ACQUIRE) ) {
-		w->pending = script->pPendingTimers;
-		script->pPendingTimers = w;
-	} else if ( !XS_GenerationIsPublished(gen) || !XS_TimerSubmitLocked(w, gen) ) {
-		XS_TimerUnlinkLocked(w);
-		id = 0;
-	}
+		XS_TimerBatch* batch = script->pPendingTimers;
+		if ( !batch ) {
+			batch = xrtCalloc(1, sizeof(*batch));
+			if ( batch && !xrtNetPostInit(&batch->post) ) {
+				xrtFree(batch);
+				batch = NULL;
+			}
+			script->pPendingTimers = batch;
+		}
+		if ( batch ) {
+			w->pending = batch->head;
+			batch->head = w;
+		} else id = 0;
+	} else if ( !XS_GenerationIsPublished(gen) || !XS_TimerSubmitLocked(w, gen) ) id = 0;
+	if ( !id ) XS_TimerUnlinkLocked(w);
 	xrtMutexUnlock(g_XS_Reload.pTimersLock);
 	if ( !id ) { XS_ScriptRelease(script); xrtFree(w); }
 	return id;
