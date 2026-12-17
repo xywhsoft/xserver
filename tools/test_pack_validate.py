@@ -423,8 +423,18 @@ def main() -> int:
         else:
             r = run_xs(exe, 'pack', str(broken_site), '-o', str(preserved))
             check('failed walk preserves destination', r.returncode != 0 and
-                  'directory nesting over limit' in r.stdout and
                   preserved.read_bytes() == b'previous valid output', r.stdout+r.stderr)
+            # On Windows the directory enumeration API can hit its path limit
+            # first. Only accept this diagnostic for the deep fixture itself.
+            prefix = '[pack] cannot open directory: '
+            failed = r.stdout.strip().removeprefix(prefix)
+            # XS_PackList.sError has room for 255 bytes plus its NUL.
+            truncated = len(r.stdout.strip().removeprefix('[pack] ').encode('utf-8')) == 255
+            long_path = (os.name == 'nt' and r.stdout.startswith(prefix)
+                         and (len(failed) >= 248 or truncated)
+                         and Path(failed) in nested.parents and broken_site in Path(failed).parents)
+            check('deep walk reports nesting or Windows path limit',
+                  'directory nesting over limit' in r.stdout or long_path, r.stdout+r.stderr)
 
         for kind in ['directory', 'file']:
             linked_out = tmp_path / ('out-link-' + kind)

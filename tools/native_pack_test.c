@@ -169,6 +169,11 @@ bool xrtDirClose(xdir handle)
 static void check_walk(void)
 {
 	XS_PackList list = {0};
+	/* Check the limit directly, independent of Windows directory path limits. */
+	assert(!XS_PackWalk(&list, "site", "", 129));
+	assert(strcmp(list.sError, "directory nesting over limit") == 0);
+	assert(!list.nCount && !directory.closes);
+	XS_PackListUnit(&list);
 	assert(XS_PackWalk(&list, "site", "", 0));
 	assert(list.nCount == 1 && directory.closes == 1);
 	XS_PackListUnit(&list);
