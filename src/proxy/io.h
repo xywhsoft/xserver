@@ -203,4 +203,28 @@ static bool XS_PReadMore(XS_PWire w)
 	return !w.tls || !xrtNetBufSize(XS_PInput(w)) || xrtTlsStreamState(w.tls)!=XTLS_STREAM_OPEN ||
 		xrtTlsStreamReadMore(w.tls);
 }
+/* Copy at most one bounded fragment. An empty input resumes its reader.
+ * A blocked destination suspends TCP and withholds TLS plaintext credit. */
+static int XS_PPipe(XS_PWire from,XS_PWire to,bool* paused)
+{
+	unsigned char bytes[XS_PROXY_WINDOW];
+	const xnetbuf* input=XS_PInput(from);
+	size_t n=xrtNetBufSize(input);
+	if ( !n ) {
+		if ( *paused ) {
+			*paused=false;
+			if ( from.tcp && !xrtNetStreamResume(from.tcp) ) return -1;
+		}
+		return 0;
+	}
+	if ( n>sizeof(bytes) ) n=sizeof(bytes);
+	if ( xrtNetBufPeek(input,0,bytes,n)!=n ) return -1;
+	int wrote=XS_PSend(to,bytes,n);
+	if ( !wrote && !*paused ) {
+		*paused=true;
+		if ( from.tcp ) xrtNetStreamPause(from.tcp);
+	}
+	if ( wrote>0 && !XS_PConsume(from,(size_t)wrote) ) return -1;
+	return wrote;
+}
 #endif

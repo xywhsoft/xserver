@@ -27,7 +27,7 @@ struct XS_PTx {
 	size_t queued;
 	int error;
 	bool waiting, driving, again, sent, received, committed;
-	bool requestDone, responseDone, closeClient, closeBackend;
+	bool tunnel, requestDone, responseDone, closeClient, closeBackend;
 };
 
 static void XS_PDrive(XS_PTx* t);
@@ -282,7 +282,16 @@ static int XS_PReadHead(XS_PTx* t)
 	xrtHttp1HeadInit(&h,fields,96);
 	xhttp1status rc=xrtHttp1ResponseParse((xbytesview){bytes,n},&h,&limits,&err);
 	if ( rc==XHTTP1_MORE ) return n==sizeof(bytes) || p->eof || !XS_PReadMore(p->wire) ? -1 : 0;
-	if ( rc!=XHTTP1_READY || (h.Flags&XHTTP1_TRANSFER_OTHER) || h.Status==101 ||
+	if ( rc==XHTTP1_READY && h.Status==101 ) {
+		XS_HttpRecord* r=t->client;
+		if ( !t->sent || !r->route->websocket || !XS_PField(&r->tHead,"Upgrade") ||
+		     !XS_PUpgrade(&r->tHead,&h) ||
+		     !XS_PResponseHead(&t->response.bytes,&h,t->plan,false,r->route,&p->group->endpoint) )
+			return -1;
+		t->received=t->tunnel=t->closeClient=t->closeBackend=true;
+		return XS_PConsume(p->wire,h.Bytes) ? 1 : -1;
+	}
+	if ( rc!=XHTTP1_READY || (h.Flags&XHTTP1_TRANSFER_OTHER) ||
 	     !xrtHttp1ResponseBodyPlan(&h,t->client->tHead.Method,&t->plan) ) return -1;
 	if ( h.Status<200 ) return XS_PConsume(p->wire,h.Bytes) ? 1 : -1;
 	t->received=true;
@@ -327,7 +336,7 @@ static int XS_PStep(XS_PTx* t)
 	}
 	/* Detect cancellation while waiting for a response. Once another
 	 * request arrives leave it in the bounded input until this one ends. */
-	if ( t->sent && !r->bEnd ) {
+	if ( t->sent && !t->tunnel && !r->bEnd ) {
 		if ( XS_HttpAvail(r) ) XS_HttpPause(r);
 		else if ( r->bPaused ) {
 			r->bPaused=false;
@@ -347,6 +356,20 @@ static int XS_PStep(XS_PTx* t)
 			p->paused=true;
 			if ( p->wire.tcp ) xrtNetStreamPause(p->wire.tcp);
 		}
+		return 0;
+	}
+	if ( t->tunnel ) {
+		int up=XS_PPipe(down,p->wire,&r->bPaused);
+		if ( up<0 || r->bClosed || p->closed ) return 502;
+		int back=XS_PPipe(p->wire,down,&p->paused);
+		if ( back<0 ) return 502;
+		if ( up || back ) {
+			XS_RegistryTouch(&r->tReg);
+			t->lastRead=XS_IdleNow();
+			return 1;
+		}
+		if ( (r->bEnd || p->eof) && !p->paused && !r->bPaused &&
+		     !XS_PPending(p->wire) && !XS_PPending(down) ) return 2;
 		return 0;
 	}
 	if ( t->responseDone ) return 2;
@@ -453,7 +476,13 @@ static int XS_PSelect(XS_HttpRecord* r)
 	if ( expect && !XS_PEqual(expect->Value,"100-continue") ) return 417;
 	for ( size_t i=0;expect && i<r->tHead.FieldCount;++i )
 		if ( &r->tHead.Fields[i]!=expect && XS_PEqual(r->tHead.Fields[i].Name,"Expect") ) return 417;
-	if ( XS_PField(&r->tHead,"Upgrade") ) return 400;
+	if ( XS_PField(&r->tHead,"Upgrade") ) {
+		xwsupgradeserverconfig options;
+		xrtWsUpgradeServerConfigInit(&options);
+		xwsupgrade handshake;
+		if ( !r->route->websocket || !xrtWsUpgradeRequestCheck(&r->tHead,&options,&handshake) ||
+		     (r->tHead.Flags&XHTTP1_CONNECTION_CLOSE) ) return 400;
+	}
 	return 0;
 }
 #endif

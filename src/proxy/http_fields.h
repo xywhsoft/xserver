@@ -76,7 +76,7 @@ static bool XS_PFields(xstrbuf* buf, const xhttp1head* h, XS_PRoute* route, XS_P
 		xhttpnext rc;
 		while ( (rc=xrtHttpTokenNext(f.Value,&off,&token))==XHTTP_NEXT_ITEM ) {
 			if ( count==64 || XS_PEqual(token,"Content-Length") || XS_PEqual(token,"Host") ||
-			     XS_PEqual(token,"Transfer-Encoding") ) return false;
+			     xrtStrCaseStarts(token,XRT_STR_LITERAL("Sec-WebSocket-")) || XS_PEqual(token,"Transfer-Encoding") ) return false;
 			remove[count++]=token;
 		}
 		if ( rc==XHTTP_NEXT_ERROR ) return false;
@@ -88,7 +88,7 @@ static bool XS_PFields(xstrbuf* buf, const xhttp1head* h, XS_PRoute* route, XS_P
 		     XS_PEqual(n,"Trailer") || XS_PEqual(n,"Upgrade") || XS_PEqual(n,"Proxy-Connection") ||
 		     XS_PEqual(n,"Proxy-Authorization") || XS_PEqual(n,"Proxy-Authenticate") ||
 		     XS_PEqual(n,"Content-Length") || XS_PEqual(n,"Transfer-Encoding") ) continue;
-		if ( request && (XS_PEqual(n,"Expect") || XS_PEqual(n,"Forwarded") || XS_PEqual(n,"X-Real-IP") ||
+		if ( request && (XS_PEqual(n,"Sec-WebSocket-Extensions") || XS_PEqual(n,"Expect") || XS_PEqual(n,"Forwarded") || XS_PEqual(n,"X-Real-IP") ||
 		     XS_PEqual(n,"Proxy") || xrtStrCaseStarts(n,XRT_STR_LITERAL("X-Forwarded-"))) ) continue;
 		unsigned j=0;
 		while ( j<count && !xrtHttpTokenEqual(n,remove[j]) ) ++j;
@@ -124,6 +124,8 @@ static bool XS_PRequestHead(XS_HttpRecord* r, xstrbuf* b)
 	     ((!target.Size || target.Data[0]!='/') && !XS_PADD(b,"/")) || !xrtStrBufAppend(b,target) ||
 	     !XS_PADD(b," HTTP/1.1\r\n") || !XS_PFields(b,h,r->route,NULL) ||
 	     !XS_PFraming(b,h,r->tPlan) ) return false;
+	if ( XS_PField(h,"Upgrade") && !XS_PADD(b,"Connection: Upgrade\r\nUpgrade: websocket\r\n") )
+		return false;
 	str ip=xrtNetAddrString(&remote);
 	bool ok=ip && xrtStrBufAppendFormat(b,"X-Forwarded-For: %s\r\nX-Forwarded-Proto: %s\r\n\r\n",
 		ip,r->tReg.pTls?"https":"http");
@@ -136,7 +138,31 @@ static bool XS_PResponseHead(xstrbuf* b, xhttp1head* h, xhttp1bodyplan plan, boo
 {
 	return xrtStrBufAppendFormat(b,"HTTP/1.1 %u ",(unsigned)h->Status) &&
 		xrtStrBufAppend(b,h->Reason) && XS_PADD(b,"\r\n") && XS_PFields(b,h,route,peer) &&
+		(h->Status!=101 || XS_PADD(b,"Connection: Upgrade\r\nUpgrade: websocket\r\n")) &&
 		XS_PFraming(b,h,plan) && (!close || XS_PADD(b,"Connection: close\r\n")) && XS_PADD(b,"\r\n");
+}
+
+/* Bind the 101 to the actual client key and offered protocols. We do not
+ * advertise extensions upstream, including permessage-deflate. */
+static bool XS_PUpgrade(xhttp1head* request,xhttp1head* response)
+{
+	const xhttpfield* key=XS_PField(request,"Sec-WebSocket-Key");
+	xwsupgradeclientconfig config;
+	xrtWsUpgradeClientConfigInit(&config);
+	xstrbuf protocols;
+	xrtStrBufInit(&protocols);
+	bool valid=key!=NULL;
+	for ( size_t i=0;valid && i<request->FieldCount;++i ) {
+		xhttpfield f=request->Fields[i];
+		if ( XS_PEqual(f.Name,"Sec-WebSocket-Protocol") )
+			valid=(!xrtStrBufView(&protocols).Size || XS_PADD(&protocols,", ")) &&
+				xrtStrBufAppend(&protocols,f.Value);
+	}
+	config.Protocols=xrtStrBufView(&protocols);
+	xwsupgrade result;
+	valid=valid && xrtWsUpgradeResponseCheck(response,key->Value,&config,&result);
+	xrtStrBufFree(&protocols);
+	return valid;
 }
 
 /* Decode and reframe one fragment at a time. Never pass through a chunk

@@ -37,6 +37,14 @@ class Backend(http.server.BaseHTTPRequestHandler):
         if self.path == '/wait':
             self.server.entered.set()
             self.server.release.wait(3)
+        if self.path in ('/ws', '/bad'):
+            key = b's3pPLMBiTxaQ9kYGzzhZRbK+xOo=' if self.path == '/ws' else b'invalid'
+            self.wfile.write(b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                             b'Sec-WebSocket-Protocol: demo\r\nSec-WebSocket-Accept: '+key+b'\r\n\r\n\x81\x02hi')
+            self.close_connection = True
+            if self.rfile.read(8) == b'\x81\x82\x00\x00\x00\x00ok':
+                self.wfile.write(b'\x81\x02ok')
+            return
         if self.path == '/login':
             self.send_response(302)
             self.send_header('Location', f'http://127.0.0.1:{self.server.server_port}/profile?q=1')
@@ -258,6 +266,23 @@ class Proxy(unittest.TestCase):
         self.group.update(tls_name='wrong.example')
         with self.running():
             self.assertEqual(self.get('/')[0].status, 502)
+
+    def test_websocket(self):
+        self.full.update(websocket=True)
+        with self.running():
+            for path, status in [('/bad', 502), ('/ws', 101), ('/api', 400)]:
+                with connect(self.front) as s:
+                    host = 'www.test' if path == '/api' else 'api.test'
+                    s.sendall(f'GET {path} HTTP/1.1\r\nHost: {host}\r\n'.encode() +
+                              b'Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n'
+                              b'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n'
+                              b'Sec-WebSocket-Protocol: demo, other\r\n\r\n\x81\x82\x00\x00\x00\x00ok')
+                    with s.makefile('rb') as f:
+                        self.assertIn(str(status).encode(), f.readline())
+                        if status == 101:
+                            h = http.client.parse_headers(f)
+                            self.assertEqual(h['Sec-WebSocket-Protocol'], 'demo')
+                            self.assertEqual(f.read(8), b'\x81\x02hi\x81\x02ok')
 
     def test_rewrite(self):
         self.route.update(strip_prefix=True, rewrite_location=True, cookie_path=True,
