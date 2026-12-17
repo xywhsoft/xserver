@@ -246,6 +246,23 @@ def reload_checks(s):
         assert 'probe failed' not in s.log()
 
 
+def protocols(s):
+    for kind in ('ws', 'udp', 'tcp'):
+        script = (ROOT / f'release/script/{kind}_main.c').read_text(encoding='utf8')
+        script = script.replace('void EventOpen(', 'void NoBanner(')
+        (s.site / f'{kind}.c').write_text(script, encoding='utf8')
+        s.data['services'].append({'class': kind, 'name': kind, 'ip': '127.0.0.1',
+                                   'port': port(kind == 'udp'), 'devfile': f'{kind}.c'})
+        t = {'service': kind, 'type': 'ws_ping' if kind == 'ws' else kind}
+        if kind != 'ws':
+            t.update(send='test', body='test')
+        s.guard['probes']['targets'].append(t)
+    with s.running():
+        for kind in ('tcp', 'udp', 'ws'):
+            s.wait(f'probe ok service={kind}', timeout=5)
+        assert 'probe failed' not in s.log()
+
+
 def packed(s):
     s.guard['diagnostics']['directory'] = '诊断'
     with s.running(packed=True):
@@ -260,6 +277,18 @@ def startup_failure(s):
     with s.running(ready=False):
         assert s.proc.wait(timeout=8) == 1
         assert len(s.pids()) == 1 and 'incident=startup_failed' in s.log()
+
+
+def progress(s):
+    s.guard['probes']['targets'] = [{'service': 'http', 'type': 'progress', 'action': 'capture'}]
+    with s.running():
+        s.wait('target=http generation=')
+        get(s.port, '/touch')
+        s.wait('probe ok service=http')
+        s.wait('incident=probe_failure')
+        get(s.port, '/touch')
+        s.wait('probe ok service=http', 2)
+        assert len(s.pids()) == 1
 
 
 def parent_death(s):
@@ -323,6 +352,15 @@ def retention(s):
         assert len(s.pids()) == 1 and s.incidents()[0]['code'] == 23
 
 
+def chunked(s):
+    script = SCRIPT.replace(r'Content-Length: 5\r\n\r\nready',
+                            r'Transfer-Encoding: chunked\r\n\r\n2\r\nre\r\n3\r\nady\r\n0\r\n\r\n')
+    (s.site / 'app.c').write_text(script)
+    with s.running():
+        s.wait('probe ok service=http')
+        assert get(s.port) == (200, b'ready')
+
+
 def worker_policy(s):
     s.guard.pop('probes')
     s.guard['workers']['single_stall'] = 'restart'
@@ -349,13 +387,72 @@ def disabled(s):
         assert 'probe failed' not in s.log() and len(s.pids()) == 1
 
 
+def mqtt(s):
+    s.env.update(XS_GUARD_BROKER='test-only-secret', XS_GUARD_PROBE='test-only-secret')
+    s.data['services'].append(dict(name='broker', port=port(), ip='127.0.0.1',
+                              mqtt=dict(username='probe', password_env='XS_GUARD_BROKER'),
+                              **{'class': 'mqtt'}))
+    s.guard['probes']['targets'] = [dict(service='broker', type='mqtt', username='probe',
+                                         password_env='XS_GUARD_PROBE', action='restart')]
+    with s.running():
+        s.wait('probe ok service=broker')
+        assert 'test-only-secret' not in s.log() and 'probe ok service=http' not in s.log()
+    s.env['XS_GUARD_PROBE'] = 'bad-secret'
+    with s.running():
+        s.wait('reason=mqtt_credentials_or_rejection')
+        time.sleep(1.2)
+        assert len(s.pids()) == 1 and 'bad-secret' not in s.log()
+
+
+def tls_probe(s):
+    """Exercise real verification with a disposable CA and hostname."""
+    openssl = shutil.which('openssl')
+    if not openssl and WINDOWS:
+        binary = Path(os.environ.get('ProgramFiles', 'C:/Program Files')) / 'Git/usr/bin/openssl.exe'
+        if binary.is_file():
+            openssl = str(binary)
+    if not openssl:
+        print('SKIP temporary CA (openssl unavailable)')
+        return False
+    def run(*args):
+        subprocess.run([openssl, *args], cwd=s.site, check=True, capture_output=True, timeout=10)
+    run('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2',
+        '-subj', '/CN=XS Guard Test CA', '-keyout', 'ca.key', '-out', 'ca.pem',
+        '-addext', 'basicConstraints=critical,CA:true', '-addext', 'keyUsage=critical,keyCertSign')
+    run('req', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=localhost',
+        '-out', 'server.csr', '-keyout', 'server.key')
+    (s.site / 'ext').write_text('subjectAltName=DNS:localhost\nbasicConstraints=CA:false\n'
+                                'keyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n')
+    run('x509', '-req', '-in', 'server.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key',
+        '-CAcreateserial', '-days', '1', '-out', 'server.pem', '-extfile', 'ext')
+    s.service.update(tls=True, port_tls=port(), ip_tls='127.0.0.1')
+    s.service['host_default'].update(tls_cert='server.pem', tls_key='server.key')
+    s.guard['probes']['targets'][0].update(type='https', ca='ca.pem', host='localhost')
+    shutil.copyfile(ROOT / 'release/script/ws_main.c', s.site / 'ws.c')
+    s.data['services'].append({'class': 'ws', 'name': 'secure', 'ip': '127.0.0.1',
+                               'port': port(), 'tls': True, 'port_tls': port(),
+                               'ip_tls': '127.0.0.1', 'devfile': 'ws.c',
+                               'host_default': {'tls_cert': 'server.pem', 'tls_key': 'server.key'}})
+    s.guard['probes']['targets'].append(dict(service='secure', type='wss_ping', ca='ca.pem'))
+    with s.running():
+        s.wait('probe ok service=http', timeout=5)
+        s.wait('probe ok service=secure', timeout=5)
+        assert 'probe failed' not in s.log()
+    s.guard['probes']['targets'][0]['host'] = 'wrong.example'
+    with s.running():
+        s.wait('incident=probe_failure', timeout=6)
+        assert 'probe ok service=http' not in s.log()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--exe', type=Path, required=True)
     args = parser.parse_args()
     cases = [config_checks, lifecycle, stalled, partial, service_checks, reload_checks,
-             packed, startup_failure, parent_death, startup_timeout, retention,
-             worker_policy, stop_backoff, disabled]
+             protocols, packed, startup_failure, progress, parent_death, startup_timeout,
+             retention, chunked, tls_probe, worker_policy, stop_backoff, disabled]
+    if b'xmqtt' in subprocess.check_output([args.exe.resolve(), '--version']):
+        cases.append(mqtt)
     for case in cases:
         with tempfile.TemporaryDirectory(prefix='xs-guard-') as root:
             if case(Site(args.exe.resolve(), Path(root))) is False:
