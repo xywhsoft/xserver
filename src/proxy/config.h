@@ -77,7 +77,8 @@ typedef struct XS_PGroup {
 
 typedef struct XS_PRoute {
 	xstrview path;
-	bool exact;
+	bool exact, stream;
+	uint32 bodyLimit;
 	XS_PGroup* group;
 } XS_PRoute;
 
@@ -118,6 +119,12 @@ static bool XS_PKeys(xvalue* o, const char* allowed)
 static bool XS_PText(xvalue* v, xstrview* text, size_t limit)
 {
 	return v && xrtValueGetString(v,text) && text->Size && XS_TextValid(text->Data,text->Size,limit);
+}
+
+static bool XS_PBool(xvalue* o, const char* key, bool* dest)
+{
+	xvalue* v=XS_PGet(o,key);
+	return !v || xrtValueGetBool(v,dest);
 }
 
 static bool XS_PNumber(xvalue* o, const char* key, uint32* dest, int def, int min, int max)
@@ -211,7 +218,9 @@ static bool XS_PSiteBuild(XS_PConfig* cfg, XS_PSite* site, xvalue* routes)
 	for ( unsigned i=0;i<site->count;i++ ) {
 		XS_PRoute* r=&site->routes[i];
 		xvalue* v=xrtValueArrayGet(routes,i);
-		if ( !XS_PKeys(v,"upstream prefix exact") ) return false;
+		if ( !XS_PKeys(v,"upstream prefix exact stream_request body_limit") ||
+		     !XS_PBool(v,"stream_request",&r->stream) ||
+		     (XS_PGet(v,"body_limit") && (!r->stream || !XS_PNumber(v,"body_limit",&r->bodyLimit,0,1,INT_MAX))) ) return false;
 		xvalue *prefix=XS_PGet(v,"prefix"), *exact=XS_PGet(v,"exact");
 		xstrview name;
 		if ( !!prefix==!!exact || !XS_PText(prefix?prefix:exact,&r->path,2048) ||

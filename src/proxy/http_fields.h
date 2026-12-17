@@ -50,7 +50,7 @@ static bool XS_PFields(xstrbuf* buf, const xhttp1head* h, bool request)
 		     XS_PEqual(n,"Trailer") || XS_PEqual(n,"Upgrade") || XS_PEqual(n,"Proxy-Connection") ||
 		     XS_PEqual(n,"Proxy-Authorization") || XS_PEqual(n,"Proxy-Authenticate") ||
 		     XS_PEqual(n,"Content-Length") || XS_PEqual(n,"Transfer-Encoding") ) continue;
-		if ( request && (XS_PEqual(n,"Forwarded") || XS_PEqual(n,"X-Real-IP") ||
+		if ( request && (XS_PEqual(n,"Expect") || XS_PEqual(n,"Forwarded") || XS_PEqual(n,"X-Real-IP") ||
 		     XS_PEqual(n,"Proxy") || xrtStrCaseStarts(n,XRT_STR_LITERAL("X-Forwarded-"))) ) continue;
 		unsigned j=0;
 		while ( j<count && !xrtHttpTokenEqual(n,remove[j]) ) ++j;

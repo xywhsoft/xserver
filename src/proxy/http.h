@@ -281,14 +281,28 @@ static int XS_PStep(XS_PTx* t)
 			rc=XS_PFlush(p->wire,&t->request);
 			if ( rc<0 ) return 502;
 			if ( rc>0 ) { t->lastUpload=XS_IdleNow(); return 1; }
+			XS_HttpPause(r);
 		} else if ( !t->requestDone ) {
 			rc=XS_PBody(down,&r->tBody,r->tPlan,&t->request,r->bEnd,&t->requestDone);
 			if ( rc<0 ) return rc==-2 ? 413 : 400;
-			if ( rc>0 ) return 1;
+			if ( rc>0 ) { t->lastUpload=XS_IdleNow(); return 1; }
+			if ( r->bPaused ) {
+				r->bPaused=false;
+				if ( !xrtNetStreamResume(down.tcp) ) return 400;
+			}
 		} else {
 			t->sent=true;
 			t->lastUpload=XS_IdleNow();
 			XS_HttpReleaseBody(r);
+		}
+	}
+	/* Detect cancellation while waiting for a response. Once another
+	 * request arrives leave it in the bounded input until this one ends. */
+	if ( t->sent && !r->bEnd ) {
+		if ( XS_HttpAvail(r) ) XS_HttpPause(r);
+		else if ( r->bPaused ) {
+			r->bPaused=false;
+			if ( !xrtNetStreamResume(down.tcp) ) return 400;
 		}
 	}
 	if ( XS_PHas(&t->response) ) {
@@ -406,7 +420,10 @@ static int XS_PSelect(XS_HttpRecord* r)
 	r->route=XS_PMatch(s,r->tPath);
 	if ( !r->route ) return s->exclusive ? 404 : 0;
 	if ( r->tHead.Version!=XHTTP_VERSION_1_1 || (r->tHead.Flags&XHTTP1_TRANSFER_OTHER) ) return 400;
-	if ( XS_PField(&r->tHead,"Expect") ) return 417;
+	const xhttpfield* expect=XS_PField(&r->tHead,"Expect");
+	if ( expect && !XS_PEqual(expect->Value,"100-continue") ) return 417;
+	for ( size_t i=0;expect && i<r->tHead.FieldCount;++i )
+		if ( &r->tHead.Fields[i]!=expect && XS_PEqual(r->tHead.Fields[i].Name,"Expect") ) return 417;
 	if ( XS_PField(&r->tHead,"Upgrade") ) return 400;
 	return 0;
 }

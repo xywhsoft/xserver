@@ -69,6 +69,9 @@ class Backend(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
+        if self.path == '/reject':
+            self.wfile.write(b'HTTP/1.1 413 Rejected\r\nContent-Length: 0\r\n\r\n')
+            return
         if self.headers.get('Transfer-Encoding') == 'chunked':
             body = bytearray()
             while True:
@@ -222,6 +225,24 @@ class Proxy(unittest.TestCase):
             self.assertTrue(packet.endswith(b'local'))
             self.assertEqual(self.get('/large')[1], bytes(range(256))*8192)
             self.assertEqual(self.get('/eof')[1], b'bye')
+
+    def test_streaming(self):
+        self.full.update(stream_request=True, body_limit=3000000)
+        with self.running():
+            payload = bytes(range(256))*8192
+            for b in [payload, iter([payload[:3], payload[3:]])]:
+                self.assertEqual(self.get('/post', method='POST', body=b)[1], payload)
+            with connect(self.front) as s:
+                s.sendall(b'POST /reject HTTP/1.1\r\nHost: api.test\r\nExpect: 100-continue\r\n'
+                          b'Content-Length: 2600000\r\n\r\n')
+                with s.makefile('rb') as f:
+                    self.assertIn(b'100 Continue', f.readline())
+                    self.assertEqual(f.readline(), b'\r\n')
+                    self.assertIn(b'413 Rejected', f.readline())
+            with connect(self.front) as s:
+                s.sendall(b'POST /post HTTP/1.1\r\nHost: api.test\r\nExpect: 100-continue\r\n'
+                          b'Content-Length: 3000001\r\n\r\n')
+                self.assertIn(b'413', s.recv(100))
 
     def test_events(self):
         with self.running():

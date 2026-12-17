@@ -1214,9 +1214,22 @@ static int XS_HttpBegin(XS_HttpRecord* r)
 	if ( !xrtHttp1RequestBodyPlan(&r->tHead, &r->tPlan) ) return 400;
 	int selected=XS_PSelect(r);
 	if ( selected ) return selected;
-	if ( r->tPlan.Mode == XHTTP1_BODY_FIXED && r->tPlan.Length > rt->tBodyLimits.MaxBody ) return 413;
+	xhttp1bodylimits limits=rt->tBodyLimits;
+	if ( r->route && r->route->bodyLimit ) limits.MaxBody=r->route->bodyLimit;
+	if ( r->tPlan.Mode == XHTTP1_BODY_FIXED && r->tPlan.Length > limits.MaxBody ) return 413;
 	if ( !xrtHttp1BodyInit(&r->tBody, &r->tPlan, r->arrTrailers, XS_HTTP_MAX_TRAILERS,
-		&rt->tBodyLimits) ) return 400;
+		&limits) ) return 400;
+	if ( r->route && r->tPlan.Mode!=XHTTP1_BODY_NONE ) {
+		if ( r->route->stream && g_XS_HttpBodies.Limit ) {
+			size_t window=r->tPlan.Mode==XHTTP1_BODY_FIXED && r->tPlan.Length<XS_PROXY_WINDOW ?
+				(size_t)r->tPlan.Length : XS_PROXY_WINDOW;
+			if ( window && !XS_ByteBudgetReserve(&g_XS_HttpBodies,window) ) return 503;
+			r->iBodyReserved=window;
+		}
+		static const char interim[]="HTTP/1.1 100 Continue\r\n\r\n";
+		if ( XS_PField(&r->tHead,"Expect") &&
+		     XS_HttpSend(&r->tReg,interim,sizeof(interim)-1)!=XNET_RESULT_OK ) return 503;
+	}
 	return XS_HttpConsume(r, r->tHead.Bytes) ? 1 : 500;
 }
 
@@ -1247,7 +1260,7 @@ static void XS_HttpProcess(XS_HttpRecord* pRec)
 				deadline = 0;
 			}
 		}
-		if ( status == 1 ) status = XS_HttpBodyReady(pRec, &wire);
+		if ( status == 1 && !(pRec->route && pRec->route->stream) ) status = XS_HttpBodyReady(pRec, &wire);
 		if ( !status ) {
 			bool body = pRec->iPhase == XS_HTTP_BODY;
 			uint64 ms = body ? pRuntime->iBodyMs : pRuntime->iHeaderMs;
