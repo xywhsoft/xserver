@@ -179,6 +179,13 @@ static int XS_GPong(XS_GProbe* p)
 	return 0;
 }
 
+static void XS_GProbeConsume(XS_GProbe* p, size_t bytes)
+{
+	if ( !bytes ) return;
+	p->received-=bytes;
+	memmove(p->in,p->in+bytes,p->received);
+}
+
 /* Positive = success, zero = wait for next turn, negative = failed. */
 static int XS_GProbeResponse(XS_GProbe* p, const XS_GuardTarget* t, bool eof)
 {
@@ -214,13 +221,27 @@ static int XS_GProbeResponse(XS_GProbe* p, const XS_GuardTarget* t, bool eof)
 		xhttp1errorinfo error;
 		xhttp1limits limits;
 		xrtHttp1LimitsInit(&limits);
-		xrtHttp1HeadInit(&head,fields,64);
-		xhttp1status status=xrtHttp1ResponseParse((xbytesview){in,n},&head,&limits,&error);
-		if ( status==XHTTP1_MORE ) return 0;
-		if ( status!=XHTTP1_READY || head.Bytes>n ) return -1;
-		if ( t->kind==G_HTTP || t->kind==G_HTTPS ) {
+		bool http=t->kind==G_HTTP || t->kind==G_HTTPS;
+		size_t off=0;
+		/* Skip interim responses without resetting the original deadline.
+		 * A 101 switches protocols. Keep explicitly requested 1xx checks. */
+		for ( ;; ) {
+			xrtHttp1HeadInit(&head,fields,64);
+			xhttp1status status=xrtHttp1ResponseParse((xbytesview){in+off,n-off},&head,&limits,&error);
+			if ( status==XHTTP1_MORE ) {
+				XS_GProbeConsume(p,off);
+				return 0;
+			}
+			if ( status!=XHTTP1_READY || !head.Bytes || head.Bytes>n-off ) return -1;
+			if ( head.Status>=200 || head.Status==101 || (http && head.Status==t->status) ) break;
+			off+=head.Bytes;
+		}
+		head.Bytes+=off;
+		if ( http ) {
 			if ( head.Status!=t->status ) return -1;
-			return t->checkBody ? XS_GBodyMatch(p,t,&head,eof) : 1;
+			int result=t->checkBody ? XS_GBodyMatch(p,t,&head,eof) : 1;
+			if ( !result ) XS_GProbeConsume(p,off);
+			return result;
 		}
 		const xhttpfield* accept=xrtHttpFieldGet(fields,head.FieldCount,XRT_STR_LITERAL("Sec-WebSocket-Accept"));
 		if ( head.Status!=101 || !accept || !xrtWsAcceptValid(xrtStrView(p->key),accept->Value) ||
@@ -228,8 +249,7 @@ static int XS_GProbeResponse(XS_GProbe* p, const XS_GuardTarget* t, bool eof)
 		p->out[0]=0x89; p->out[1]=0x88;
 		for ( unsigned j=0; j<8; ++j ) p->out[6+j]=p->nonce[j]^p->out[2+(j%4)];
 		p->size=14;
-		p->received=n-head.Bytes;
-		memmove(in,in+head.Bytes,p->received);
+		XS_GProbeConsume(p,head.Bytes);
 	}
 	p->sent=0;
 	p->phase=true;

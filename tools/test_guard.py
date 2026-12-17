@@ -361,6 +361,30 @@ def chunked(s):
         assert get(s.port) == (200, b'ready')
 
 
+def informational(s):
+    # A 1xx status precedes the real health result. Deliver the interim
+    # heads and final headers together, and the body on a later read.
+    s.guard['probes']['targets'][0]['action'] = 'log'
+    script = SCRIPT.replace(r'HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nready',
+                            r'HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 102 Processing\r\n\r\n'
+                            r'HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n')
+    script = script.replace('else xrtNetStreamSend(req->tcp,reply,sizeof(reply)-1);', '''
+        else {
+            xrtNetStreamSend(req->tcp,reply,sizeof(reply)-1);
+            xrtSleep(60);
+            xrtNetStreamSend(req->tcp,"ready",5);
+        }''')
+    path = s.site/'app.c'
+    path.write_text(script, encoding='utf8')
+    with s.running():
+        s.wait('probe ok service=http', timeout=3)
+        assert 'probe failed service=http' not in s.log(), s.log()
+    path.write_text(script.replace('"ready",5', '"error",5'), encoding='utf8')
+    with s.running():
+        s.wait('probe failed service=http', timeout=3)
+        assert 'probe ok service=http' not in s.log(), s.log()
+
+
 def worker_progress(s):
     s.guard['probes']['targets'] = [dict(service='http', type='progress', action='log')]
     s.guard['workers']['single_stall'] = 'restart'
@@ -694,7 +718,7 @@ def main():
     args = parser.parse_args()
     cases = [config_checks, lifecycle, stalled, partial, service_checks, reload_checks,
              protocols, packed, startup_failure, progress, parent_death, startup_timeout,
-             retention, chunked, tls_probe, worker_policy, worker_progress, stop_backoff, disabled, timer_owner, shutdown_order, init_timers,
+             retention, chunked, informational, tls_probe, worker_policy, worker_progress, stop_backoff, disabled, timer_owner, shutdown_order, init_timers,
              timer_unlink, timer_retirement_pressure, init_timer_pressure, init_timer_shutdown]
     if b'xmqtt' in subprocess.check_output([args.exe.resolve(), '--version']):
         cases.append(mqtt)
