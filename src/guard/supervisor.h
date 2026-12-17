@@ -189,14 +189,18 @@ static bool XS_GCheckRunning(XS_GSupervisor* g, uint64 now)
 		if ( age<(uint64)p->capture ) continue;
 		blocked++;
 		if ( first<0 ) first=(int)i;
+		uint64 script=XS_GREAD(w->script);
 		uint64 entered=XS_GREAD(w->entered);
 		uint64 progress=XS_GREAD(w->progressAt);
 		/* A live callback may defer a partial restart, never indefinitely.
 		 * Capture and the independent all-workers policy remain in force. */
-		bool advancing=progress && now<progress+p->restartAfter &&
+		bool advancing=progress>=posted && now<progress+p->restartAfter &&
 			now<entered+p->restartAfter+p->progressGrace;
+		/* Leaving the script clears script BEFORE its worker can consume the
+		 * queued heartbeat. Keep progress for this post through that gap. */
 		if ( age>=(uint64)p->restartAfter && g->captured[i] && p->single>=G_CONFIRM &&
-			(!XS_GREAD(w->script) || (now>=entered+p->restartAfter && !advancing)) ) restart=true;
+			!advancing && (!script || now>=entered+p->restartAfter) &&
+			posted>XS_GREAD(w->ack) ) restart=true;
 	}
 	if ( count && blocked==count ) {
 		if ( !g->allCaptured && p->all>=G_CAPTURE ) {
