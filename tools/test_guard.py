@@ -475,6 +475,34 @@ def tls_probe(s):
         assert 'probe ok service=http' not in s.log()
 
 
+def timer_retirement_pressure(s):
+    # One worker is held in the reload request while the controller retires
+    # more long-delay timers than can fit in its command queue.
+    s.data['engine']['workers'] = 1
+    s.guard['workers'].update(warn_after=3000, capture_after=4000, restart_after=5000)
+    s.guard['probes']['targets'][0]['action'] = 'log'
+    code = SCRIPT.replace('XS_RequestResult RequestProc', r'''
+static void Late(void* p) { printf("unexpected late callback\n"); }
+XS_RequestResult RequestProc''').replace('xsGuardProgress(req->host);', r'''{
+        int accepted = 0;
+        for (int i=0; i<512; ++i)
+            if (xsTimerAfter(req->host, 30000, Late, NULL)) ++accepted;
+        printf("batch accepted %d\n", accepted);
+    }''').replace('xsReloadAllSubmit();', r'''{
+        xsReloadServerSubmit("http");
+        xrtSleep(450);
+    }''')
+    (s.site/'app.c').write_text(code, encoding='utf8')
+    with s.running():
+        for _ in range(12):
+            assert get(s.port, '/touch') == (200, b'ready')
+        s.wait('batch accepted 512', count=12, timeout=2)
+        assert get(s.port, '/reload') == (200, b'ready')
+        s.wait("generation finalized: server 'http'", timeout=4)
+        assert get(s.port) == (200, b'ready')
+        assert 'unexpected late callback' not in s.log() and len(s.pids()) == 1, s.log()
+
+
 def init_timers(s):
     s.data['engine']['workers'] = 1
     other = port()
@@ -570,7 +598,8 @@ def main():
     args = parser.parse_args()
     cases = [config_checks, lifecycle, stalled, partial, service_checks, reload_checks,
              protocols, packed, startup_failure, progress, parent_death, startup_timeout,
-             retention, chunked, tls_probe, worker_policy, worker_progress, stop_backoff, disabled, timer_owner, shutdown_order, init_timers]
+             retention, chunked, tls_probe, worker_policy, worker_progress, stop_backoff, disabled, timer_owner, shutdown_order, init_timers,
+             timer_retirement_pressure]
     if b'xmqtt' in subprocess.check_output([args.exe.resolve(), '--version']):
         cases.append(mqtt)
     for case in cases:

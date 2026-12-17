@@ -52,6 +52,7 @@ struct XS_ServerGeneration {
 	xatomic32		tActivities;	/* 会进入脚本的连接/UDP 回调/lifecycle timer */
 	xatomic32		tQuiesced;	/* 0 未排队，1 reaper 中，2 已通知 */
 	xmutex*			pTimerLock;
+	xnetpost		tCancelTimers;	/* 每代只启动一条取消链 */
 	xatomic32		tPublishState;	/* 0 preparing, 1 published, 2 discarded */
 	XS_GenerationTimer*	pTimers;	/* lifecycle timer；退役时全部取消 */
 	XS_ServerInfo*		pServer;
@@ -242,6 +243,10 @@ static XS_ServerGeneration* XS_GenerationCreate(XS_ServerInfo* pServer)
 	if ( pGeneration == NULL ) {
 		return NULL;
 	}
+	if ( !xrtNetPostInit(&pGeneration->tCancelTimers) ) {
+		xrtFree(pGeneration);
+		return NULL;
+	}
 	pGeneration->pTimerLock = xrtMutexCreate();
 	if ( !pGeneration->pTimerLock ) {
 		xrtFree(pGeneration);
@@ -343,6 +348,9 @@ static void XS_GenerationRelease(XS_ServerGeneration* pGeneration)
 	}
 }
 
+/* lifecycle timer 和批量取消必须使用同一 Worker。 */
+#define XS_TIMER_AFFINITY 0u
+
 static uint64 XS_GenerationTimerSchedule(
 	XS_ServerGeneration* pGeneration,
 	int64 iTimeoutMs,
@@ -365,7 +373,7 @@ static uint64 XS_GenerationTimerSchedule(
 		pTimer->pOwner = pOwner;
 		pTimer->pNext = pGeneration->pTimers;
 		pGeneration->pTimers = pTimer;
-		iId = xrtNetEngineAfter(pGeneration->pServer->Engine, 0,
+		iId = xrtNetEngineAfter(pGeneration->pServer->Engine, XS_TIMER_AFFINITY,
 			iTimeoutMs, procTimer, pData);
 		pTimer->iId = iId;
 		if ( iId == 0 ) {
@@ -427,6 +435,27 @@ static void XS_GenerationTimerCancelOwner(XS_ServerGeneration* pGeneration, void
 		}
 	}
 	xrtMutexUnlock(pGeneration->pTimerLock);
+}
+
+/* 退役封住新增定时器后，在所属 Worker 分批取消。嵌入式 Post 独立于
+ * 普通命令队列。每次只复制 ID，CancelCurrent 会同步回调并释放 timer。
+ * 内部 Post 可能先于外部线程的 TIMER_ADD 到达，下轮再检查尚未入堆的项。 */
+static void XS_GenerationCancelTimers(xnetworker* worker, ptr data)
+{
+	XS_ServerGeneration* gen = data;
+	for ( unsigned i = 0; i < 256; ++i ) {
+		xrtMutexLock(gen->pTimerLock);
+		uint64 id = gen->pTimers ? gen->pTimers->iId : 0;
+		xrtMutexUnlock(gen->pTimerLock);
+		if ( !id ) {
+			XS_GenerationRelease(gen);
+			return;
+		}
+		if ( !xrtNetEngineTimerCancelCurrent(gen->pServer->Engine, id) ) break;
+	}
+	/* 交给下一批同一个保活引用。引擎封口后由 CLOSED 回调完成终态。 */
+	if ( !xrtNetPost(worker, &gen->tCancelTimers, XS_GenerationCancelTimers, gen) )
+		XS_GenerationRelease(gen);
 }
 
 static bool XS_GenerationConnectionAcquire(XS_ServerGeneration* pGeneration)
@@ -493,17 +522,13 @@ static void XS_GenerationRetire(
 	pGeneration->procFinalize = procFinalize;
 	xrtAtomic32FetchAdd(&g_XS_RetiredGenerations, 1, XMEMORY_ACQ_REL);
 	xrtAtomic32Store(&pGeneration->tRetired, 2, XMEMORY_RELEASE);
-	/* lifecycle timer 不属于要继续排空的连接；退役即请求其终态取消。 */
-	{
-		XS_GenerationTimer* pTimer;
-
-		for ( pTimer = pGeneration->pTimers; pTimer != NULL; pTimer = pTimer->pNext ) {
-			if ( pTimer->iId != 0 && pGeneration->pServer->Engine != NULL ) {
-				(void)xrtNetEngineTimerCancel(pGeneration->pServer->Engine, pTimer->iId);
-			}
-		}
-	}
+	bool cancel = pGeneration->pTimers && XS_GenerationRetain(pGeneration);
 	xrtMutexUnlock(pGeneration->pTimerLock);
+	if ( cancel ) {
+		xnetworker* worker = xrtNetEngineWorker(pGeneration->pServer->Engine, XS_TIMER_AFFINITY);
+		if ( !xrtNetPost(worker, &pGeneration->tCancelTimers,
+		     XS_GenerationCancelTimers, pGeneration) ) XS_GenerationRelease(pGeneration);
+	}
 	XS_GenerationMaybeQuiesce(pGeneration);
 	XS_GenerationRelease(pGeneration);	/* 撤销唯一的管理引用 */
 }
