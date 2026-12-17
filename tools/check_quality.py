@@ -50,7 +50,7 @@ def main():
                      ['tools/test_extensions_runtime.py','--exe',str(exe),*extensions]]
         for test in ['func_test.py','lifecycle_reload_test.py','reload_matrix_test.py',
                      'test_host_budgets.py','test_http_limits.py','test_http_tls_receive.py','test_http_takeover_idle.py',
-                     'test_site_vfs.py','test_packed_reload.py','test_guard.py','test_pack_validate.py']:
+                     'test_site_vfs.py','test_packed_reload.py','test_guard.py','test_proxy.py','test_pack_validate.py']:
             commands.append(['tools/'+test,'--exe',str(exe)])
         if 'xrudp' in extensions:
             commands.append(['tools/xrudp_service_test.py','--exe',str(exe)])

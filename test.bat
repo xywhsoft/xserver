@@ -89,6 +89,8 @@ python tools\test_packed_reload.py --exe release/xs.exe
 if errorlevel 1 (echo PACKED RELOAD FAIL & goto :done)
 python tools\test_guard.py --exe release/xs.exe
 if errorlevel 1 (echo GUARD FAIL & goto :done)
+python tools\test_proxy.py --exe release/xs.exe
+if errorlevel 1 (echo PROXY FAIL & goto :done)
 python tools\test_pack_validate.py --exe release/xs.exe
 if errorlevel 1 (echo PACK VALIDATE FAIL & goto :done)
 cd release
