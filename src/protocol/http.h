@@ -24,6 +24,7 @@
 #include "../runtime/vhost.h"
 #include "../script/script.h"
 #include "stream.h"
+#include "../proxy/io.h"
 
 #define XS_HTTP_MAX_FIELDS	48
 #define XS_HTTP_MAX_TRAILERS	8
@@ -34,6 +35,7 @@
 #define XS_HTTP_BODY_WINDOW	16384
 
 typedef struct XS_HttpRuntime {
+	XS_PConfig proxy;
 	XS_ServerInfo*		pServer;
 	XS_HostInfo*		pDefaultHost;
 	bool			bTls;
@@ -75,7 +77,9 @@ typedef struct XS_HttpRecord {
 	size_t			iBodyReserved;
 	unsigned char*		pHeadData;	/* pin 住 Head 借用的原始字节，覆盖 body 等待期 */
 	size_t			iHeadCapacity;
-	enum { XS_HTTP_HEAD, XS_HTTP_BODY, XS_HTTP_FILE, XS_HTTP_CLOSING } iPhase;
+	enum { XS_HTTP_HEAD, XS_HTTP_BODY, XS_HTTP_FILE, XS_HTTP_CLOSING, XS_HTTP_PROXY } iPhase;
+	XS_PRoute* route;
+	struct XS_PTx* proxy;
 	xatomic64		tReadDeadline;	/* worker 写，扫描线程只读 */
 	uint64			iSent, iBlockedSince; /* 只由扫描线程访问 */
 	bool			bQueued, bClosed, bEnd, bPaused, bDriving, bReadAgain;
@@ -483,7 +487,7 @@ static void XS_HttpPause(XS_HttpRecord* r)
 
 static void XS_HttpResume(XS_HttpRecord* r)
 {
-	if ( r->bPaused && !r->bQueued && !r->bClosed && r->iPhase != XS_HTTP_FILE ) {
+	if ( r->bPaused && !r->bQueued && !r->bClosed && r->iPhase != XS_HTTP_FILE && !r->proxy ) {
 		r->bPaused = false;
 		(void)xrtNetStreamResume(r->tReg.pTcp);
 	}
@@ -980,10 +984,13 @@ static void XS_HttpFinishRequest(XS_HttpRecord* pRec, bool bClose)
 /* TAKEOVER 后仍保留框架终态事件：应用负责最终 Close，框架在 Close 中 Destroy。
  * Read 必须为 NULL，否则 xrt 会进入 push 模式并拒绝应用的 pull/Future 读取。 */
 
+static void XS_PDrive(struct XS_PTx* t);
+
 static void XS_HttpOnEnd(xnetstream* stream, ptr data)
 {
 	XS_HttpRecord* r = data;
 	r->bEnd = true;
+	if ( r->proxy ) { XS_PDrive(r->proxy); return; }
 	if ( !r->bQueued ) (void)xrtNetStreamClose(stream);
 }
 
@@ -991,12 +998,14 @@ static void XS_HttpTlsOnEnd(xtlsstream* stream, ptr data)
 {
 	XS_HttpRecord* r = data;
 	r->bEnd = true;
+	if ( r->proxy ) { XS_PDrive(r->proxy); return; }
 	if ( !r->bQueued ) (void)xrtTlsStreamClose(stream);
 }
 
 static void XS_HttpClosed(XS_HttpRecord* r)
 {
 	r->bClosed = true;
+	if ( r->proxy ) XS_PDrive(r->proxy);
 	XS_RegistryRemove(r->tReg.pRegistry, &r->tReg);
 	if ( r->tReg.pTcp ) xrtNetStreamDestroy(r->tReg.pTcp);
 	else xrtTlsStreamDestroy(r->tReg.pTls);
@@ -1149,7 +1158,7 @@ static void XS_HttpContinue(xnetworker* worker, ptr data)
 	r->bQueued = false;
 	if ( !r->bClosed ) XS_HttpDrive(r);
 	XS_HttpResume(r);
-	if ( r->bEnd && !r->bClosed && !r->bQueued ) {
+	if ( r->bEnd && !r->bClosed && !r->bQueued && !r->proxy ) {
 		if ( r->tReg.pTcp ) (void)xrtNetStreamClose(r->tReg.pTcp);
 		else (void)xrtTlsStreamClose(r->tReg.pTls);
 	}
@@ -1173,6 +1182,8 @@ static bool XS_HttpYield(XS_HttpRecord* r)
 	XS_HttpDropTurn(r);
 	return false;
 }
+
+#include "../proxy/http.h"
 
 /* 返回值与 XS_HttpBodyReady 相同。临时字段表只在解析和固定头部时使用。 */
 static int XS_HttpBegin(XS_HttpRecord* r)
@@ -1201,6 +1212,8 @@ static int XS_HttpBegin(XS_HttpRecord* r)
 	}
 	r->tReg.pHost = r->pHost;
 	if ( !xrtHttp1RequestBodyPlan(&r->tHead, &r->tPlan) ) return 400;
+	int selected=XS_PSelect(r);
+	if ( selected ) return selected;
 	if ( r->tPlan.Mode == XHTTP1_BODY_FIXED && r->tPlan.Length > rt->tBodyLimits.MaxBody ) return 413;
 	if ( !xrtHttp1BodyInit(&r->tBody, &r->tPlan, r->arrTrailers, XS_HTTP_MAX_TRAILERS,
 		&rt->tBodyLimits) ) return 400;
@@ -1245,6 +1258,10 @@ static void XS_HttpProcess(XS_HttpRecord* pRec)
 		}
 		if ( deadline ) xrtAtomic64Store(&pRec->tReadDeadline, 0, XMEMORY_RELEASE);
 		deadline = 0;
+		if ( status==1 && pRec->route ) {
+			status=XS_PStart(pRec);
+			if ( !status ) return;
+		}
 		if ( status != 1 ) {
 			if ( pRec->iPhase == XS_HTTP_BODY ) {
 				/* 失败后一定关闭，丢弃缓冲并立即还账，不等 TLS 双向关闭。 */
@@ -1277,7 +1294,10 @@ static void XS_HttpDrive(XS_HttpRecord* r)
 	r->bDriving = true;
 	do {
 		r->bReadAgain = false;
-		if ( !r->bQueued && !r->bClosed && !r->tReg.pScript ) XS_HttpProcess(r);
+		if ( !r->bQueued && !r->bClosed && !r->tReg.pScript ) {
+			if ( r->proxy ) XS_PDrive(r->proxy);
+			else XS_HttpProcess(r);
+		}
 	} while ( r->bReadAgain );
 	r->bDriving = false;
 }
@@ -1327,7 +1347,8 @@ static void XS_HttpOnLowWater(
 	(void)iQueued;
 	if ( !XS_HttpRecordRetain(pRec) ) return;
 	if ( xrtNetStreamRef(pStream) != NULL ) {
-		XS_HttpResumeFile(pRec);
+		if ( pRec->proxy ) XS_PDrive(pRec->proxy);
+		else XS_HttpResumeFile(pRec);
 		xrtNetStreamDestroy(pStream);
 	}
 	XS_HttpRecordRelease(pRec);
@@ -1396,7 +1417,8 @@ static void XS_HttpTlsOnWritable(xtlsstream* pStream, ptr pData)
 
 	if ( !XS_HttpRecordRetain(pRec) ) return;
 	if ( xrtTlsStreamRef(pStream) != NULL ) {
-		XS_HttpResumeFile(pRec);
+		if ( pRec->proxy ) XS_PDrive(pRec->proxy);
+		else XS_HttpResumeFile(pRec);
 		xrtTlsStreamDestroy(pStream);
 	}
 	XS_HttpRecordRelease(pRec);
@@ -1643,7 +1665,9 @@ static bool XS_HttpHdrCacheBuildAll(
 	for ( i = 0; i < iTotal; i++ ) {
 		XS_HostInfo* pHost = XS_VHostAt(&pRuntime->pGeneration->tVHosts, i);
 		if ( !pHost->Enabled ) continue;
-		pRuntime->arrHdrCache[i] = XS_HttpHdrCacheBuild(pHost, sErr, iErrCap);
+		if ( pRuntime->proxy.sites && pRuntime->proxy.sites[i].exclusive )
+			pRuntime->arrHdrCache[i] = xrtCalloc(1,sizeof(XS_HttpHostHdrs));
+		else pRuntime->arrHdrCache[i] = XS_HttpHdrCacheBuild(pHost, sErr, iErrCap);
 		if ( pRuntime->arrHdrCache[i] == NULL ) return false;
 	}
 	return true;
@@ -1734,7 +1758,11 @@ static bool XS_HttpStartEx(
 			break;
 		}
 	}
-	if ( !bHasRequestProc ) {
+	if ( !XS_PConfigBuild(&pRuntime->proxy,pServer,sErr,iErrCap) ) return false;
+	for ( unsigned j=0;j<pRuntime->proxy.count;++j ) {
+		if ( !XS_PLanes(&pRuntime->proxy.groups[j]) ) return false;
+	}
+	if ( !bHasRequestProc && !pRuntime->proxy.count ) {
 		/* 无 RequestProc：纯静态服务（设计 §5.3：static 也走 fallback） */
 		printf("[xs] http server '%s' static-only mode\n", pServer->Name);
 	}
@@ -1979,6 +2007,7 @@ static void XS_HttpUnit(void* data)
 	}
 	XS_RegistryUnit(&pRuntime->tRegistry);
 	XS_HttpHdrCacheUnit(pRuntime);
+	XS_PConfigFree(&pRuntime->proxy);
 	XS_TlsTableUnit(&pRuntime->tTls);
 	if ( pRuntime->pListenerSlot != NULL ) {
 		XS_ListenerSlotDestroyEmpty(pRuntime->pListenerSlot);

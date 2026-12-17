@@ -1,0 +1,269 @@
+"""Loopback reverse-proxy regressions. Backends stay alive while xs stops."""
+import argparse
+import contextlib
+import http.client
+import http.server
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import socketserver
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+
+
+def port(udp=False):
+    with socket.socket(type=socket.SOCK_DGRAM if udp else socket.SOCK_STREAM) as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
+def connect(p):
+    return socket.create_connection(('127.0.0.1', p), timeout=4)
+
+
+class Backend(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path == '/wait':
+            self.server.entered.set()
+            self.server.release.wait(3)
+        if self.path == '/events':
+            self.wfile.write(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n'
+                             b'Content-Type: text/event-stream\r\n\r\n9\r\ndata: 1\n\n\r\n')
+            self.server.release.wait(4)
+            self.wfile.write(b'0\r\n\r\n')
+            return
+        if self.path == '/large':
+            return self.reply(bytes(range(256))*8192)
+        if self.path == '/eof':
+            self.wfile.write(b'HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nbye')
+            self.close_connection = True
+            return
+        if self.path == '/chunks':
+            self.wfile.write(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n'
+                             b'3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n')
+            return
+        if self.path == '/invalid':
+            self.wfile.write(b'HTTP/1.1 200 OK\r\nContent-Length: 8\r\nContent-Length: 9\r\n\r\n')
+            return
+        body = json.dumps([self.path, self.client_address[1], dict(self.headers), self.server.server_port]).encode()
+        self.reply(body)
+
+    def reply(self, body):
+        self.send_response(200)
+        self.send_header('Set-Cookie', 'a=1')
+        self.send_header('Set-Cookie', 'b=2')
+        self.send_header('Connection', 'X-Private')
+        self.send_header('X-Private', 'secret')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        if self.headers.get('Transfer-Encoding') == 'chunked':
+            body = bytearray()
+            while True:
+                n = int(self.rfile.readline(), 16)
+                body.extend(self.rfile.read(n))
+                self.rfile.read(2)
+                if not n:
+                    break
+        else:
+            body = self.rfile.read(int(self.headers['Content-Length']))
+        self.reply(body)
+
+
+class Server(http.server.ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        # Test fixtures deliberately close clients during replies.
+        import sys
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)
+
+
+@contextlib.contextmanager
+def backend():
+    with Server(('127.0.0.1', 0), Backend) as server:
+        server.entered = threading.Event()
+        server.release = threading.Event()
+        thread = threading.Thread(target=server.serve_forever, args=(.03,), daemon=True)
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.release.set()
+            server.shutdown()
+            thread.join()
+
+
+class Proxy(unittest.TestCase):
+    def setUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory(prefix='xs-proxy-')))
+        self.back = self.stack.enter_context(backend())
+        self.front = port()
+        self.group = {'endpoints': [f'http://127.0.0.1:{self.back.server_port}']}
+        self.route = {'prefix': '/api', 'upstream': 'python'}
+        self.full = {'prefix': '/', 'upstream': 'python'}
+        self.s = {'name': 'edge', 'class': 'http', 'ip': '127.0.0.1', 'port': self.front,
+                  'upstreams': {'python': self.group},
+                  'host_default': {'name': 'home', 'path': 'web', 'proxy_routes': [self.route]},
+                  'hosts': [{'name': 'py', 'host': 'api.test', 'proxy_routes': [self.full]}]}
+        self.cfg = {'engine': {'workers': 2}, 'services': [self.s]}
+        (self.root/'web').mkdir()
+        (self.root/'web'/'local.txt').write_bytes(b'local')
+        self.path = self.root/'xs.json'
+
+    def save(self):
+        self.path.write_text(json.dumps(self.cfg), encoding='utf8')
+
+    @contextlib.contextmanager
+    def running(self):
+        self.save()
+        log = self.root/'xs.log'
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0
+        with log.open('wb') as out:
+            p = subprocess.Popen([EXE, self.path], stdout=out, stderr=subprocess.STDOUT,
+                                 cwd=self.root, creationflags=flags)
+            try:
+                deadline = time.monotonic()+8
+                while b'[xs] running' not in log.read_bytes():
+                    if time.monotonic() > deadline or p.poll() is not None:
+                        self.fail(log.read_text(errors='replace'))
+                    time.sleep(.02)
+                yield p
+            finally:
+                if p.poll() is None:
+                    p.send_signal(signal.CTRL_BREAK_EVENT if os.name == 'nt' else signal.SIGTERM)
+                    try:
+                        p.wait(timeout=9)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+                        p.wait()
+                        self.fail('xs stop timeout '+log.read_text(errors='replace')[-1200:])
+                self.assertEqual(p.returncode, 0, log.read_text(errors='replace')[-1200:])
+
+    def reject(self, expected):
+        self.save()
+        p = subprocess.run([EXE, self.path], cwd=self.root, capture_output=True, timeout=6)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn(expected.encode(), p.stdout+p.stderr)
+
+    def client(self):
+        c = http.client.HTTPConnection('127.0.0.1', self.front, timeout=4)
+        self.addCleanup(c.close)
+        return c
+
+    def get(self, path, c=None, host='api.test', method='GET', body=None, **headers):
+        c = c or self.client()
+        c.request(method, path, body=body, headers={'Host': host, **headers})
+        res = c.getresponse()
+        return res, res.read()
+
+    def test_routes(self):
+        with self.running():
+            c = self.client()
+            r, b = self.get('/hello?a=b%2Fc', c, **{'X-Forwarded-For': 'fake', 'X-Real-IP': 'fake',
+                                                  'Connection': 'Hide', 'Hide': 'secret'})
+            self.assertEqual(r.status, 200)
+            path, peer, h, _ = json.loads(b)
+            self.assertEqual(path, '/hello?a=b%2Fc')
+            self.assertEqual(h['Host'], 'api.test')
+            self.assertEqual(h['X-Forwarded-For'], '127.0.0.1')
+            self.assertEqual(h['X-Forwarded-Proto'], 'http')
+            self.assertNotIn('Hide', h)
+            self.assertNotIn('X-Real-IP', h)
+            self.assertNotIn('X-Private', r.headers)
+            self.assertEqual(r.headers.get_all('Set-Cookie'), ['a=1', 'b=2'])
+            self.assertEqual(self.get('/local.txt', c, 'www.test')[1], b'local')
+            self.assertEqual(json.loads(self.get('/again', c)[1])[1], peer)
+            self.assertEqual(self.get('/api/users', c, 'www.test')[0].status, 200)
+            self.assertEqual(self.get('/apix', c, 'www.test')[0].status, 404)
+            self.assertEqual(self.get('/api/%2e%2e', c, 'www.test')[0].status, 400)
+
+    def test_bodies(self):
+        with self.running():
+            c = self.client()
+            self.assertEqual(self.get('/chunks', c)[1], b'abcde')
+            for b in [b'sample', iter([b'sam', b'ple'])]:
+                self.assertEqual(self.get('/post', c, method='POST', body=b)[1], b'sample')
+            self.assertEqual(self.get('/invalid', c)[0].status, 502)
+
+    def test_timeouts(self):
+        self.group.update(max_connections=1, max_waiting=1, queue_timeout=100,
+                          response_header_timeout=650)
+        with self.running():
+            a = self.client()
+            a.request('GET', '/wait', headers={'Host': 'api.test'})
+            self.assertTrue(self.back.entered.wait(2))
+            self.assertEqual(self.get('/busy')[0].status, 503)
+            self.assertEqual(a.getresponse().status, 504)
+            self.back.release.set()
+            self.assertEqual(self.get('/ok')[0].status, 200)
+
+    def test_pipeline(self):
+        with self.running(), connect(self.front) as s:
+            s.sendall(b'GET /chunks HTTP/1.1\r\nHost: api.test\r\n\r\n'
+                      b'GET /local.txt HTTP/1.1\r\nHost: www.test\r\nConnection: close\r\n\r\n')
+            data = s.makefile('rb')
+            with data:
+                packet = data.read()
+            self.assertEqual(packet.count(b'HTTP/1.1 200'), 2)
+            self.assertTrue(packet.endswith(b'local'))
+            self.assertEqual(self.get('/large')[1], bytes(range(256))*8192)
+            self.assertEqual(self.get('/eof')[1], b'bye')
+
+    def test_events(self):
+        with self.running():
+            c = self.client()
+            c.request('GET', '/events', headers={'Host': 'api.test'})
+            r = c.getresponse()
+            self.assertEqual(r.read(9), b'data: 1\n\n')
+            self.assertEqual(self.get('/local.txt', host='www.test')[1], b'local')
+            self.back.release.set()
+            self.assertEqual(r.read(), b'')
+
+    def test_reload(self):
+        from test_guard import SCRIPT
+        self.s['host_default'].update(devfile='app.c', devlang='c')
+        (self.root/'app.c').write_text(SCRIPT, encoding='utf8')
+        with backend() as other, self.running():
+            c = self.client()
+            c.request('GET', '/wait', headers={'Host': 'api.test'})
+            self.assertTrue(self.back.entered.wait(2))
+            self.group['endpoints'] = [f'http://127.0.0.1:{other.server_port}']
+            self.save()
+            self.assertEqual(self.get('/reload', host='www.test')[1], b'ready')
+            for _ in range(50):
+                if json.loads(self.get('/new')[1])[-1] == other.server_port:
+                    break
+                time.sleep(.03)
+            else:
+                self.fail('new backend not selected')
+            self.back.release.set()
+            self.assertEqual(json.loads(c.getresponse().read())[-1], self.back.server_port)
+
+    def test_validation(self):
+        self.route['upstream'] = 'missing'
+        self.reject('proxy_routes')
+        self.route['upstream'] = 'python'
+        self.group['endpoints'] = [f'http://127.0.0.1:{self.front}']
+        self.reject('upstreams')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--exe', type=Path, required=True)
+    args, other = parser.parse_known_args()
+    EXE = args.exe.resolve()
+    unittest.main(argv=[__file__, *other], verbosity=2)
