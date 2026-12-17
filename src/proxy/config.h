@@ -188,7 +188,8 @@ static bool XS_PTarget(XS_PGroup* g,XS_ServerInfo* s,xvalue* opts,bool udp)
 	     e->url.Size<=6 || memcmp(e->url.Data,udp?"udp://":"tcp://",6) ||
 	     !xrtHttpHostParse(xrtStrViewN(e->url.Data+6,e->url.Size-6),&a) ||
 	     !(a.Flags&XHTTP_AUTHORITY_HAS_PORT) || !a.Port || !xrtNetAddrTryParse(&e->addr,a.Host,a.Port) ||
-	     xrtNetAddrIsUnspecified(&e->addr) || xrtNetAddrIsMulticast(&e->addr) || XS_PSelf(s,&e->addr) ||
+	     xrtNetAddrIsMapped(&e->addr) || xrtNetAddrIsUnspecified(&e->addr) ||
+	     xrtNetAddrIsMulticast(&e->addr) || XS_PSelf(s,&e->addr) ||
 	     !XS_POptions(g,opts) ) return false;
 	g->quota=XS_PShare(s->Name,udp?"@udp":"@tcp");
 	return g->quota!=NULL;
@@ -363,7 +364,9 @@ static bool XS_PConfigBuild(XS_PConfig* cfg, XS_ServerInfo* s, char* err, size_t
 		XS_PGroup* g=&cfg->groups[i];
 		xstrview name;
 		xvalue* v=xrtValueObjectAt(upstreams,i,&name);
-		if ( !XS_PKeys(v,"endpoints max_connections max_idle_per_worker max_waiting queue_timeout connect_timeout response_header_timeout read_idle_timeout write_idle_timeout keepalive_timeout tls_name ca failure_timeout retry_connect access_log dns_refresh dns_stale") ||
+		if ( !XS_PKeys(v,"endpoints max_connections max_idle_per_worker max_waiting queue_timeout "
+		     "connect_timeout response_header_timeout read_idle_timeout write_idle_timeout "
+		     "keepalive_timeout tls_name ca failure_timeout retry_connect access_log dns_refresh dns_stale") ||
 		     !name.Size || name.Size>=sizeof(g->name) || !xrtHttpTokenValid(name) || !XS_POptions(g,v) ) goto invalid;
 		memcpy(g->name,name.Data,name.Size);
 		g->gen=s->Generation;

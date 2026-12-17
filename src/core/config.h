@@ -163,7 +163,7 @@ static xstrview XS_ConfigKey(const char* sKey)
 /* Keep private upstream CAs relative to the same file as site certificates. */
 static bool XS_ConfigResolveUpstreams(XS_ServerInfo* s,cstr base)
 {
-	if ( strcmp(s->Class,"http") || !s->Custom ) return true;
+	if ( !XS_ClassIsHttp(s->Class) || !s->Custom ) return true;
 	xvalue* groups=xrtValueObjectGet(s->Custom,XS_ConfigKey("upstreams"));
 	if ( !groups || xrtValueType(groups)!=XVALUE_OBJECT ) return true;
 	for ( size_t i=0;i<xrtValueCount(groups);++i ) {

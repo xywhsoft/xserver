@@ -28,6 +28,7 @@ static bool XS_PLine(xstrbuf* buf, xstrview name, xstrview value)
  * Never turn //other.site or a prefix of a different authority into a redirect. */
 static bool XS_PLocation(xstrbuf* b,xstrview value,XS_PRoute* r,XS_PBackend* e)
 {
+	xstrview original=value;
 	if ( xrtStrCaseStarts(value,e->url) ) {
 		xstrview tail=xrtStrViewN(value.Data+e->url.Size,value.Size-e->url.Size);
 		if ( tail.Size && tail.Data[0]!='/' && tail.Data[0]!='?' && tail.Data[0]!='#' )
@@ -35,7 +36,7 @@ static bool XS_PLocation(xstrbuf* b,xstrview value,XS_PRoute* r,XS_PBackend* e)
 		value=tail;
 	} else if ( !value.Size || value.Data[0]!='/' ) return xrtStrBufAppend(b,value);
 	if ( value.Size>1 && value.Data[0]=='/' && (value.Data[1]=='/' || value.Data[1]=='\\') )
-		return xrtStrBufAppend(b,value);
+		return xrtStrBufAppend(b,original);
 	return (!r->strip || xrtStrBufAppend(b,r->path)) &&
 		((value.Size && value.Data[0]=='/') || XS_PADD(b,"/")) && xrtStrBufAppend(b,value);
 }

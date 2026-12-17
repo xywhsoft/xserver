@@ -24,7 +24,7 @@ struct XS_PTx {
 	XS_PLink* link;
 	XS_PBackend* peer;
 	unsigned next, attempts;
-	bool wrote, resolving, reused;
+	bool wrote, resolving, reused, downstreamError;
 	int status;
 	uint64 created, acquired, first, uploaded, downloaded;
 	XS_POutput request, response;
@@ -269,7 +269,10 @@ static void XS_PTick(XS_PWatch* w, uint64 now)
 		size_t pending=XS_PPending(XS_PClient(t->client));
 		if ( !pending || pending<t->queued ) t->lastWrite=now;
 		t->queued=pending;
-		if ( pending && now-t->lastWrite>=g->writeMs ) t->error=504;
+		if ( pending && now-t->lastWrite>=g->writeMs ) {
+			t->downstreamError=true;
+			t->error=504;
+		}
 		else if ( !t->sent && !t->received && now-t->lastUpload>=g->writeMs ) t->error=504;
 		else if ( t->sent && !t->received && now-t->lastUpload>=g->headerMs ) t->error=504;
 		else if ( t->received && !t->link->paused && now-t->lastRead>=g->readMs ) t->error=504;
@@ -382,7 +385,7 @@ static int XS_PStep(XS_PTx* t)
 	}
 	if ( XS_PHas(&t->response) ) {
 		rc=XS_PFlush(down,&t->response);
-		if ( rc<0 ) return 502;
+		if ( rc<0 ) { t->downstreamError=true; return 502; }
 		if ( rc>0 ) {
 			t->downloaded+=(uint64)rc;
 			t->committed=true;
@@ -431,7 +434,7 @@ static bool XS_PRetry(XS_PTx* t)
 {
 	XS_PGroup* g=t->watch.lane->group;
 	XS_HttpRecord* r=t->client;
-	if ( !t->peer || g->count<2 || (t->error!=502 && t->error!=504) ||
+	if ( t->downstreamError || t->tunnel || !t->peer || g->count<2 || (t->error!=502 && t->error!=504) ||
 	     (t->error==504 && t->link && t->link->connected && (!t->sent || t->link->paused)) )
 		return false;
 	xrtAtomic64Store(&t->peer->failedUntil,XS_IdleNow()+g->cooldown,XMEMORY_RELEASE);

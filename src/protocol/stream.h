@@ -22,7 +22,6 @@
 #include "../proxy/io.h"
 
 typedef struct XS_TcpRuntime {
-	XS_PGroup proxy;
 	XS_ServerInfo*		pServer;
 	XS_HostInfo*		pHost;		/* DefaultHost：回调挂载点 */
 	bool			bTls;
@@ -30,6 +29,7 @@ typedef struct XS_TcpRuntime {
 	XS_TlsTable		tTls;
 	XS_ConnRegistry	tRegistry;
 	XS_ServerGeneration*	pGeneration;
+	XS_PGroup proxy;
 } XS_TcpRuntime;
 
 /* Custom 旋钮只读（不弹出，键仍留给应用读取）。

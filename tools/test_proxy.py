@@ -35,7 +35,23 @@ class Backend(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_HEAD(self):
+        self.wfile.write(b'HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n')
+
     def do_GET(self):
+        if self.path == '/empty':
+            self.wfile.write(b'HTTP/1.1 204 No Content\r\n\r\n')
+            return
+        if self.path == '/fragment':
+            for data in [b'HTTP/1.1 103 Early Hints\r\n\r\nHT', b'TP/1.1 200 OK\r\nTransfer-Enc',
+                         b'oding: chunked\r\n\r\n3\r', b'\nabc\r\n0\r\nX-Trail: y\r\n\r\n']:
+                self.wfile.write(data)
+                time.sleep(.025)
+            return
+        if self.path == '/broken':
+            self.wfile.write(b'HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nincomplete')
+            self.close_connection = True
+            return
         if self.path == '/wait':
             self.server.entered.set()
             self.server.release.wait(3)
@@ -276,6 +292,22 @@ class Proxy(unittest.TestCase):
         self.group.update(tls_name='wrong.example')
         with self.running():
             self.assertEqual(self.get('/')[0].status, 502)
+
+    def test_framing(self):
+        with self.running():
+            c = self.client()
+            r, body = self.get('/head', c, method='HEAD')
+            self.assertEqual((r.status, r.headers.get('Content-Length'), body), (200, '999', b''))
+            self.assertEqual(self.get('/empty', c)[0].status, 204)
+            self.assertEqual(self.get('/fragment', c)[1], b'abc')
+            with self.assertRaises(http.client.IncompleteRead):
+                self.get('/broken', c)
+            self.assertEqual(self.get('/chunks')[1], b'abcde')
+            for fields in [b'Content-Length: 1\r\nTransfer-Encoding: chunked',
+                           b'Content-Length: 2\r\nContent-Length: 4', b'Connection: Host']:
+                with connect(self.front) as s:
+                    s.sendall(b'POST /post HTTP/1.1\r\nHost: api.test\r\n'+fields+b'\r\n\r\n0\r\n\r\n')
+                    self.assertIn(b'400', s.recv(128))
 
     def test_packed(self):
         with self.running(packed=True):
