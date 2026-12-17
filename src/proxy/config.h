@@ -1,0 +1,294 @@
+#ifndef XS_PROXY_CONFIG_H
+#define XS_PROXY_CONFIG_H
+
+/* All borrowed strings belong to this generation's immutable configuration.
+ * Only the admission counters are shared across a reload. */
+#define XS_PROXY_WINDOW 16384u
+#define XS_PROXY_BUFFER 131072u
+#define XS_PROXY_HEAD 32768u
+
+typedef struct XS_PQuota {
+	struct XS_PQuota* next;
+	str server, group;
+	uint32 refs;
+	xatomic32 open, waiting;
+} XS_PQuota;
+
+static XS_PQuota* g_ProxyQuotas;
+
+static XS_PQuota* XS_PShare(const char* server, const char* group)
+{
+	xrtMutexLock(g_XS_RegistryLock);
+	XS_PQuota* q=g_ProxyQuotas;
+	while ( q && (strcmp(q->server,server) || strcmp(q->group,group)) ) q=q->next;
+	if ( q ) ++q->refs;
+	else {
+		q=xrtCalloc(1,sizeof(*q));
+		if ( q ) {
+			q->server=xrtStrDup(server);
+			q->group=xrtStrDup(group);
+			if ( !q->server || !q->group ) {
+				xrtFree(q->server);
+				xrtFree(q->group);
+				xrtFree(q);
+				q=NULL;
+			} else {
+				xrtAtomic32Init(&q->open,0);
+				xrtAtomic32Init(&q->waiting,0);
+				q->refs=1;
+				q->next=g_ProxyQuotas;
+				g_ProxyQuotas=q;
+			}
+		}
+	}
+	xrtMutexUnlock(g_XS_RegistryLock);
+	return q;
+}
+
+static void XS_PUnshare(XS_PQuota* q)
+{
+	if ( !q ) return;
+	xrtMutexLock(g_XS_RegistryLock);
+	if ( !--q->refs ) {
+		XS_PQuota** p=&g_ProxyQuotas;
+		while ( *p!=q ) p=&(*p)->next;
+		*p=q->next;
+		xrtFree(q->server);
+		xrtFree(q->group);
+		xrtFree(q);
+	}
+	xrtMutexUnlock(g_XS_RegistryLock);
+}
+
+typedef struct XS_PLane XS_PLane;
+typedef struct XS_PBackend {
+	xnetaddr addr;
+	xstrview url;
+} XS_PBackend;
+
+typedef struct XS_PGroup {
+	char name[96];
+	XS_ServerGeneration* gen;
+	XS_PQuota* quota;
+	XS_PBackend endpoint;
+	uint32 maxOpen, maxIdle, maxWait, waitMs, connectMs, headerMs, readMs, writeMs, idleMs;
+	XS_PLane* lanes;
+} XS_PGroup;
+
+typedef struct XS_PRoute {
+	xstrview path;
+	bool exact;
+	XS_PGroup* group;
+} XS_PRoute;
+
+typedef struct XS_PSite {
+	XS_PRoute* routes;
+	uint32 count;
+	bool exclusive;
+} XS_PSite;
+
+typedef struct XS_PConfig {
+	XS_PGroup* groups;
+	XS_PSite* sites;
+	uint32 count, siteCount;
+} XS_PConfig;
+
+static xvalue* XS_PGet(xvalue* o, const char* k)
+{
+	return o ? xrtValueObjectGet(o,xrtStrView(k)) : NULL;
+}
+
+static bool XS_PKeys(xvalue* o, const char* allowed)
+{
+	if ( !o || xrtValueType(o)!=XVALUE_OBJECT ) return false;
+	for ( size_t i=0; i<xrtValueCount(o); ++i ) {
+		xstrview key;
+		if ( !xrtValueObjectAt(o,i,&key) || !key.Size ) return false;
+		const char* p=allowed;
+		for (;;) {
+			size_t n=strcspn(p," ");
+			if ( n==key.Size && !memcmp(p,key.Data,n) ) break;
+			if ( !p[n] ) return false;
+			p+=n+1;
+		}
+	}
+	return true;
+}
+
+static bool XS_PText(xvalue* v, xstrview* text, size_t limit)
+{
+	return v && xrtValueGetString(v,text) && text->Size && XS_TextValid(text->Data,text->Size,limit);
+}
+
+static bool XS_PNumber(xvalue* o, const char* key, uint32* dest, int def, int min, int max)
+{
+	xvalue* v=XS_PGet(o,key);
+	int64 n=def;
+	if ( (v && !xrtValueGetInt(v,&n)) || n<min || n>max ) return false;
+	*dest=(uint32)n;
+	return true;
+}
+
+static bool XS_POptions(XS_PGroup* g, xvalue* o)
+{
+	return XS_PNumber(o,"max_connections",&g->maxOpen,256,1,1000000) &&
+		XS_PNumber(o,"max_idle_per_worker",&g->maxIdle,8,0,65536) &&
+		XS_PNumber(o,"max_waiting",&g->maxWait,64,0,65536) &&
+		XS_PNumber(o,"queue_timeout",&g->waitMs,200,1,60000) &&
+		XS_PNumber(o,"connect_timeout",&g->connectMs,3000,1,600000) &&
+		XS_PNumber(o,"response_header_timeout",&g->headerMs,15000,1,86400000) &&
+		XS_PNumber(o,"read_idle_timeout",&g->readMs,60000,1,86400000) &&
+		XS_PNumber(o,"write_idle_timeout",&g->writeMs,15000,1,86400000) &&
+		XS_PNumber(o,"keepalive_timeout",&g->idleMs,30000,1,3600000);
+}
+
+static bool XS_PSelf(XS_ServerInfo* s, const xnetaddr* addr)
+{
+	for ( int tls=0; tls<=!!s->TLS; ++tls ) {
+		if ( addr->Port!=(tls?s->PortTLS:s->Port) ) continue;
+		const char* ip=tls && s->IPTLS ? s->IPTLS : s->IP;
+		xnetaddr own;
+		if ( !ip || !xrtNetAddrParse(&own,ip,addr->Port) ||
+		     xrtNetAddrIsUnspecified(&own) || xrtNetAddrEqual(&own,addr) ) return true;
+	}
+	return false;
+}
+
+static bool XS_PEndpoint(XS_PBackend* e, xvalue* v, XS_ServerInfo* s)
+{
+	xhttpauthority a;
+	if ( !XS_PText(v,&e->url,512) || e->url.Size<=7 || memcmp(e->url.Data,"http://",7) ||
+	     !xrtHttpHostParse(xrtStrViewN(e->url.Data+7,e->url.Size-7),&a) ) return false;
+	uint16 port=(a.Flags&XHTTP_AUTHORITY_HAS_PORT)?a.Port:80;
+	return port && xrtNetAddrTryParse(&e->addr,a.Host,port) &&
+		!xrtNetAddrIsUnspecified(&e->addr) && !xrtNetAddrIsMulticast(&e->addr) && !XS_PSelf(s,&e->addr);
+}
+
+static int XS_PHex(unsigned char c)
+{
+	if ( c>='0' && c<='9' ) return c-'0';
+	c|=32;
+	return c>='a' && c<='f' ? c-'a'+10 : -1;
+}
+
+/* Match only one unambiguous path representation. Do not decode the query. */
+static bool XS_PPath(xstrview path, bool pattern)
+{
+	if ( !path.Size || path.Data[0]!='/' ) return false;
+	size_t start=1;
+	for ( size_t i=1;i<=path.Size;i++ ) {
+		if ( i==path.Size || path.Data[i]=='/' ) {
+			size_t n=i-start;
+			if ( (!n && i!=path.Size) || (n==1 && path.Data[start]=='.') ||
+			     (n==2 && !memcmp(path.Data+start,"..",2)) ) return false;
+			start=i+1;
+			continue;
+		}
+		unsigned char c=path.Data[i];
+		if ( c=='\\' || c=='?' || c=='#' || c<=32 || c==127 ) return false;
+		if ( c=='%' ) {
+			if ( pattern || i+2>=path.Size ) return false;
+			int hi=XS_PHex(path.Data[i+1]), lo=XS_PHex(path.Data[i+2]);
+			if ( hi<0 || lo<0 ) return false;
+			c=(unsigned char)(hi*16+lo);
+			if ( c<32 || c==127 || c=='/' || c=='\\' || c=='.' || c=='%' ||
+			     (c>='0'&&c<='9') || (c>='a'&&c<='z') || (c>='A'&&c<='Z') ||
+			     c=='_' || c=='-' || c=='~' ) return false;
+			i+=2;
+		}
+	}
+	return true;
+}
+
+static bool XS_PSiteBuild(XS_PConfig* cfg, XS_PSite* site, xvalue* routes)
+{
+	if ( !routes ) return true;
+	if ( xrtValueType(routes)!=XVALUE_ARRAY || !xrtValueCount(routes) || xrtValueCount(routes)>256 )
+		return false;
+	site->count=(uint32)xrtValueCount(routes);
+	site->routes=xrtCalloc(site->count,sizeof(*site->routes));
+	if ( !site->routes ) return false;
+	for ( unsigned i=0;i<site->count;i++ ) {
+		XS_PRoute* r=&site->routes[i];
+		xvalue* v=xrtValueArrayGet(routes,i);
+		if ( !XS_PKeys(v,"upstream prefix exact") ) return false;
+		xvalue *prefix=XS_PGet(v,"prefix"), *exact=XS_PGet(v,"exact");
+		xstrview name;
+		if ( !!prefix==!!exact || !XS_PText(prefix?prefix:exact,&r->path,2048) ||
+		     !XS_PPath(r->path,true) || !XS_PText(XS_PGet(v,"upstream"),&name,95) ) return false;
+		r->exact=exact!=NULL;
+		if ( !r->exact && r->path.Size==1 ) site->exclusive=true;
+		for ( unsigned j=0;j<i;j++ )
+			if ( r->exact==site->routes[j].exact && xrtStrEqual(r->path,site->routes[j].path) ) return false;
+		for ( unsigned j=0;j<cfg->count;j++ )
+			if ( xrtStrEqual(name,xrtStrView(cfg->groups[j].name)) ) r->group=&cfg->groups[j];
+		if ( !r->group ) return false;
+	}
+	return true;
+}
+
+static XS_PRoute* XS_PMatch(XS_PSite* site, xstrview path)
+{
+	XS_PRoute* best=NULL;
+	for ( unsigned i=0;i<site->count;i++ ) {
+		XS_PRoute* r=&site->routes[i];
+		size_t n=r->path.Size;
+		if ( r->exact ) {
+			if ( xrtStrEqual(path,r->path) ) return r;
+		} else if ( n<=path.Size && (!best || best->path.Size<n) &&
+			!memcmp(path.Data,r->path.Data,n) &&
+			(n==path.Size || path.Data[n-1]=='/' || path.Data[n]=='/') ) best=r;
+	}
+	return best;
+}
+
+static bool XS_PConfigBuild(XS_PConfig* cfg, XS_ServerInfo* s, char* err, size_t cap)
+{
+	xvalue* upstreams=XS_PGet(s->Custom,"upstreams");
+	bool any=false;
+	for ( uint32 i=0;i<=s->HostCount;i++ ) {
+		XS_HostInfo* h=i?s->Hosts[i-1]:s->DefaultHost;
+		if ( XS_PGet(h->Custom,"proxy_routes") ) any=true;
+	}
+	if ( !upstreams && !any ) return true;
+	if ( !upstreams || !any || xrtValueType(upstreams)!=XVALUE_OBJECT ||
+	     !xrtValueCount(upstreams) || xrtValueCount(upstreams)>128 ) goto invalid;
+	cfg->count=(uint32)xrtValueCount(upstreams);
+	cfg->siteCount=s->HostCount+1;
+	cfg->groups=xrtCalloc(cfg->count,sizeof(*cfg->groups));
+	cfg->sites=xrtCalloc(cfg->siteCount,sizeof(*cfg->sites));
+	if ( !cfg->groups || !cfg->sites ) goto invalid;
+	for ( unsigned i=0;i<cfg->count;i++ ) {
+		XS_PGroup* g=&cfg->groups[i];
+		xstrview name;
+		xvalue* v=xrtValueObjectAt(upstreams,i,&name);
+		if ( !XS_PKeys(v,"endpoints max_connections max_idle_per_worker max_waiting queue_timeout connect_timeout response_header_timeout read_idle_timeout write_idle_timeout keepalive_timeout") ||
+		     !name.Size || name.Size>=sizeof(g->name) || !xrtHttpTokenValid(name) || !XS_POptions(g,v) ) goto invalid;
+		memcpy(g->name,name.Data,name.Size);
+		g->gen=s->Generation;
+		xvalue* list=XS_PGet(v,"endpoints");
+		if ( !list || xrtValueType(list)!=XVALUE_ARRAY || xrtValueCount(list)!=1 ||
+		     !XS_PEndpoint(&g->endpoint,xrtValueArrayGet(list,0),s) ||
+		     !(g->quota=XS_PShare(s->Name,g->name)) ) goto invalid;
+	}
+	for ( unsigned i=0;i<cfg->siteCount;i++ ) {
+		XS_HostInfo* h=i?s->Hosts[i-1]:s->DefaultHost;
+		if ( !XS_PSiteBuild(cfg,&cfg->sites[i],XS_PGet(h->Custom,"proxy_routes")) ) goto invalid;
+	}
+	return true;
+invalid:
+	snprintf(err,cap,"http server '%s' invalid upstreams or proxy_routes",s->Name);
+	return false;
+}
+
+static void XS_PConfigFree(XS_PConfig* cfg)
+{
+	if ( cfg->sites ) for ( unsigned i=0;i<cfg->siteCount;i++ ) xrtFree(cfg->sites[i].routes);
+	if ( cfg->groups ) for ( unsigned i=0;i<cfg->count;i++ ) {
+		XS_PUnshare(cfg->groups[i].quota);
+		xrtFree(cfg->groups[i].lanes);
+	}
+	xrtFree(cfg->groups);
+	xrtFree(cfg->sites);
+}
+#endif
