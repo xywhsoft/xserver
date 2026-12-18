@@ -620,6 +620,7 @@ static void XS_PFinish(XS_PTx* t)
 {
 	XS_HttpRecord* r=t->client;
 	XS_PGroup* g=t->watch.lane->group;
+	bool abortClient=t->downstreamError;
 	bool close=t->closeClient || t->error || r->bEnd || XS_GenerationIsRetired(g->gen);
 	r->proxy=NULL;
 	XS_PUnwatch(&t->watch);
@@ -627,7 +628,7 @@ static void XS_PFinish(XS_PTx* t)
 	XS_PReport(t);
 	XS_PReturn(t,!r->bClosed && !t->error && !t->closeBackend && t->responseDone);
 	XS_HttpReleaseBody(r);
-	if ( !r->bClosed && t->error && !t->committed ) {
+	if ( !r->bClosed && !abortClient && t->error && !t->committed ) {
 		char response[160];
 		int n=snprintf(response,sizeof(response),
 			"HTTP/1.1 %d Proxy Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",t->error);
@@ -637,6 +638,12 @@ static void XS_PFinish(XS_PTx* t)
 	xrtStrBufFree(&t->response.bytes);
 	xrtFree(t);
 	if ( r->bClosed ) return;
+	/* A graceful close would wait for the same stalled output forever. */
+	if ( abortClient ) {
+		r->iPhase=XS_HTTP_CLOSING;
+		XS_PAbort(XS_PClient(r));
+		return;
+	}
 	if ( !close ) xrtAtomic32Store(&r->tReg.tProxyIdle,1,XMEMORY_RELEASE);
 	XS_HttpFinishRequestNow(r,close);
 	if ( !close && !r->bClosed ) {

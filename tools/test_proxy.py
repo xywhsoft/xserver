@@ -685,6 +685,39 @@ class Proxy(unittest.TestCase):
             self.assertEqual(json.loads(self.get('/api?x=2', host='www.test')[1])[0], '/?x=2')
             self.assertEqual(json.loads(self.get('/api/a?x=2', host='www.test')[1])[0], '/a?x=2')
 
+    def test_stalled_downstream(self):
+        class LargeReply(Backend):
+            def do_GET(self):
+                if self.path != '/huge':
+                    return super().do_GET()
+                self.wfile.write(b'HTTP/1.1 200 OK\r\nContent-Length: 16777216\r\n\r\n')
+                block = b'y' * 65536
+                for _ in range(256):
+                    self.wfile.write(block)
+
+        self.back.RequestHandlerClass = LargeReply
+        self.s.update(connection_limit=1)
+        self.group.update(max_connections=1, max_waiting=0, write_idle_timeout=250,
+                          read_idle_timeout=5000, access_log=True)
+        with self.running(), socket.socket() as s:
+            s.settimeout(3)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+            s.connect(('127.0.0.1', self.front))
+            s.sendall(b'GET /huge HTTP/1.1\r\nHost: api.test\r\n\r\n')
+            self.assertEqual(s.recv(1), b'H')
+            self.wait_log(b'status=504 phase=body')
+            # Keep the slow socket open. The close callback must return the only slot.
+            deadline = time.monotonic() + 1
+            while True:
+                try:
+                    with contextlib.closing(self.client()) as c:
+                        self.assertEqual(self.get('/ok', c)[0].status, 200)
+                    break
+                except ConnectionError:
+                    if time.monotonic() >= deadline:
+                        self.fail('slow reader still owns the only client slot')
+                    time.sleep(.025)
+
     def test_streaming(self):
         self.full.update(stream_request=True, body_limit=3000000)
         with self.running():
