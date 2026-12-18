@@ -248,6 +248,8 @@ static void XS_PReturn(XS_PTx* t, bool reuse)
  * Close can run inside send/abort. Do not touch the transaction after drive. */
 static void XS_POpened(XS_PLink* p)
 {
+	/* A slow dial or TLS handshake must not spend the entire reuse turn. */
+	p->turnEnd=XS_IdleNow()+XS_PROXY_TICK_MS;
 	p->connected=true;
 	if ( p->tx ) XS_PDrive(p->tx);
 	else XS_PAbort(p->wire);
@@ -386,7 +388,6 @@ static int XS_PAcquire(XS_PTx* t, uint64 now)
 			XS_PRelease(g);
 			return 503;
 		}
-		p->turnEnd=now+XS_PROXY_TICK_MS;
 		p->watch.lane=l;
 		p->group=g;
 		p->peer=t->peer;

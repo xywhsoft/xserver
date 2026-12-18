@@ -301,6 +301,24 @@ class Proxy(unittest.TestCase):
             self.assertEqual(self.get('/ok')[0].status, 200)
 
     def test_queue_workers(self):
+        self.exercise_queue_workers()
+
+    def test_queue_tls_reuse(self):
+        class SlowHandshake(Backend):
+            disable_nagle_algorithm = True
+
+            def setup(self):
+                super().setup()
+                time.sleep(.04)
+                self.connection.do_handshake()
+
+        self.use_https_backend(defer_handshake=True)
+        self.back.RequestHandlerClass = SlowHandshake
+        # A long TLS handshake must not consume the entire local service turn.
+        ports = self.exercise_queue_workers()
+        self.assertLess(len(ports), self.group['max_waiting'] // 2)
+
+    def exercise_queue_workers(self):
         # Hold one worker's only upstream until both workers have queued work.
         self.cfg['engine']['workers'] = 2
         self.group.update(max_connections=1, max_waiting=32, queue_timeout=2500, access_log=True)
@@ -316,16 +334,20 @@ class Proxy(unittest.TestCase):
             self.assertEqual(self.get('/excess')[0].status, 503)
             self.back.release.set()
             first.getresponse().read()
+            ports = set()
             for i, c in enumerate(queued):
                 res = c.getresponse()
                 self.assertEqual(res.status, 200)
-                self.assertEqual(json.loads(res.read())[0], f'/queued/{i}')
+                path, port, *_ = json.loads(res.read())
+                self.assertEqual(path, f'/queued/{i}')
+                ports.add(port)
         log = (self.root/'xs.log').read_text(errors='replace')
         workers = [line.split('worker=')[1].split()[0] for line in log.splitlines()
                    if '[xs] proxy group=python' in line and 'status=200 phase=complete' in line]
         self.assertEqual(len(workers), 1 + len(queued))
         self.assertEqual(len(set(workers[:12])), 2, workers)
         self.assertIn('status=503 phase=queue', log)
+        return ports
 
     def test_timeouts(self):
         self.group.update(max_connections=1, max_waiting=1, queue_timeout=100,
