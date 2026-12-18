@@ -434,24 +434,49 @@ class Proxy(unittest.TestCase):
             self.assertIn(self.get('/post', method='POST', body=b'x')[0].status, (502, 504))
             self.assertEqual(self.get('/ok')[0].status, 200)
 
+    def reset_client(self, path):
+        s = connect(self.front)
+        fmt = 'HH' if os.name == 'nt' else 'ii'
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack(fmt, 1, 0))
+        s.sendall(f'GET {path} HTTP/1.1\r\nHost: api.test\r\n\r\n'.encode())
+        return s
+
+    def test_waiting_reset(self):
+        self.cfg['engine']['workers'] = 1
+        self.group.update(max_connections=1, max_waiting=1, queue_timeout=2400, access_log=True)
+        with self.running():
+            first = self.client()
+            first.request('GET', '/wait', headers={'Host': 'api.test'})
+            self.assertTrue(self.back.entered.wait(1))
+            with self.reset_client('/gone'):
+                self.assertEqual(self.get('/excess')[0].status, 503)
+            # The queue slot must be refunded before /wait responds or times out.
+            deadline = time.monotonic() + 1
+            while b'status=499 phase=cancel' not in (self.root/'xs.log').read_bytes():
+                if time.monotonic() >= deadline:
+                    self.fail((self.root/'xs.log').read_text(errors='replace')[-1200:])
+                time.sleep(.01)
+            # A clean half-close, in contrast, still expects a complete response.
+            live = self.client()
+            live.request('GET', '/live', headers={'Host': 'api.test'})
+            live.sock.shutdown(socket.SHUT_WR)
+            self.assertEqual(self.get('/full-again')[0].status, 503)
+            self.back.release.set()
+            first.getresponse().read()
+            res = live.getresponse()
+            self.assertEqual(res.status, 200)
+            self.assertEqual(json.loads(res.read())[0], '/live')
+
     def test_client_reset(self):
         self.group.update(max_connections=1, queue_timeout=1000)
-
-        def reset(path):
-            s = connect(self.front)
-            fmt = 'HH' if os.name == 'nt' else 'ii'
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack(fmt, 1, 0))
-            s.sendall(f'GET {path} HTTP/1.1\r\nHost: api.test\r\n\r\n'.encode())
-            return s
-
         with self.running():
-            with reset('/wait'):
+            with self.reset_client('/wait'):
                 self.assertTrue(self.back.entered.wait(1))
             # The only slot must be available before the backend is released.
             self.assertEqual(self.get('/chunks')[1], b'abcde')
             self.back.release.set()
             for _ in range(8):
-                with reset('/large') as c, c.makefile('rb') as f:
+                with self.reset_client('/large') as c, c.makefile('rb') as f:
                     self.assertIn(b'200', f.readline())
             self.assertEqual(self.get('/chunks')[1], b'abcde')
 

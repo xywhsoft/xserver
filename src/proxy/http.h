@@ -360,6 +360,20 @@ static int XS_PReadHead(XS_PTx* t)
 	return XS_PConsume(p->wire,h.Bytes) ? 1 : -1;
 }
 
+/* Keep a read outstanding to detect a reset while queued, connecting or
+ * awaiting a response. Leave pipeline bytes in the bounded receive buffer.
+ * End-of-input alone is a half-close and does not cancel the transaction. */
+static bool XS_PWatchClient(XS_HttpRecord* r)
+{
+	if ( r->bEnd ) return true;
+	if ( XS_HttpAvail(r) ) XS_HttpPause(r);
+	else if ( r->bPaused ) {
+		r->bPaused=false;
+		return xrtNetStreamResume(r->tReg.pTcp);
+	}
+	return true;
+}
+
 /* Each turn pumps both directions. Even during an upload an upstream can
  * send an early response. Any terminal callback only sets a flag on reentry. */
 static int XS_PStep(XS_PTx* t)
@@ -367,8 +381,11 @@ static int XS_PStep(XS_PTx* t)
 	XS_HttpRecord* r=t->client;
 	XS_PLink* p=t->link;
 	XS_PWire down=XS_PClient(r);
-	if ( p->closed ) return 502;
-	if ( !p->connected ) return 0;
+	if ( p && p->closed ) return 502;
+	if ( !p || !p->connected ) {
+		if ( t->requestDone && !XS_PWatchClient(r) ) return 400;
+		return 0;
+	}
 	int rc;
 	if ( !t->sent && !t->received ) {
 		if ( XS_PHas(&t->request) ) {
@@ -391,15 +408,7 @@ static int XS_PStep(XS_PTx* t)
 			XS_HttpReleaseBody(r);
 		}
 	}
-	/* Detect cancellation while waiting for a response. Once another
-	 * request arrives leave it in the bounded input until this one ends. */
-	if ( t->sent && !t->tunnel && !r->bEnd ) {
-		if ( XS_HttpAvail(r) ) XS_HttpPause(r);
-		else if ( r->bPaused ) {
-			r->bPaused=false;
-			if ( !xrtNetStreamResume(down.tcp) ) return 400;
-		}
-	}
+	if ( t->sent && !t->tunnel && !XS_PWatchClient(r) ) return 400;
 	if ( XS_PHas(&t->response) ) {
 		rc=XS_PFlush(down,&t->response);
 		if ( rc<0 ) { t->downstreamError=true; return 502; }
@@ -508,7 +517,7 @@ static void XS_PDrive(XS_PTx* t)
 		t->again=false;
 		if ( !held || r->bClosed ) break;
 		if ( !t->link && !t->error ) t->error=XS_PAcquire(t,XS_IdleNow());
-		rc=t->error || !t->link ? 0 : XS_PStep(t);
+		rc=t->error ? 0 : XS_PStep(t);
 		if ( rc>2 ) t->error=rc;
 		if ( t->error ) {
 			if ( r->bClosed || !XS_PRetry(t) ) break;
