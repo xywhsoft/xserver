@@ -136,10 +136,11 @@ class Server(http.server.ThreadingHTTPServer):
 
 
 @contextlib.contextmanager
-def backend(context=None, listen=0):
+def backend(context=None, listen=0, *, defer_handshake=False):
     with Server(('127.0.0.1', listen), Backend) as server:
         if context:
-            server.socket = context.wrap_socket(server.socket, server_side=True)
+            server.socket = context.wrap_socket(server.socket, server_side=True,
+                                                do_handshake_on_connect=not defer_handshake)
         server.entered = threading.Event()
         server.release = threading.Event()
         thread = threading.Thread(target=server.serve_forever, args=(.03,), daemon=True)
@@ -363,15 +364,18 @@ class Proxy(unittest.TestCase):
             self.assertEqual(self.get('/large')[1], bytes(range(256))*8192)
             self.assertEqual(self.get('/eof')[1], b'bye')
 
-    def test_tls(self):
+    def use_https_backend(self, *, defer_handshake=False):
         from test_guard import make_test_ca
         if not make_test_ca(self.root):
             self.skipTest('openssl missing')
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(self.root/'server.pem', self.root/'server.key')
-        self.back = self.stack.enter_context(backend(context))
+        self.back = self.stack.enter_context(backend(context, defer_handshake=defer_handshake))
         self.group.update(endpoints=[f'https://127.0.0.1:{self.back.server_port}'],
                           ca='ca.pem', tls_name='localhost')
+
+    def test_tls(self):
+        self.use_https_backend()
         self.s.update(tls=True, ip_tls='127.0.0.1', port_tls=port())
         self.s['host_default'].update(tls_cert='server.pem', tls_key='server.key')
         with self.running():

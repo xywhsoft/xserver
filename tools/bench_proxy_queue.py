@@ -17,6 +17,13 @@ def measure(args):
     class DelayedBackend(proxy.Backend):
         disable_nagle_algorithm = True
 
+        def setup(self):
+            super().setup()
+            if args.https:
+                if args.handshake_ms:
+                    time.sleep(args.handshake_ms / 1000)
+                self.connection.do_handshake()
+
         def do_GET(self):
             if args.delay_ms:
                 time.sleep(args.delay_ms / 1000)
@@ -56,6 +63,8 @@ def measure(args):
 
     try:
         site.setUp()
+        if args.https:
+            site.use_https_backend(defer_handshake=True)
         site.back.RequestHandlerClass = DelayedBackend
         site.cfg['engine']['workers'] = args.workers
         site.group.update(max_connections=args.connections, max_waiting=args.clients,
@@ -73,6 +82,7 @@ def measure(args):
     codes = Counter(status for status, _, _ in responses)
     successes = [sum(status == 200 for status, _, _ in group) for group in groups]
     return {
+        'https': args.https, 'handshake_ms': args.handshake_ms,
         'workers': args.workers, 'clients': args.clients, 'connections': args.connections,
         'delay_ms': args.delay_ms, 'queue_ms': args.queue_ms, 'elapsed_s': round(elapsed, 3),
         'statuses': codes, 'successes_per_client': successes,
@@ -92,7 +102,11 @@ if __name__ == '__main__':
     parser.add_argument('--delay-ms', type=int, default=2)
     parser.add_argument('--queue-ms', type=int, default=200)
     parser.add_argument('--seconds', type=int, default=2)
+    parser.add_argument('--https', action='store_true', help='verify a temporary localhost TLS certificate')
+    parser.add_argument('--handshake-ms', type=int, default=0, help='extra delay once per upstream TLS connection')
     args = parser.parse_args()
+    if args.handshake_ms < 0 or (args.handshake_ms and not args.https):
+        parser.error('handshake-ms must be nonnegative and requires --https')
     if min(args.workers, args.connections, args.clients, args.seconds, args.queue_ms) < 1:
         parser.error('workers, connections, clients, seconds and queue-ms must be positive')
     if args.delay_ms < 0:
