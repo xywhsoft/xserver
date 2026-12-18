@@ -519,6 +519,70 @@ def tls_probe(s):
         assert 'probe ok service=http' not in s.log()
 
 
+def timer_cancel_pressure(s):
+    # Cancel more timers than the ordinary command queue can hold in one
+    # callback. The owning worker must reclaim the slots before it returns.
+    s.guard['enabled'] = False
+    s.data['engine']['workers'] = 1
+    code = SCRIPT.replace('XS_RequestResult RequestProc', r'''
+#define COUNT 8192
+static uint64 ids[COUNT];
+static void Late(void* data) { printf("unexpected late callback\n"); }
+XS_RequestResult RequestProc''').replace('xsGuardProgress(req->host);', r'''{
+        unsigned accepted = 0, cancelled = 0;
+        xnetworker* worker = xrtNetEngineWorker(req->server->Engine, 0);
+        xnetworkerstats before, after;
+        if (!xrtNetWorkerStats(worker, &before)) return XS_FALLBACK;
+        for (unsigned i=0; i<COUNT; ++i) {
+            ids[i] = xsTimerAfter(req->server->DefaultHost, 30000, Late, NULL);
+            if (ids[i]) ++accepted;
+        }
+        for (unsigned i=0; i<COUNT; ++i)
+            if (xsTimerCancel(ids[i])) ++cancelled;
+        if (!xrtNetWorkerStats(worker, &after)) return XS_FALLBACK;
+        printf("cancel batch %u %u retained %d\n", accepted, cancelled,
+               (int)after.ActiveTimers - (int)before.ActiveTimers);
+    }''')
+    (s.site / 'app.c').write_text(code, encoding='utf8')
+    with s.running(ready=False):
+        s.wait('[xs] running')
+        assert get(s.port, '/touch') == (200, b'ready')
+        s.wait('cancel batch ')
+    assert 'cancel batch 8192 8192 retained 0' in s.log(), s.log()
+    assert s.proc.returncode == 0 and 'unexpected late' not in s.log(), s.log()
+
+
+def timer_cancel_cross_worker(s):
+    # Timer callbacks belong to worker 0. Cancel from worker 1, then check
+    # worker 0 after it has processed the queued cancellation.
+    s.guard['enabled'] = False
+    code = SCRIPT + r'''
+static uint64 id;
+static void Late(void* data) { printf("unexpected late callback\n"); }
+static void Check(xnetworker* worker, ptr data) {
+    xnetworkerstats stats;
+    if (xrtNetWorkerStats(worker, &stats) && !stats.ActiveTimers && !xsTimerCancel(id))
+        printf("cross-worker timer released\n");
+}
+static void Cancel(xnetworker* worker, ptr data) {
+    if (xsTimerCancel(id) && !xsTimerCancel(id))
+        xrtNetEnginePost(data, 0, Check, NULL);
+}
+static void Start(void* data) {
+    xrtNetEnginePost(data, 1, Cancel, data);
+}
+void ServiceInit(XS_HostInfo* h) {
+    id = xsTimerAfter(h, 30000, Late, NULL);
+    if (id) xsTimerAfter(h, 1, Start, h->Server->Engine);
+}
+'''
+    (s.site / 'app.c').write_text(code, encoding='utf8')
+    with s.running(ready=False):
+        s.wait('[xs] running')
+        s.wait('cross-worker timer released', timeout=3)
+    assert s.proc.returncode == 0 and 'unexpected late' not in s.log(), s.log()
+
+
 def timer_unlink(s):
     # More than four IDs per bucket. Mix head, tail and middle cancellations
     # with natural expiry, and check every ID again after callbacks complete.
@@ -726,6 +790,8 @@ XS_RequestResult RequestProc''').replace('if (Is(req, "/exit")) exit(23);', r'''
     }''')
     (s.site / 'app.c').write_text(code, encoding='utf8')
     with s.running():
+        # Keep supervisor startup messages out of the script's callback trace.
+        s.wait('probe ok service=http')
         assert get(s.port, '/touch') == (200, b'ready')
         s.wait('foreign timer rejected')
         s.wait('self timer fired')
@@ -739,7 +805,8 @@ def main():
     cases = [config_checks, lifecycle, stalled, partial, service_checks, reload_checks, relative_config,
              protocols, packed, startup_failure, progress, parent_death, startup_timeout,
              retention, chunked, informational, tls_probe, worker_policy, worker_progress, stop_backoff, disabled, timer_owner, shutdown_order, init_timers,
-             timer_unlink, timer_retirement_pressure, init_timer_pressure, init_timer_shutdown]
+             timer_unlink, timer_cancel_pressure, timer_cancel_cross_worker, timer_retirement_pressure,
+             init_timer_pressure, init_timer_shutdown]
     if b'xmqtt' in subprocess.check_output([args.exe.resolve(), '--version']):
         cases.append(mqtt)
     for case in cases:

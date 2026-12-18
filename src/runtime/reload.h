@@ -1292,9 +1292,21 @@ static bool XS_TimerCancel(uint64 id)
 	XS_TimerWrap* w = g_XS_Reload.timers[id % XS_TIMER_BUCKETS];
 	while ( w && w->id != id ) w = w->next;
 	bool ok = w && !w->cancelled;
-	if ( ok && w->tTimer.iId )
-		ok = xrtNetEngineTimerCancel(w->tTimer.pGeneration->pServer->Engine, w->tTimer.iId);
-	if ( ok ) w->cancelled = true;
+	if ( ok && w->tTimer.iId ) {
+		xnetengine* engine = w->tTimer.pGeneration->pServer->Engine;
+		uint64 timerId = w->tTimer.iId;
+		if ( xrtNetWorkerIsCurrent(xrtNetEngineWorker(engine, XS_TIMER_AFFINITY)) ) {
+			/* 先保留取消权。同步终态回调会重入 timersLock 并释放 w。 */
+			w->cancelled = true;
+			xrtMutexUnlock(g_XS_Reload.pTimersLock);
+			if ( xrtNetEngineTimerCancelCurrent(engine, timerId) ) return true;
+			/* 跨线程登记可能尚未入堆，按顺序排队取消。只有本 Worker
+			 * 能完成已投递的 w，排队失败时恢复可重试状态。 */
+			xrtMutexLock(g_XS_Reload.pTimersLock);
+		}
+		ok = xrtNetEngineTimerCancel(engine, timerId);
+		w->cancelled = ok;
+	} else if ( ok ) w->cancelled = true;
 	xrtMutexUnlock(g_XS_Reload.pTimersLock);
 	return ok;
 }
