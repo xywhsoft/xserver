@@ -1,10 +1,9 @@
 """Loopback tests for connection admission, WS memory rejection and recovery."""
-from pathlib import Path
 import argparse
 import contextlib
-import http.client
 import json
 import os
+from pathlib import Path
 import signal
 import socket
 import struct
@@ -12,20 +11,16 @@ import subprocess
 import tempfile
 import time
 
-ROOT = Path(__file__).resolve().parents[1]
-from lifecycle_reload_test import submit_reload, wait_reload
+from http_admission import admitted_http, assert_refused, reload_all
+from lifecycle_reload_test import ROOT, free_port
+
+
 WS_SOURCE = r'''
 #include <xsbase.h>
 void WsBinary(XS_HostInfo* host,xwsstream* ws,xbytesview data) {
     (void)host;(void)xrtWsStreamSend(ws,XWS_OPCODE_BINARY,data);
 }
 '''
-
-
-def free_port():
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
-        return sock.getsockname()[1]
 
 
 def exact(sock, size):
@@ -55,7 +50,23 @@ def receive_frame(sock):
 
 
 def connect_ws(port):
-    sock = socket.create_connection(('127.0.0.1', port), timeout=5)
+    # The previous HTTP poll can still hold the last slot during shutdown.
+    deadline = time.monotonic() + 3
+    while True:
+        sock = socket.create_connection(('127.0.0.1', port), timeout=3)
+        try:
+            return upgrade_ws(sock)
+        except (ConnectionError, EOFError):
+            sock.close()
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(.04)
+        except BaseException:
+            sock.close()
+            raise
+
+
+def upgrade_ws(sock):
     sock.sendall(b'GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n'
                  b'Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n'
                  b'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n')
@@ -89,39 +100,10 @@ def main():
             process = subprocess.Popen([str(exe), str(path)], stdout=log, stderr=log,
                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0)
             try:
-                deadline = time.monotonic()+15
-                while True:
-                    held = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
-                    try:
-                        held.request('GET', '/text')
-                        response = held.getresponse()
-                        assert response.status == 200 and response.read() == b'xs3 http ok'
-                        break
-                    except OSError:
-                        held.close()
-                        if process.poll() is not None or time.monotonic() >= deadline: raise
-                        time.sleep(.05)
-                try:
-                    with socket.create_connection(('127.0.0.1', http_port), timeout=3) as refused:
-                        try:
-                            refused.sendall(b'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n')
-                            assert refused.recv(1024) == b'', 'over-limit connection accepted'
-                        except ConnectionError: pass
-                finally:
-                    held.close()
-                deadline = time.monotonic()+5
-                while True:
-                    recovered = http.client.HTTPConnection('127.0.0.1', http_port, timeout=2)
-                    try:
-                        recovered.request('GET', '/text')
-                        response = recovered.getresponse()
-                        assert response.read() == b'xs3 http ok'
-                        break
-                    except (OSError, http.client.HTTPException):
-                        if time.monotonic() >= deadline: raise
-                        time.sleep(.05)
-                    finally: recovered.close()
-                print('PASS connection budget rejects excess admission and recovers after close')
+                with admitted_http(http_port, timeout=15):
+                    assert_refused(http_port)
+                with admitted_http(http_port, timeout=5):
+                    print('PASS connection budget rejects excess admission and recovers after close')
 
                 with contextlib.ExitStack() as sockets:
                     first = sockets.enter_context(connect_ws(ws_port))
@@ -130,17 +112,13 @@ def main():
                     assert receive_frame(first) == (10, b'barrier')
                     # Two live WS streams must also exhaust HTTP admission.
                     second = sockets.enter_context(connect_ws(ws_port))
-                    with socket.create_connection(('127.0.0.1', http_port), timeout=3) as refused:
-                        try:
-                            refused.sendall(b'GET /text HTTP/1.1\r\nHost: localhost\r\n\r\n')
-                            assert refused.recv(1024) == b'', 'process stream limit ignored'
-                        except ConnectionError: pass
+                    assert_refused(http_port)
                     send_frame(second, 2, b'b'*800)
                     opcode, payload = receive_frame(second)
                     assert opcode == 8 and struct.unpack('!H', payload[:2])[0] == 1013, (opcode, payload)
                     second.close()
                     # A draining generation still owns the fragmented message.
-                    result = wait_reload(http_port, submit_reload(http_port, '/reload-all'))
+                    result = reload_all(http_port)
                     assert result['status'] == 'succeeded', result
                     with connect_ws(ws_port) as fresh:
                         send_frame(fresh, 2, b'b'*800)
@@ -154,7 +132,7 @@ def main():
                 print('PASS shared stream and WS memory limits across protocols and reloads')
                 config['engine']['stream_limit'] = 3
                 path.write_text(json.dumps(config), encoding='utf-8')
-                result = wait_reload(http_port, submit_reload(http_port, '/reload-all'))
+                result = reload_all(http_port)
                 assert result['status'] == 'failed', result
             except BaseException:
                 log.flush(); log.seek(0); print(log.read())

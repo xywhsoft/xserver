@@ -1,6 +1,5 @@
 """HTTP/TLS deadlines, pipeline continuation, reload and process admission."""
 import argparse
-from contextlib import contextmanager
 import http.client
 import json
 import os
@@ -13,11 +12,8 @@ import subprocess
 import tempfile
 import time
 
-from lifecycle_reload_test import ROOT, free_port, get, wait_port, wait_reload, write_config
-
-
-REQUEST = b"GET /text HTTP/1.1\r\nHost: localhost\r\n\r\n"
-BODY = b"xs3 http ok"
+from http_admission import BODY, REQUEST, admitted_http, assert_refused, reload_all
+from lifecycle_reload_test import ROOT, free_port, wait_port, write_config
 
 
 def connect(port, tls=False, slow=False, paced=False):
@@ -82,49 +78,6 @@ def trickle(sock, prefix):
     else:
         raise AssertionError("incomplete request survived its deadline")
     assert time.monotonic() - start >= .20, "connection closed before the configured timeout"
-
-
-def assert_refused(port):
-    try:
-        result = get(port, "/text")
-    except ConnectionError:
-        return
-    raise AssertionError(f"third client received an HTTP response: {result!r}")
-
-
-@contextmanager
-def recovered(port):
-    # Client close does not release the server's slot until the owning worker
-    # handles its terminal event. Retry only the read-only admission probe.
-    client = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
-    deadline = time.monotonic() + 3
-    try:
-        while True:
-            try:
-                client.request("GET", "/text")
-                reply = client.getresponse()
-                assert reply.status == 200 and reply.read() == BODY
-                assert client.sock is not None, "admission probe lost its keep-alive connection"
-                break
-            except ConnectionError:
-                client.close()
-                assert time.monotonic() < deadline, "admission did not recover"
-                time.sleep(.04)
-        yield client
-    finally:
-        client.close()
-
-
-def reload_all(port):
-    # Keep the admitted slot for the single non-idempotent submission.
-    with recovered(port) as client:
-        client.request("GET", "/reload-all")
-        reply = client.getresponse()
-        body = reply.read()
-        assert reply.status == 202, (reply.status, body)
-        ticket = int(json.loads(body)["reload_id"])
-        assert ticket > 0, body
-    return wait_reload(port, ticket)
 
 
 LIMIT = 32768
@@ -207,7 +160,7 @@ def body_budget(port, secure, cfg, config):
                 response(reader, 503)
             with connect(port) as probe:
                 check_pipeline(probe, 1)
-                with recovered(port):
+                with admitted_http(port):
                     check_pipeline(probe, 1)
         request(fixed(LIMIT) + full, 200, full)
         with connect(target, tls) as held:
@@ -254,15 +207,15 @@ def exercise(port, secure, cfg, config):
             stuck.sendall(b"GET /big.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")
             assert stuck.recv(1) == b"H"
             assert_refused(port)
-            with recovered(port):
+            with admitted_http(port):
                 check_pipeline(held, 1)
         print("PASS", "TLS" if tls else "HTTP", "fixed deadlines, idle reuse, 129 responses and stalled send recovery")
 
-    with recovered(port) as old:
+    with admitted_http(port) as old:
         original = old.sock
         result = reload_all(port)
         assert result["status"] == "succeeded", result
-        with recovered(port):
+        with admitted_http(port):
             assert_refused(port)
         result = reload_all(port)
         assert result["status"] == "failed" and "retired generation budget" in result["message"], result
