@@ -131,7 +131,7 @@ static void XS_ReloadResultUpdateLocked(
 	if ( pResult == NULL ) return;
 	pResult->State = iState;
 	pResult->Revision = pIntent->iRevision;
-	if ( sMessage != NULL ) snprintf(pResult->Message, sizeof(pResult->Message), "%s", sMessage);
+	if ( sMessage != NULL ) XS_CopyLabel(pResult->Message, sizeof(pResult->Message), sMessage);
 }
 
 static void XS_ReloadSourceFree(XS_ReloadSourceFile* pSource)
@@ -227,8 +227,7 @@ static bytes XS_ReloadReadSourceSnapshot(const char* sPath, size_t* piSize, void
 static void XS_ReloadSetError(const char* sMessage)
 {
 	if ( g_XS_ReloadCurrent != NULL && sMessage != NULL ) {
-		snprintf(g_XS_ReloadCurrent->sError,
-			sizeof(g_XS_ReloadCurrent->sError), "%s", sMessage);
+		XS_CopyLabel(g_XS_ReloadCurrent->sError, sizeof(g_XS_ReloadCurrent->sError), sMessage);
 	}
 }
 
@@ -370,6 +369,7 @@ static XS_ReloadId XS_ReloadSubmit(
 	} else {
 		snprintf(pSlot->Target, sizeof(pSlot->Target), "host:%s/%s", sServerName, sHostName);
 	}
+	XS_CopyLabel(pSlot->Target, sizeof(pSlot->Target), pSlot->Target);
 	snprintf(pSlot->Message, sizeof(pSlot->Message), "accepted");
 
 	/* 新意图覆盖所有尚未执行且被其作用域包含的旧意图。 */

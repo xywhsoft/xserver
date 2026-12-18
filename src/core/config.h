@@ -29,6 +29,18 @@
 #endif
 #endif
 
+/* 诊断字段只供显示。源文本可能已被上游的定长缓冲截断，
+ * 复制时保留最长的完整 UTF-8 前缀，也可原地修剪 snprintf 的输出。 */
+static void XS_CopyLabel(char* dest, size_t capacity, const char* text)
+{
+	size_t n = 0, invalid;
+	if ( !capacity ) return;
+	while ( n < capacity - 1 && text[n] ) ++n;
+	if ( !xrtUtf8Valid(xrtStrViewN(text, n), &invalid) ) n = invalid;
+	if ( dest != text ) memcpy(dest, text, n);
+	dest[n] = '\0';
+}
+
 /* 宿主侧应用状态（契约结构体之外的装配信息，不进 ABI） */
 struct XS_AcmeConfig;				/* acme.h 稍后给出完整定义 */
 typedef struct XS_App {

@@ -396,6 +396,23 @@ static void check_lzma_entry_read(void)
 	puts("PASS whole-entry marked/unmarked LZMA, cache CRC, three allocation failures and short reads without leaks");
 }
 
+static void check_labels(void)
+{
+	const char text[] = "a\xc2\xa2\xe7\xab\x99\xf0\x9f\x8c\x8d";
+	const size_t lengths[] = {0, 1, 1, 3, 3, 3, 6, 6, 6, 6, 10};
+	for ( size_t i = 0; i < sizeof(text); ++i ) {
+		char result[sizeof(text) + 1];
+		memset(result, '#', sizeof(result));
+		XS_CopyLabel(result, i+1, text);
+		assert(result[i+1] == '#' && strlen(result) == lengths[i]);
+		assert(!memcmp(result, text, lengths[i]));
+		memcpy(result, text, i);
+		result[i] = '\0';
+		XS_CopyLabel(result, sizeof(result), result);
+		assert(strlen(result) == lengths[i] && !memcmp(result, text, lengths[i]));
+	}
+}
+
 int main(void)
 {
 	size_t size = 17;
@@ -406,6 +423,7 @@ int main(void)
 	assert(XS_U64Range(10, 0, 10));
 	assert(!XS_TextValid("a\0b", 3, 3));
 	assert(xrtMemDebugEnable(true));
+	check_labels();
 	check_config(valid_config, true, "");
 	check_config("{\"services\":[{\"class\":\"http\\u0000tcp\",\"name\":\"x\",\"port\":80}]}",
 		false, "contains NUL");

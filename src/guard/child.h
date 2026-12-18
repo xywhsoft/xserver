@@ -1,17 +1,6 @@
 #ifndef XS_GUARD_CHILD_H
 #define XS_GUARD_CHILD_H
 
-static void XS_GLabel(char* dest, size_t capacity, const char* text)
-{
-	size_t n=strlen(text);
-	if ( n>=capacity ) {
-		n=capacity-1;
-		while ( n && ((unsigned char)text[n]&0xc0)==0x80 ) --n;
-	}
-	memcpy(dest,text,n);
-	dest[n]=0;
-}
-
 /* A script slot survives reload until the LAST user of that specific script
  * releases it. Assembly and the single reload controller are serial writers. */
 static void XS_GRegisterScript(XS_ScriptRuntime* r, const char* path, unsigned char* digest)
@@ -27,9 +16,9 @@ static void XS_GRegisterScript(XS_ScriptRuntime* r, const char* path, unsigned c
 		d->text = (uintptr_t)r->procWsText;
 		d->binary = (uintptr_t)r->procWsBinary;
 		d->dgram = (uintptr_t)r->procEventDgram;
-		XS_GLabel(d->service,sizeof(d->service),r->pHost->Server->Name);
-		XS_GLabel(d->host,sizeof(d->host),r->pHost->Name ? r->pHost->Name : "");
-		XS_GLabel(d->source,sizeof(d->source),path);
+		XS_CopyLabel(d->service,sizeof(d->service),r->pHost->Server->Name);
+		XS_CopyLabel(d->host,sizeof(d->host),r->pHost->Name ? r->pHost->Name : "");
+		XS_CopyLabel(d->source,sizeof(d->source),path);
 		for ( unsigned j=0; j<32; ++j ) snprintf(d->hash+2*j,3,"%02x",digest[j]);
 		r->diagnostic = d;
 		XS_GWRITE(d->id,r->tGeneration);
