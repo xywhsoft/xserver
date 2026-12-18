@@ -520,10 +520,14 @@ class Proxy(unittest.TestCase):
             self.assertIn(self.get('/post', method='POST', body=b'x')[0].status, (502, 504))
             self.assertEqual(self.get('/ok')[0].status, 200)
 
-    def reset_client(self, path):
-        s = connect(self.front)
+    @staticmethod
+    def reset_on_close(s):
         fmt = 'HH' if os.name == 'nt' else 'ii'
         s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack(fmt, 1, 0))
+
+    def reset_client(self, path):
+        s = connect(self.front)
+        self.reset_on_close(s)
         s.sendall(f'GET {path} HTTP/1.1\r\nHost: api.test\r\n\r\n'.encode())
         return s
 
@@ -569,6 +573,51 @@ class Proxy(unittest.TestCase):
                 with self.reset_client('/large') as c, c.makefile('rb') as f:
                     self.assertIn(b'200', f.readline())
             self.assertEqual(self.get('/chunks')[1], b'abcde')
+
+    def test_simultaneous_reset(self):
+        # Fill every slot on each pass. Leaking even one will strand the next
+        # pass's last request while its three neighbours still hold theirs.
+        capacity = 4
+        with socket.socket() as listener, concurrent.futures.ThreadPoolExecutor(1) as pool:
+            listener.bind(('127.0.0.1', 0))
+            listener.listen()
+            listener.settimeout(3)
+            self.group.update(endpoints=[f'http://127.0.0.1:{listener.getsockname()[1]}'],
+                              max_connections=capacity, max_waiting=capacity, queue_timeout=1500)
+
+            def reset(group, gate):
+                gate.wait(timeout=3)
+                for sock in group:
+                    sock.close()
+
+            with self.running():
+                for batch in range(9):
+                    with contextlib.ExitStack() as stack:
+                        clients, peers = [], []
+                        for i in range(capacity):
+                            c = stack.enter_context(self.reset_client(f'/pending/{i}'))
+                            peer = stack.enter_context(listener.accept()[0])
+                            peer.settimeout(3)
+                            self.reset_on_close(peer)
+                            with peer.makefile('rb') as reader:
+                                self.assertIn(f'/pending/{i} '.encode(), reader.readline())
+                                http.client.parse_headers(reader)
+                            if batch < 8 and i % 2:
+                                peer.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\npartial')
+                                self.assertEqual(c.recv(1), b'H')
+                            clients.append(c)
+                            peers.append(peer)
+                        if batch == 8:
+                            for peer, client in zip(peers, clients):
+                                peer.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok')
+                                with http.client.HTTPResponse(client) as response:
+                                    response.begin()
+                                    self.assertEqual((response.status, response.read()), (200, b'ok'))
+                            break
+                        gate = threading.Barrier(2)
+                        other = pool.submit(reset, peers, gate)
+                        reset(clients, gate)
+                        other.result(timeout=3)
 
     def test_udp_reload(self):
         from test_guard import SCRIPT
