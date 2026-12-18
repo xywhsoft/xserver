@@ -1,5 +1,6 @@
 """HTTP/TLS deadlines, pipeline continuation, reload and process admission."""
 import argparse
+from contextlib import contextmanager
 import http.client
 import json
 import os
@@ -12,7 +13,7 @@ import subprocess
 import tempfile
 import time
 
-from lifecycle_reload_test import ROOT, free_port, get, submit_reload, wait_port, wait_reload, write_config
+from lifecycle_reload_test import ROOT, free_port, get, wait_port, wait_reload, write_config
 
 
 REQUEST = b"GET /text HTTP/1.1\r\nHost: localhost\r\n\r\n"
@@ -83,18 +84,47 @@ def trickle(sock, prefix):
     assert time.monotonic() - start >= .20, "connection closed before the configured timeout"
 
 
-def admitted(port):
+def assert_refused(port):
     try:
-        return get(port, "/text") == (200, BODY.decode())
-    except (ConnectionError, http.client.RemoteDisconnected):
-        return False
+        result = get(port, "/text")
+    except ConnectionError:
+        return
+    raise AssertionError(f"third client received an HTTP response: {result!r}")
 
 
-def recover(port):
-    start = time.monotonic()
-    while not admitted(port):
-        assert time.monotonic() - start < 3, "admission did not recover"
-        time.sleep(.04)
+@contextmanager
+def recovered(port):
+    # Client close does not release the server's slot until the owning worker
+    # handles its terminal event. Retry only the read-only admission probe.
+    client = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    deadline = time.monotonic() + 3
+    try:
+        while True:
+            try:
+                client.request("GET", "/text")
+                reply = client.getresponse()
+                assert reply.status == 200 and reply.read() == BODY
+                assert client.sock is not None, "admission probe lost its keep-alive connection"
+                break
+            except ConnectionError:
+                client.close()
+                assert time.monotonic() < deadline, "admission did not recover"
+                time.sleep(.04)
+        yield client
+    finally:
+        client.close()
+
+
+def reload_all(port):
+    # Keep the admitted slot for the single non-idempotent submission.
+    with recovered(port) as client:
+        client.request("GET", "/reload-all")
+        reply = client.getresponse()
+        body = reply.read()
+        assert reply.status == 202, (reply.status, body)
+        ticket = int(json.loads(body)["reload_id"])
+        assert ticket > 0, body
+    return wait_reload(port, ticket)
 
 
 LIMIT = 32768
@@ -129,11 +159,11 @@ def body_budget(port, secure, cfg, config):
     request(fixed(LIMIT) + full, 200, full)  # previous timeouts released their reservations
     config["services"][0]["body_timeout"] = 4000
     cfg.write_text(json.dumps(config), encoding="utf8")
-    assert wait_reload(port, submit_reload(port, "/reload-all"))["status"] == "succeeded"
+    assert reload_all(port)["status"] == "succeeded"
     with connect(secure, True) as old, old.makefile("rb") as reader:
         old.sendall(REQUEST + fixed(LIMIT))
         response(reader, 200, BODY)
-        assert wait_reload(port, submit_reload(port, "/reload-all"))["status"] == "succeeded"
+        assert reload_all(port)["status"] == "succeeded"
         request(fixed(1) + b"x", 503)
         request(REQUEST, 200, BODY)
         old.sendall(full)
@@ -177,7 +207,8 @@ def body_budget(port, secure, cfg, config):
                 response(reader, 503)
             with connect(port) as probe:
                 check_pipeline(probe, 1)
-                recover(port)
+                with recovered(port):
+                    check_pipeline(probe, 1)
         request(fixed(LIMIT) + full, 200, full)
         with connect(target, tls) as held:
             held.sendall(fixed(LIMIT) + b"x")
@@ -222,30 +253,29 @@ def exercise(port, secure, cfg, config):
             check_pipeline(held, 1)
             stuck.sendall(b"GET /big.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")
             assert stuck.recv(1) == b"H"
-            assert not admitted(port), "buffer reservations did not block a third client"
-            recover(port)
-            check_pipeline(held, 1)
+            assert_refused(port)
+            with recovered(port):
+                check_pipeline(held, 1)
         print("PASS", "TLS" if tls else "HTTP", "fixed deadlines, idle reuse, 129 responses and stalled send recovery")
 
-    recover(port)
-    with connect(port) as old:
-        check_pipeline(old, 1)
-        result = wait_reload(port, submit_reload(port, "/reload-all"))
+    with recovered(port) as old:
+        original = old.sock
+        result = reload_all(port)
         assert result["status"] == "succeeded", result
-        with connect(port) as fresh:
-            check_pipeline(fresh, 1)
-            assert not admitted(port)
-        recover(port)
-        result = wait_reload(port, submit_reload(port, "/reload-all"))
+        with recovered(port):
+            assert_refused(port)
+        result = reload_all(port)
         assert result["status"] == "failed" and "retired generation budget" in result["message"], result
-        check_pipeline(old, 1)
+        old.request("GET", "/text")
+        reply = old.getresponse()
+        assert reply.status == 200 and reply.read() == BODY and old.sock is original
     time.sleep(.3)
-    result = wait_reload(port, submit_reload(port, "/reload-all"))
+    result = reload_all(port)
     assert result["status"] == "succeeded", result
     for key in ("stream_buffer_limit", "http_body_limit", "retired_limit"):
         config["engine"][key] += 1
         cfg.write_text(json.dumps(config), encoding="utf8")
-        result = wait_reload(port, submit_reload(port, "/reload-all"))
+        result = reload_all(port)
         assert result["status"] == "failed" and key in result["message"], result
         config["engine"][key] -= 1
     print("PASS cross-generation buffer and retirement limits, rollback and recovery")
