@@ -19,6 +19,9 @@
 extern "C" {
 #endif
 
+/* 站点内绝对路径转包内键。返回值由调用方用 xrtFree 释放。 */
+static char* XS_AppSitePath(const char* sAbs);
+
 /* 读应用文件：sRelPath 为相对 appPath 的路径（反斜杠自动归一）。
  * 磁盘存在 → 读磁盘；否则 VFS 激活且包内有该条目 → 惰性解压缓存视图。
  * *pFromVfs 收来源（true = 借用指针，用 XS_AppFree 释放是安全的 no-op）。
@@ -53,73 +56,51 @@ extern int XS_VfsLookup(const char* sRelPath);
 extern uint64_t XS_VfsEntrySize(int iEntry);
 extern const unsigned char* XS_VfsEntryData(int iEntry, size_t* pSize);
 
-/* 就地反斜杠→正斜杠（用于 VFS 查找键；磁盘路径两种都合法不归一） */
-static void XS_AppToForward(char* sPath)
+/* 按本机规则处理根目录、分隔符和 Windows 盘符。应用目录外的
+ * 磁盘路径没有包内副本，不能剥掉开头的斜杠去读包内的同名文件。 */
+static char* XS_AppSitePath(const char* sAbs)
 {
-	for ( ; *sPath != '\0'; sPath++ ) {
-		if ( *sPath == '\\' ) *sPath = '/';
+	str sRel = xrtPathRelative(xrtStrView(xsAppPath()), xrtStrView(sAbs), XPATH_NATIVE);
+	if ( !sRel ) return NULL;
+	for ( char* p = sRel; *p; ++p ) {
+		if ( *p == '\\' ) *p = '/';
 	}
+	if ( !strcmp(sRel, "..") || !strncmp(sRel, "../", 3) ) {
+		xrtFree(sRel);
+		return NULL;
+	}
+	return sRel;
 }
 
 void* XS_AppReadAllLimit(const char* sRelPath, size_t iLimit, size_t* pSize, bool* pFromVfs)
 {
-	str sAbs;
-	void* pData;
-
+	size_t iSize = 0;
 	if ( pFromVfs != NULL ) *pFromVfs = false;
 	if ( pSize != NULL ) *pSize = 0;
 	if ( sRelPath == NULL || sRelPath[0] == '\0' ) return NULL;
 
-	/* 1) 磁盘优先：appPath 相对路径解析（绝对路径原样） */
-	sAbs = xrtPathIsAbs(sRelPath) ? xrtStrDup(sRelPath)
+	/* 磁盘优先。覆盖文件存在但不可读或超限时，不得悄悄使用旧版本。 */
+	str sAbs = xrtPathIsAbs(sRelPath) ? xrtStrDup(sRelPath)
 	                               : xrtPathJoin(xsAppPath(), sRelPath);
-	if ( sAbs == NULL ) return NULL;
-	{
-		size_t iSize = 0;
-		bool bPresent;
-
-		pData = xrtFileReadAllLimit(sAbs, iLimit, &iSize);
-		bPresent = pData == NULL && xrtPathExists(sAbs);
+	if ( !sAbs ) return NULL;
+	void* pData = xrtFileReadAllLimit(sAbs, iLimit, &iSize);
+	if ( pData ) {
 		xrtFree(sAbs);
-		if ( pData != NULL ) {
-			if ( pSize != NULL ) *pSize = iSize;
-			return pData;                        /* 磁盘赢 */
-		}
-		/* A present but unreadable/oversized override must not reveal an older
-		 * packed source or certificate as if the disk file were absent. */
-		if ( bPresent ) return NULL;
+		if ( pSize != NULL ) *pSize = iSize;
+		return pData;
 	}
+	str sKey = XS_VfsActive() && !xrtPathExists(sAbs) ? XS_AppSitePath(sAbs) : NULL;
+	xrtFree(sAbs);
+	if ( !sKey ) return NULL;
 
-	/* 2) VFS 兜底：绝对路径剥 appPath 前缀，再归一反斜杠查包 */
-	if ( !XS_VfsActive() ) return NULL;
-	{
-		char aKey[1024];
-		const char* pRel = sRelPath;
-		size_t n;
-		const char* sApp = xsAppPath();
-		size_t nApp = sApp != NULL ? strlen(sApp) : 0;
-
-		if ( nApp > 0 && strlen(sRelPath) > nApp &&
-		     strncmp(sRelPath, sApp, nApp) == 0 &&
-		     (sRelPath[nApp] == '/' || sRelPath[nApp] == '\\') )
-			pRel = sRelPath + nApp + 1;
-		n = strlen(pRel);
-		if ( n == 0 || n >= sizeof(aKey) ) return NULL;
-		memcpy(aKey, pRel, n + 1);
-		XS_AppToForward(aKey);
-		{
-			size_t iSize = 0;
-			int iEntry = XS_VfsLookup(aKey);
-			const unsigned char* pMem;
-			if ( iEntry < 0 || XS_VfsEntrySize(iEntry) > iLimit ) return NULL;
-			pMem = XS_VfsEntryData(iEntry, &iSize);
-
-			if ( pMem == NULL ) return NULL;
-			if ( pSize != NULL ) *pSize = iSize;
-			if ( pFromVfs != NULL ) *pFromVfs = true;
-			return (void*)pMem;                  /* 借用指针 */
-		}
-	}
+	int iEntry = XS_VfsLookup(sKey);
+	xrtFree(sKey);
+	if ( iEntry < 0 || XS_VfsEntrySize(iEntry) > iLimit ) return NULL;
+	const unsigned char* pMem = XS_VfsEntryData(iEntry, &iSize);
+	if ( !pMem ) return NULL;
+	if ( pSize != NULL ) *pSize = iSize;
+	if ( pFromVfs != NULL ) *pFromVfs = true;
+	return (void*)pMem;
 }
 
 void* XS_AppReadAll(const char* sRelPath, size_t* pSize, bool* pFromVfs)

@@ -171,9 +171,15 @@ def check(exe: Path) -> None:
         assert len(include.as_posix().encode("utf-8")) > 511
         (site / include).mkdir(parents=True)
         (site / include / "sdk.h").write_text('#include <headers/used.h>\n', encoding="utf-8")
-        scripts = site / "script"
-        scripts.mkdir()
-        (run / "script").mkdir()
+        directory = Path("script")
+        if os.name != "nt":
+            # Exercise a real archive key beyond the old 1024-byte buffer.
+            directory = directory.joinpath(*(["nested-" + "a" * 174] * 6))
+            assert len(directory.as_posix()) > 1024
+        scripts = site / directory
+        scripts.mkdir(parents=True)
+        overrides = run / directory
+        overrides.mkdir(parents=True)
         # The first 1023 bytes of a valid include must not resolve a different file.
         prefix = f"/xs/site/{include.as_posix()}/".encode("utf-8")
         padded = "./" * 246 + "edge.h"
@@ -192,13 +198,19 @@ def check(exe: Path) -> None:
         # Missing paths still obey the config limit, even above 1 KiB.
         missing = "absent/" * 160 + "sdk"
         hosts = [{"enabled": True, "name": f"h{i}", "host": f"h{i}.local",
-                  "path": "wwwroot", "devlang": "c", "devfile": "script/main.c",
+                  "path": "wwwroot", "devlang": "c", "devfile": (directory / "main.c").as_posix(),
                   "dev_inc": f"{missing};{include.as_posix()}", "dev_lib": missing}
                  for i in range(4)]
         config = {"services": [{"enabled": True, "class": "http", "name": "t",
                                 "ip": "127.0.0.1", "port": port,
                                 "host_default": hosts[0], "hosts": hosts[1:]}]}
         (site / "xs.json").write_text(json.dumps(config), encoding="utf-8")
+        if os.name != "nt":
+            # A missing absolute path must not alias an entry under the package root.
+            external = root / "external.c"
+            mirror = site / external.relative_to(external.anchor)
+            mirror.parent.mkdir(parents=True)
+            mirror.write_text(PROBE, encoding="utf-8")
         packed = run / exe.name
         subprocess.run([str(exe), "pack", str(site), "-o", str(packed)],
                        check=True, capture_output=True, encoding="utf-8")
@@ -220,7 +232,7 @@ def check(exe: Path) -> None:
                     time.sleep(0.05)
                 check_hosts(port, "pack-v1")
                 assert get(port, "/sources") == (200, "restored")
-                local = run / "script/Local.h"
+                local = overrides / "Local.h"
                 local.write_text('#define PROBE_VERSION "disk-header"\n', encoding="utf-8")
                 reload_site(port, "all")
                 check_hosts(port, "disk-header")
@@ -238,29 +250,37 @@ def check(exe: Path) -> None:
                 (run / "xs.json").write_text("{ broken config", encoding="utf-8")
                 reload_site(port, "all", "failed")
                 check_hosts(port, "pack-v1")
+                if os.name != "nt":
+                    saved = hosts[0]["devfile"]
+                    hosts[0]["devfile"] = str(external)
+                    (run / "xs.json").write_text(json.dumps(config), encoding="utf-8")
+                    reload_site(port, "all", "failed")
+                    check_hosts(port, "pack-v1")
+                    hosts[0]["devfile"] = saved
+                    print("PASS missing external script has no archive fallback", flush=True)
                 config["probe_marker"] = "disk override"
                 (run / "xs.json").write_text(json.dumps(config), encoding="utf-8")
-                (run / "script/main.c").write_text(PROBE.replace('"pack-v1"', '"disk-v2"'), encoding="utf-8")
+                (overrides / "main.c").write_text(PROBE.replace('"pack-v1"', '"disk-v2"'), encoding="utf-8")
                 revision = reload_site(port, "all")
                 assert revision != revisions[0]
                 check_hosts(port, "disk-v2")
                 print("PASS disk config + source overrides", flush=True)
                 for directive in ('#include <{name}>', '#define LONG "{name}"\n#include LONG'):
                     source = directive.format(name="a" * 4096) + "\n" + PROBE
-                    (run / "script/main.c").write_text(source, encoding="utf-8")
+                    (overrides / "main.c").write_text(source, encoding="utf-8")
                     reload_site(port, "server", "failed")
                     check_hosts(port, "disk-v2")
-                (run / "script/main.c").write_text("not valid C", encoding="utf-8")
+                (overrides / "main.c").write_text("not valid C", encoding="utf-8")
                 reload_site(port, "server", "failed")
                 check_hosts(port, "disk-v2")
                 print("PASS malformed config/source preserve the active generation", flush=True)
                 (run / "xs.json").unlink()
-                (run / "script/main.c").unlink()
+                (overrides / "main.c").unlink()
                 assert reload_site(port, "all") == revisions[0]
                 check_hosts(port, "pack-v1")
                 print("PASS removal of disk overrides restores VFS snapshots", flush=True)
                 trace = (root / "server.log").read_text(encoding="utf-8", errors="replace")
-                assert "[vfs] open source: script/Local.h" in trace
+                assert f"[vfs] open source: {directory.as_posix()}/Local.h" in trace
                 assert f"[vfs] open source: {include.as_posix()}/edge.h.real.h" in trace
                 assert f"[vfs] open source: {include.as_posix()}/sdk.h" in trace
                 assert "[vfs] open source: Headers/Used.h" in trace

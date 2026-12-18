@@ -21,6 +21,7 @@
 #include "../../tcc/tcc_builtin_vfs.h"
 #include "../core/engine.h"
 #include "../core/xs_vfs.h"
+#include "../core/xs_appfile.h"
 
 typedef struct XS_TccSymbol {
 	const char*		sName;
@@ -231,18 +232,14 @@ static TCCState* XS_TccCreate(void)
 	return pTcc;
 }
 
-/* 只有站点内的目录才有包内副本。xrtPathRelative 按本机路径规则处理
- * 根目录、分隔符和 Windows 盘符，包内键统一使用正斜杠。 */
+/* 主脚本和头文件共用站点相对路径。站点根目录统一在最后注册。 */
 static bool XS_TccAddSiteDirectory(TCCState* pTcc, const char* sDir)
 {
 	if ( !XS_VfsActive() ) return true;
-	str sRel = xrtPathRelative(xrtStrView(XS_AppPath()), xrtStrView(sDir), XPATH_NATIVE);
-	if ( !sRel ) return true;	/* 例如另一个驱动器 */
-	for ( char* p = sRel; *p; ++p ) {
-		if ( *p == '\\' ) *p = '/';
-	}
+	str sRel = XS_AppSitePath(sDir);
+	if ( !sRel ) return true;
 	bool bOk = true;
-	if ( strcmp(sRel, ".") && strcmp(sRel, "..") && strncmp(sRel, "../", 3) ) {
+	if ( strcmp(sRel, ".") ) {
 		str sVirtual = xrtStrConcat(xrtStrView("/xs/site/"), xrtStrView(sRel));
 		bOk = sVirtual && tcc_add_include_path(pTcc, sVirtual) >= 0;
 		xrtFree(sVirtual);
