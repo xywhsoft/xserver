@@ -674,6 +674,51 @@ class Proxy(unittest.TestCase):
                             self.assertEqual(h['Sec-WebSocket-Protocol'], 'demo')
                             self.assertEqual(f.read(8), b'\x81\x02hi\x81\x02ok')
 
+    def test_websocket_write_timeout(self):
+        class Heartbeat(Backend):
+            disable_nagle_algorithm = True
+
+            def do_GET(self):
+                if self.path != '/wait-ws':
+                    return super().do_GET()
+                self.close_connection = True
+                self.wfile.write(b'HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n'
+                                 b'Upgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n')
+                while not self.server.release.wait(.035):
+                    self.wfile.write(b'\x81\x01x')
+
+        self.back.RequestHandlerClass = Heartbeat
+        self.back.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+        self.full.update(websocket=True)
+        self.group.update(max_connections=1, max_waiting=0, write_idle_timeout=250,
+                          read_idle_timeout=5000, access_log=True)
+        with self.running(), connect(self.front) as s, s.makefile('rb') as f:
+            s.sendall(b'GET /wait-ws HTTP/1.1\r\nHost: api.test\r\nConnection: Upgrade\r\n'
+                      b'Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n'
+                      b'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n')
+            self.assertIn(b'101 Switching', f.readline())
+            http.client.parse_headers(f)
+            # No pending writes yet. One-way traffic should outlive the write deadline.
+            self.assertEqual(f.read(30), b'\x81\x01x' * 10)
+
+            def upload():
+                with contextlib.suppress(OSError):
+                    for i in range(1024):
+                        s.sendall(b'\x82\xfe\x40\x00' + i.to_bytes(4, 'big') + b'x' * 16384)
+
+            sender = threading.Thread(target=upload, daemon=True)
+            sender.start()
+            try:
+                self.assertEqual(f.read(9), b'\x81\x01x' * 3)
+                self.wait_log(b'status=504 phase=websocket')
+                self.assertEqual(self.get('/ok')[0].status, 200)
+            finally:
+                self.back.release.set()
+                with contextlib.suppress(OSError):
+                    s.shutdown(socket.SHUT_RDWR)
+                sender.join(2)
+            self.assertFalse(sender.is_alive())
+
     def test_rewrite(self):
         self.route.update(strip_prefix=True, rewrite_location=True, cookie_path=True,
                           cookie_domain='internal.test')

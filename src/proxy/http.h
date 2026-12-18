@@ -35,7 +35,7 @@ struct XS_PTx {
 	xhttp1body reader;
 	xhttpfield trailers[XS_HTTP_MAX_TRAILERS];
 	uint64 start, lastRead, lastUpload, lastWrite;
-	size_t queued;
+	size_t queuedDown, queuedUp;
 	int error;
 	bool waiting, driving, again, sent, received, committed;
 	bool tunnel, requestDone, responseDone, closeClient, closeBackend;
@@ -411,6 +411,16 @@ static int XS_PAcquire(XS_PTx* t, uint64 now)
 	return 0;
 }
 
+/* A tunnel can keep receiving heartbeats while its opposite write queue
+ * is stuck. Observe drains independently of bytes newly accepted in PStep. */
+static bool XS_PWriteStalled(XS_PWire dest,size_t* previous,uint64* last,uint64 now,uint32 limit)
+{
+	size_t pending=XS_PPending(dest);
+	if ( !pending || !*previous || pending<*previous ) *last=now;
+	*previous=pending;
+	return pending && now>=*last && now-*last>=limit;
+}
+
 static void XS_PTick(XS_PWatch* w, uint64 now)
 {
 	XS_PTx* t=(XS_PTx*)w;
@@ -424,13 +434,12 @@ static void XS_PTick(XS_PWatch* w, uint64 now)
 		if ( now-t->start>=g->connectMs ) t->error=504;
 		else return;
 	} else {
-		size_t pending=XS_PPending(XS_PClient(t->client));
-		if ( !pending || pending<t->queued ) t->lastWrite=now;
-		t->queued=pending;
-		if ( pending && now-t->lastWrite>=g->writeMs ) {
+		if ( XS_PWriteStalled(XS_PClient(t->client),&t->queuedDown,&t->lastWrite,now,g->writeMs) ) {
 			t->downstreamError=true;
 			t->error=504;
 		}
+		else if ( t->tunnel && XS_PWriteStalled(t->link->wire,&t->queuedUp,&t->lastUpload,now,g->writeMs) )
+			t->error=504;
 		else if ( !t->sent && !t->received && now-t->lastUpload>=g->writeMs ) t->error=504;
 		else if ( t->sent && !t->received && now-t->lastUpload>=g->headerMs ) t->error=504;
 		else if ( t->received && !t->link->paused && now-t->lastRead>=g->readMs ) t->error=504;
@@ -576,6 +585,8 @@ static int XS_PStep(XS_PTx* t)
 			t->downloaded+=(uint64)back;
 			XS_RegistryTouch(&r->tReg);
 			t->lastRead=XS_IdleNow();
+			if ( up ) t->lastUpload=t->lastRead;
+			if ( back ) t->lastWrite=t->lastRead;
 			return 1;
 		}
 		if ( (r->bEnd || p->eof) && !p->paused && !r->bPaused &&
