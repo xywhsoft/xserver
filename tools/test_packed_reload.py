@@ -17,6 +17,7 @@ from test_extensions_runtime import SQLITE_ADDON_PROBE
 ROOT = Path(__file__).resolve().parents[1]
 PROBE = r'''
 #include <xsbase.h>
+#include <libtcc.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,6 +41,20 @@ extern int tcc_vfs_fclose(FILE*);
 extern int tcc_vfs_mount_memory(const char*, const void*, size_t);
 extern int tcc_vfs_unmount(const char*);
 
+static int CheckLibrary(void) {
+    // /tcc/lib/ + this exact archive name occupies 1027 bytes before the suffix.
+    char name[1050] = ":.//";
+    for (int i = 0; i < 503; ++i) strcat(name, "./");
+    strcat(name, "libtcc1.a");
+    TCCState *state = xsCreateTCC();
+    if (!state) return 0;
+    int loaded = tcc_add_library(state, name);
+    strcat(name, ".missing");
+    int missing = tcc_add_library(state, name);
+    tcc_delete(state);
+    return loaded == 0 && missing < 0;
+}
+
 static int CheckSources(void) {
     const char* key = "/xs/site/Headers/Used.h";
     char data[8];
@@ -52,7 +67,7 @@ static int CheckSources(void) {
         tcc_vfs_read(dynamic, data, 8) != 7 || memcmp(data, "overlay", 7)) return 0;
     if (tcc_vfs_close(original) || tcc_vfs_close(dynamic)) return 0;
     FILE* restored = tcc_vfs_fopen(key, "rb");
-    return restored && !tcc_vfs_fclose(restored);
+    return restored && !tcc_vfs_fclose(restored) && CheckLibrary();
 }
 XS_RequestResult RequestProc(XS_HttpReq* req) {
     char path[128], body[160], response[512];
@@ -159,7 +174,18 @@ def check(exe: Path) -> None:
         scripts = site / "script"
         scripts.mkdir()
         (run / "script").mkdir()
-        (scripts / "Local.h").write_text('#include <sdk.h>\n', encoding="utf-8")
+        # The first 1023 bytes of a valid include must not resolve a different file.
+        prefix = f"/xs/site/{include.as_posix()}/".encode("utf-8")
+        padded = "./" * 246 + "edge.h"
+        assert len(prefix) + len(padded) == 1023
+        (site / include / "edge.h").write_text('#error "truncated include"\n', encoding="utf-8")
+        (site / include / "edge.h.real.h").write_text('#include "sdk.h"\n', encoding="utf-8")
+        boundary = "./" * 1782 + "edge.h"
+        assert len(prefix) + len(boundary) == 4095
+        (scripts / "Local.h").write_text(
+            f'#if !__has_include(<{boundary}>) || __has_include(<{boundary}.real.h>)\n'
+            '#error "incorrect include boundary"\n#endif\n'
+            f'#define SDK_HEADER "{padded}.real.h"\n#include SDK_HEADER\n', encoding="utf-8")
         (site / "Local.h").write_text('#error "package root shadowed script directory"\n', encoding="utf-8")
         packaged = PROBE.replace('#define PROBE_VERSION "pack-v1"', '#include "Local.h"')
         (scripts / "main.c").write_text(packaged, encoding="utf-8")
@@ -219,6 +245,11 @@ def check(exe: Path) -> None:
                 assert revision != revisions[0]
                 check_hosts(port, "disk-v2")
                 print("PASS disk config + source overrides", flush=True)
+                for directive in ('#include <{name}>', '#define LONG "{name}"\n#include LONG'):
+                    source = directive.format(name="a" * 4096) + "\n" + PROBE
+                    (run / "script/main.c").write_text(source, encoding="utf-8")
+                    reload_site(port, "server", "failed")
+                    check_hosts(port, "disk-v2")
                 (run / "script/main.c").write_text("not valid C", encoding="utf-8")
                 reload_site(port, "server", "failed")
                 check_hosts(port, "disk-v2")
@@ -230,6 +261,7 @@ def check(exe: Path) -> None:
                 print("PASS removal of disk overrides restores VFS snapshots", flush=True)
                 trace = (root / "server.log").read_text(encoding="utf-8", errors="replace")
                 assert "[vfs] open source: script/Local.h" in trace
+                assert f"[vfs] open source: {include.as_posix()}/edge.h.real.h" in trace
                 assert f"[vfs] open source: {include.as_posix()}/sdk.h" in trace
                 assert "[vfs] open source: Headers/Used.h" in trace
                 assert "[vfs] open source: Headers/Nested.inc" in trace

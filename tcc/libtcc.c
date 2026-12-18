@@ -1181,11 +1181,13 @@ LIBTCCAPI int tcc_add_library_path(TCCState *s, const char *pathname)
 static int tcc_add_library_internal(TCCState *s1, const char *fmt,
     const char *filename, int flags, char **paths, int nb_paths)
 {
-    char buf[1024];
+    char buf[TCC_SEARCH_PATH_CAP];
     int i, ret;
 
     for(i = 0; i < nb_paths; i++) {
-        snprintf(buf, sizeof(buf), fmt, paths[i], filename);
+        int len = snprintf(buf, sizeof(buf), fmt, paths[i], filename);
+        if (len < 0 || (size_t)len >= sizeof(buf))
+            continue;
         ret = tcc_add_file_internal(s1, buf, flags & ~AFF_PRINT_ERROR);
         if (ret != FILE_NOT_FOUND)
             return ret;

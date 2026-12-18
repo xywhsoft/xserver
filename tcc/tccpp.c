@@ -1350,7 +1350,9 @@ search_cached_include(TCCState *s1, const char *filename, int add);
 static int parse_include(TCCState *s1, int do_next, int test)
 {
     int c, i;
-    char name[1024], buf[1024], *p;
+    /* Computed includes also hold both delimiters before stripping. */
+    char name[TCC_SEARCH_PATH_CAP + 2], buf[TCC_SEARCH_PATH_CAP];
+    size_t name_len;
     CachedInclude *e;
 
     c = skip_spaces();
@@ -1358,7 +1360,9 @@ static int parse_include(TCCState *s1, int do_next, int test)
         cstr_reset(&tokcstr);
         file->buf_ptr = parse_pp_string(file->buf_ptr, c == '<' ? '>' : c, &tokcstr);
         i = tokcstr.size;
-        pstrncpy(name, tokcstr.data, i >= sizeof name ? sizeof name - 1 : i);
+        if ((size_t)i >= sizeof buf)
+            tcc_error("include filename too long");
+        pstrncpy(name, tokcstr.data, i);
         next_nomacro();
     } else {
         /* computed #include : concatenate tokens until result is one of
@@ -1366,40 +1370,50 @@ static int parse_include(TCCState *s1, int do_next, int test)
 	parse_flags = PARSE_FLAG_PREPROCESS
                     | PARSE_FLAG_LINEFEED
                     | (parse_flags & PARSE_FLAG_ASM_FILE);
-        name[0] = 0;
+        name_len = 0;
         for (;;) {
+            const char *token;
+            size_t token_len;
             next();
-            p = name, i = strlen(p) - 1;
-            if (i > 0
-                && ((p[0] == '"' && p[i] == '"')
-                 || (p[0] == '<' && p[i] == '>')))
+            if (name_len >= 2
+                && ((name[0] == '"' && name[name_len - 1] == '"')
+                 || (name[0] == '<' && name[name_len - 1] == '>')))
                 break;
             if (tok == TOK_LINEFEED)
                 tcc_error("'#include' expects \"FILENAME\" or <FILENAME>");
-            pstrcat(name, sizeof name, get_tok_str(tok, &tokc));
-	}
-        c = p[0];
+            token = get_tok_str(tok, &tokc);
+            token_len = strlen(token);
+            if (token_len >= sizeof name - name_len)
+                tcc_error("include filename too long");
+            memcpy(name + name_len, token, token_len);
+            name_len += token_len;
+        }
+        c = name[0];
         /* remove '<>|""' */
-        memmove(p, p + 1, i - 1), p[i - 1] = 0;
+        name_len -= 2;
+        memmove(name, name + 1, name_len);
+        name[name_len] = '\0';
     }
 
     if (!test)
         skip_to_eol(1);
 
+    name_len = strlen(name);
     i = do_next ? file->include_next_index : -1;
     for (;;) {
+        const char *p = NULL;
+        size_t dir_len = 0;
         ++i;
         if (i == 0) {
             /* check absolute include path */
             if (!IS_ABSPATH(name))
                 continue;
-            buf[0] = '\0';
         } else if (i == 1) {
             /* search in file's dir if "header.h" */
             if (c != '\"')
                 continue;
             p = file->true_filename;
-            pstrncpy(buf, p, tcc_basename(p) - p);
+            dir_len = tcc_basename(p) - p;
         } else {
             int j = i - 2, k = j - s1->nb_include_paths;
             if (k < 0)
@@ -1410,10 +1424,17 @@ static int parse_include(TCCState *s1, int do_next, int test)
                 return 0;
             else
                 tcc_error("include file '%s' not found", name);
-            pstrcpy(buf, sizeof buf, p);
-            pstrcat(buf, sizeof buf, "/");
+            dir_len = strlen(p);
         }
-        pstrcat(buf, sizeof buf, name);
+        /* Skip just this directory if the complete name cannot fit.
+           Trying a truncated prefix could silently open another header. */
+        if (dir_len + (i >= 2) + name_len >= sizeof buf)
+            continue;
+        if (dir_len)
+            memcpy(buf, p, dir_len);
+        if (i >= 2)
+            buf[dir_len++] = '/';
+        memcpy(buf + dir_len, name, name_len + 1);
         e = search_cached_include(s1, buf, 0);
         if (e && (define_find(e->ifndef_macro) || e->once)) {
             /* no need to parse the include because the 'ifndef macro'
@@ -1791,7 +1812,7 @@ pragma_err:
 /* put alternative filename */
 ST_FUNC void tccpp_putfile(const char *filename)
 {
-    char buf[1024];
+    char buf[TCC_SEARCH_PATH_CAP];
     buf[0] = 0;
     if (!IS_ABSPATH(filename)) {
         /* prepend directory from real file */

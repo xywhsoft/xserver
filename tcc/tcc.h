@@ -660,6 +660,8 @@ typedef struct DLLReference {
 #define TYPE_NEST      8 /* nested call to post_type */
 
 #define IO_BUF_SIZE 8192
+/* xs path limit, including the terminator. Never open a truncated candidate. */
+#define TCC_SEARCH_PATH_CAP 4096
 
 typedef struct BufferedFile {
     uint8_t *buf_ptr;
@@ -673,7 +675,7 @@ typedef struct BufferedFile {
     int *ifdef_stack_ptr; /* ifdef_stack value at the start of the file */
     int include_next_index; /* next search path */
     int prev_tok_flags; /* saved tok_flags */
-    char filename[1024];    /* filename */
+    char filename[TCC_SEARCH_PATH_CAP];    /* filename */
     char *true_filename; /* filename not modified by # line directive */
     unsigned char unget[4];
     unsigned char buffer[1]; /* extra size for CH_EOB char */
