@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import http.client
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -31,6 +32,28 @@ PROBE = r'''
 ''' + SQLITE_ADDON_PROBE + r'''
 #endif
 #define PROBE_VERSION "pack-v1"
+extern int tcc_vfs_open(const char*, int, ...);
+extern int tcc_vfs_read(int, void*, size_t);
+extern int tcc_vfs_close(int);
+extern FILE* tcc_vfs_fopen(const char*, const char*);
+extern int tcc_vfs_fclose(FILE*);
+extern int tcc_vfs_mount_memory(const char*, const void*, size_t);
+extern int tcc_vfs_unmount(const char*);
+
+static int CheckSources(void) {
+    const char* key = "/xs/site/Headers/Used.h";
+    char data[8];
+    int original = tcc_vfs_open(key, 0);
+    if (original < 0 || !tcc_vfs_mount_memory(key, "overlay", 7)) return 0;
+    int dynamic = tcc_vfs_open(key, 0);
+    if (dynamic < 0 || !tcc_vfs_unmount(key)) return 0;
+    // Both descriptors keep their original data after unmount.
+    if (tcc_vfs_read(original, data, 8) != 8 || memcmp(data, "#include", 8) ||
+        tcc_vfs_read(dynamic, data, 8) != 7 || memcmp(data, "overlay", 7)) return 0;
+    if (tcc_vfs_close(original) || tcc_vfs_close(dynamic)) return 0;
+    FILE* restored = tcc_vfs_fopen(key, "rb");
+    return restored && !tcc_vfs_fclose(restored);
+}
 XS_RequestResult RequestProc(XS_HttpReq* req) {
     char path[128], body[160], response[512];
     size_t n = req->head->Target.Size;
@@ -44,6 +67,8 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
 #endif
         snprintf(body, sizeof(body), "%s", PROBE_VERSION);
     }
+    else if (!strcmp(path, "/sources"))
+        strcpy(body, CheckSources() ? "restored" : "failed");
     else if (!strcmp(path, "/submit/all")) id = xsReloadAllSubmit();
     else if (!strcmp(path, "/submit/server")) id = xsReloadServerSubmit("t");
     else if (!strcmp(path, "/submit/host")) {
@@ -119,7 +144,15 @@ def check(exe: Path) -> None:
         (site / "wwwroot").mkdir(parents=True)
         (run / "wwwroot").mkdir(parents=True)
         (site / "wwwroot/index.txt").write_text("packed static", encoding="utf-8")
-        (site / "main.c").write_text(PROBE, encoding="utf-8")
+        # Nested source lookup uses TCC's ASCII-insensitive keys. Unused
+        # headers must stay outside the shared archive data cache.
+        headers = site / "Headers"
+        headers.mkdir()
+        (headers / "Used.h").write_text('#include "nested.inc"\n', encoding="utf-8")
+        (headers / "Nested.inc").write_text('#define PROBE_VERSION "pack-v1"\n', encoding="utf-8")
+        (headers / "Unused.h").write_text("/* unused */\n" * 8192, encoding="utf-8")
+        packaged = PROBE.replace('#define PROBE_VERSION "pack-v1"', '#include <headers/used.h>')
+        (site / "main.c").write_text(packaged, encoding="utf-8")
         hosts = [{"enabled": True, "name": f"h{i}", "host": f"h{i}.local",
                   "path": "wwwroot", "devlang": "c", "devfile": "main.c"}
                  for i in range(4)]
@@ -134,7 +167,7 @@ def check(exe: Path) -> None:
         with (root / "server.log").open("wb") as output:
             # Deliberately use a different CWD: snapshots must resolve at the app.
             process = subprocess.Popen([str(packed)], cwd=site, stdout=output,
-                                       stderr=subprocess.STDOUT)
+                                       stderr=subprocess.STDOUT, env=dict(os.environ, XS_VFS_DEBUG="1"))
             try:
                 deadline = time.monotonic() + 15
                 while time.monotonic() < deadline:
@@ -147,6 +180,7 @@ def check(exe: Path) -> None:
                         raise AssertionError("packed process exited before startup")
                     time.sleep(0.05)
                 check_hosts(port, "pack-v1")
+                assert get(port, "/sources") == (200, "restored")
                 revisions = []
                 for kind in ("all", "server", "host"):
                     revisions.append(reload_site(port, kind))
@@ -173,6 +207,11 @@ def check(exe: Path) -> None:
                 assert reload_site(port, "all") == revisions[0]
                 check_hosts(port, "pack-v1")
                 print("PASS removal of disk overrides restores VFS snapshots", flush=True)
+                trace = (root / "server.log").read_text(encoding="utf-8", errors="replace")
+                assert "[vfs] open source: Headers/Used.h" in trace
+                assert "[vfs] open source: Headers/Nested.inc" in trace
+                assert "[vfs] open source: Headers/Unused.h" not in trace
+                print("PASS on-demand packed sources and nested case-insensitive includes", flush=True)
             except Exception:
                 print((root / "server.log").read_text(encoding="utf-8", errors="replace"))
                 raise

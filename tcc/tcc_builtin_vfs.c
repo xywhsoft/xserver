@@ -3,8 +3,9 @@
  *
  * Policy:
  *   1. Try the dynamic per-compile memory VFS first.
- *   2. Try the external filesystem.
- *   3. If a read-only open still fails, try the embedded resource table.
+ *   2. Resolve immutable site sources on demand.
+ *   3. Try the external filesystem.
+ *   4. If a read-only open still fails, try the embedded resource table.
  *
  * The embedded table uses virtual names such as "include/stdio.h" and
  * "lib/libtcc1.a". Runtime lookup only accepts those normalized virtual names.
@@ -219,18 +220,28 @@ static int tcc_vfs_find_dynamic_key(const char *key)
     return -1;
 }
 
-/* 动态资源只允许复制快照离开锁，调用方绝不借用可被替换/清空的表指针。 */
-static int tcc_vfs_copy_dynamic(const char *path, unsigned char **out_data, size_t *out_size)
+static TCCVfsSourceReader *tcc_vfs_source_reader;
+
+void tcc_vfs_set_source_reader(TCCVfsSourceReader *reader)
+{
+    tcc_vfs_source_reader = reader;
+}
+
+/* Dynamic mounts may be replaced or removed and need a private snapshot.
+ * Immutable site data stays borrowed. Never invoke the host under the lock. */
+static int tcc_vfs_read_overlay(const char *path, const unsigned char **out_data,
+                                unsigned char **out_owned, size_t *out_size)
 {
     char norm[TCC_VFS_KEY_MAX];
     int index;
     unsigned char *copy = NULL;
 
-    if (!out_data || !out_size) {
+    if (!out_data || !out_owned || !out_size) {
         errno = EINVAL;
         return -1;
     }
     *out_data = NULL;
+    *out_owned = NULL;
     *out_size = 0;
 
     if (!tcc_vfs_normalize_key(path, norm, sizeof norm))
@@ -249,10 +260,13 @@ static int tcc_vfs_copy_dynamic(const char *path, unsigned char **out_data, size
     }
     if (index >= 0) {
         *out_data = copy;
+        *out_owned = copy;
         *out_size = tcc_vfs_dynamic_resources[index].size;
     }
     tcc_vfs_unlock();
-    return index >= 0 ? 1 : 0;
+    if (index >= 0)
+        return 1;
+    return tcc_vfs_source_reader ? tcc_vfs_source_reader(norm, out_data, out_size) : 0;
 }
 
 static void tcc_vfs_free_dynamic_resource(TCCVfsDynamicResource *res)
@@ -617,9 +631,10 @@ TCC_VFS_API int tcc_vfs_open(const char *path, int flags, ...)
 {
     int fd, mode = 0;
     const TCCBuiltinResource *res;
-    unsigned char *dynamic_data = NULL;
-    size_t dynamic_size = 0;
-    int dynamic_status;
+    const unsigned char *data;
+    unsigned char *owned;
+    size_t overlay_size = 0;
+    int overlay_status;
     va_list ap;
 
     if (flags & O_CREAT) {
@@ -629,11 +644,10 @@ TCC_VFS_API int tcc_vfs_open(const char *path, int flags, ...)
     }
 
     if (tcc_vfs_is_readonly_open(flags)) {
-        dynamic_status = tcc_vfs_copy_dynamic(path, &dynamic_data, &dynamic_size);
-        if (dynamic_status > 0)
-            return tcc_vfs_alloc_materialized_fd(
-                dynamic_data, dynamic_data, dynamic_size);
-        if (dynamic_status < 0)
+        overlay_status = tcc_vfs_read_overlay(path, &data, &owned, &overlay_size);
+        if (overlay_status > 0)
+            return tcc_vfs_alloc_materialized_fd(data, owned, overlay_size);
+        if (overlay_status < 0)
             return -1;
     }
 
@@ -778,15 +792,16 @@ TCC_VFS_API FILE *tcc_vfs_fopen(const char *path, const char *mode)
 {
     FILE *file;
     const TCCBuiltinResource *res;
-    unsigned char *dynamic_data = NULL;
-    size_t dynamic_size = 0;
-    int dynamic_status;
+    const unsigned char *data;
+    unsigned char *owned;
+    size_t overlay_size = 0;
+    int overlay_status;
 
     if (tcc_vfs_is_readonly_fopen(mode)) {
-        dynamic_status = tcc_vfs_copy_dynamic(path, &dynamic_data, &dynamic_size);
-        if (dynamic_status > 0)
-            return tcc_vfs_fopen_bytes(dynamic_data, dynamic_size, dynamic_data);
-        if (dynamic_status < 0)
+        overlay_status = tcc_vfs_read_overlay(path, &data, &owned, &overlay_size);
+        if (overlay_status > 0)
+            return tcc_vfs_fopen_bytes(data, overlay_size, owned);
+        if (overlay_status < 0)
             return NULL;
     }
 

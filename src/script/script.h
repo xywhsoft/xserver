@@ -6,12 +6,15 @@
  * → 符号解析 → ServiceInit。卸载时 ServiceUnit → tcc_delete。
  */
 
+#include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "../sdk/xsbase.h"
 #include "../runtime/generation.h"
 #include "../core/xs_appfile.h"
+#include "../core/xs_vfs.h"
 #include "tcc_host.h"
 
 typedef struct XS_ScriptRuntime {
@@ -186,6 +189,67 @@ static xatomic64 g_XS_Generation;
 extern void* XS_AppReadAll(const char* sRelPath, size_t* pSize, bool* pFromVfs);
 extern void XS_AppFree(void* pData, bool bFromVfs);
 
+/* 包内源码按 TCC 的 ASCII 大小写规则建立只读索引。普通站点文件
+ * 仍按原路径区分大小写。索引只存条目号，数据在首次打开时才进 VFS 缓存。 */
+static int* g_XS_SiteSources;
+static int g_XS_SiteSourceCount;
+
+static int XS_SiteSourceCompare(const void* left, const void* right)
+{
+	int a = *(const int*)left, b = *(const int*)right;
+	int order = xrtStrCaseCompare(xrtStrView(XS_VfsEntryPath(a)), xrtStrView(XS_VfsEntryPath(b)));
+	/* 同名时延续旧挂载顺序，归档中靠后的条目优先。 */
+	return order ? order : b - a;
+}
+
+static int XS_SiteSourceRead(const char* key, const unsigned char** data, size_t* size)
+{
+	static const char prefix[] = "xs/site/";
+	if ( strncmp(key, prefix, sizeof(prefix) - 1) != 0 ) return 0;
+	xstrview path = xrtStrView(key + sizeof(prefix) - 1);
+	int low = 0, high = g_XS_SiteSourceCount;
+	while ( low < high ) {
+		int mid = low + (high - low) / 2;
+		const char* name = XS_VfsEntryPath(g_XS_SiteSources[mid]);
+		if ( xrtStrCaseCompare(xrtStrView(name), path) < 0 ) low = mid + 1;
+		else high = mid;
+	}
+	if ( low == g_XS_SiteSourceCount ) return 0;
+	int entry = g_XS_SiteSources[low];
+	const char* name = XS_VfsEntryPath(entry);
+	if ( !xrtStrCaseEqual(xrtStrView(name), path) ) return 0;
+	if ( getenv("XS_VFS_DEBUG") ) printf("[vfs] open source: %s\n", name);
+	*data = XS_VfsEntryData(entry, size);
+	if ( *data ) return 1;
+	errno = EIO;
+	return -1;
+}
+
+static bool XS_SiteSourcesInit(void)
+{
+	int count = XS_VfsEntryCount();
+	if ( !count ) return true;
+	g_XS_SiteSources = xrtMalloc((size_t)count * sizeof(int));
+	if ( !g_XS_SiteSources ) return false;
+	for ( int i = 0; i < count; ++i ) {
+		const char* path = XS_VfsEntryPath(i);
+		const char* ext = strrchr(path, '.');
+		if ( ext && (!strcmp(ext, ".h") || !strcmp(ext, ".c") || !strcmp(ext, ".inc")) )
+			g_XS_SiteSources[g_XS_SiteSourceCount++] = i;
+	}
+	qsort(g_XS_SiteSources, g_XS_SiteSourceCount, sizeof(int), XS_SiteSourceCompare);
+	tcc_vfs_set_source_reader(XS_SiteSourceRead);
+	return true;
+}
+
+static void XS_SiteSourcesUnit(void)
+{
+	tcc_vfs_set_source_reader(NULL);
+	xrtFree(g_XS_SiteSources);
+	g_XS_SiteSources = NULL;
+	g_XS_SiteSourceCount = 0;
+}
+
 /* 编译（不挂载不初始化）；失败返回 NULL。热重载先编译、成功才换代 = 回滚语义 */
 static XS_ScriptRuntime* XS_ScriptCompile(XS_HostInfo* pHost)
 {
@@ -224,79 +288,42 @@ static XS_ScriptRuntime* XS_ScriptCompile(XS_HostInfo* pHost)
 		xrtFree(sDevPath);
 		return NULL;
 	}
-	/* 站点 VFS：包内源码头挂载到虚拟根 /xs/site/<相对路径>，
-	 * 引号/尖号包含经该根解析（appPath 与 dev_inc 的磁盘路径不存在时兜底） */
-	{
-		extern bool XS_VfsActive(void);
-		extern int XS_VfsEntryCount(void);
-		extern const char* XS_VfsEntryPath(int);
-		extern const unsigned char* XS_VfsEntryData(int, size_t*);
+	/* TCC 路径配置属于本次编译，包内源码索引由全部脚本共享。 */
+	if ( XS_VfsActive() ) {
+		static const char* s_XS_SiteRoot = "/xs/site";
+		char aVirtual[1024];
+		char aRel[512];
+		tcc_add_include_path(pTcc, s_XS_SiteRoot);
+		/* dev_inc 目录的虚拟等价：DevInc 已被配置层解析为 appPath
+		 * 绝对路径（分号分隔）——剥前缀取相对部分映射 /xs/site/<相对> */
+		if ( pHost != NULL && pHost->DevInc != NULL ) {
+			const char* sApp = xsAppPath();
+			size_t nApp = sApp != NULL ? strlen(sApp) : 0;
+			const char* p = pHost->DevInc;
+			while ( *p != '\0' ) {
+				const char* q = strchr(p, ';');
+				size_t n = q != NULL ? (size_t)(q - p) : strlen(p);
+				const char* pUse = p;
+				size_t nUse = n;
 
-		if ( XS_VfsActive() ) {
-			static const char* s_XS_SiteRoot = "/xs/site";
-			char aVirtual[1024];
-			char aRel[512];
-			int nEntries = XS_VfsEntryCount();
-			static int s_iMounted = 0;
-
-			if ( getenv("XS_VFS_DEBUG") )
-				printf("[vfs] script mount block: %d entries, devinc=%s\n",
-					nEntries, pHost != NULL && pHost->DevInc != NULL
-					? pHost->DevInc : "(null)");
-			for ( int i = 0; i < nEntries; i++ ) {
-				const char* sRel = XS_VfsEntryPath(i);
-				size_t n = sRel != NULL ? strlen(sRel) : 0;
-				bool bSource = (n > 2 && (
-					strcmp(sRel + n - 2, ".h") == 0 ||
-					strcmp(sRel + n - 2, ".c") == 0 )) ||
-					( n > 4 && strcmp(sRel + n - 4, ".inc") == 0 );
-
-				if ( !bSource || n + 16 >= sizeof(aVirtual) ) continue;
-				{
-					size_t iSize = 0;
-					const unsigned char* pSrc = XS_VfsEntryData(i, &iSize);
-
-					if ( pSrc == NULL ) continue;
+				if ( nApp > 0 && n > nApp + 1 &&
+				     strncmp(p, sApp, nApp) == 0 &&
+				     (p[nApp] == '/' || p[nApp] == '\\') ) {
+					pUse = p + nApp + 1;
+					nUse = n - nApp - 1;
+				}
+				/* 长度上限以实际写入的 aRel 为准：曾误用 aVirtual 的
+				 * 1024 上限，512~1007 的段会写穿 512 栈缓冲 */
+				if ( nUse > 0 && nUse < sizeof(aRel) ) {
+					size_t j = 0;
+					for ( size_t k = 0; k < nUse; k++ )
+						aRel[j++] = pUse[k] == '\\' ? '/' : pUse[k];
+					aRel[j] = 0;
 					snprintf(aVirtual, sizeof(aVirtual), "%s/%s",
-						s_XS_SiteRoot, sRel);
-					if ( tcc_vfs_mount_memory(aVirtual, pSrc, iSize) > 0 )
-						s_iMounted++;
+						s_XS_SiteRoot, aRel);
+					tcc_add_include_path(pTcc, aVirtual);
 				}
-			}
-			tcc_add_include_path(pTcc, s_XS_SiteRoot);
-			if ( getenv("XS_VFS_DEBUG") )
-				printf("[vfs] mounted %d source entries under /xs/site\n", s_iMounted);
-			/* dev_inc 目录的虚拟等价：DevInc 已被配置层解析为 appPath
-			 * 绝对路径（分号分隔）——剥前缀取相对部分映射 /xs/site/<相对> */
-			if ( pHost != NULL && pHost->DevInc != NULL ) {
-				const char* sApp = xsAppPath();
-				size_t nApp = sApp != NULL ? strlen(sApp) : 0;
-				const char* p = pHost->DevInc;
-				while ( *p != '\0' ) {
-					const char* q = strchr(p, ';');
-					size_t n = q != NULL ? (size_t)(q - p) : strlen(p);
-					const char* pUse = p;
-					size_t nUse = n;
-
-					if ( nApp > 0 && n > nApp + 1 &&
-					     strncmp(p, sApp, nApp) == 0 &&
-					     (p[nApp] == '/' || p[nApp] == '\\') ) {
-						pUse = p + nApp + 1;
-						nUse = n - nApp - 1;
-					}
-					/* 长度上限以实际写入的 aRel 为准：曾误用 aVirtual 的
-					 * 1024 上限，512~1007 的段会写穿 512 栈缓冲 */
-					if ( nUse > 0 && nUse < sizeof(aRel) ) {
-						size_t j = 0;
-						for ( size_t k = 0; k < nUse; k++ )
-							aRel[j++] = pUse[k] == '\\' ? '/' : pUse[k];
-						aRel[j] = 0;
-						snprintf(aVirtual, sizeof(aVirtual), "%s/%s",
-							s_XS_SiteRoot, aRel);
-						tcc_add_include_path(pTcc, aVirtual);
-					}
-					p = q != NULL ? q + 1 : p + n;
-				}
+				p = q != NULL ? q + 1 : p + n;
 			}
 		}
 	}

@@ -529,7 +529,7 @@ int main(int argc, char** argv)
 	}
 
 	/* 所有初始服务就绪后才开放 reload admission。 */
-	if ( !XS_AssembleServers(&tApp) ) {
+	if ( !XS_SiteSourcesInit() || !XS_AssembleServers(&tApp) ) {
 		printf("[xs] assemble failed, exit\n");
 		XS_AppFrontendFail("服务装配失败，详见控制台日志");
 		goto Drain;
@@ -587,6 +587,7 @@ Drain:
 	XS_EngineStop(&tApp);
 	XS_ShutdownAfterEngine(&tApp);
 	XS_GenerationReaperDrain();
+	XS_SiteSourcesUnit();
 	XS_EngineDestroy(&tApp);
 	XS_LogStop(&g_ProxyLog);
 	XS_ReloadRuntimeUnit();

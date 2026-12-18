@@ -52,6 +52,11 @@ TCC_VFS_API int tcc_vfs_mount_memory(const char *path, const void *data, size_t 
 TCC_VFS_API int tcc_vfs_unmount(const char *path);
 TCC_VFS_API void tcc_vfs_clear_dynamic(void);
 
+/* Host-only hook. Install before use and remove after all readers stop.
+ * Return 1 with immutable process-lifetime bytes, 0 on miss, -1 on error. */
+typedef int TCCVfsSourceReader(const char *key, const unsigned char **data, size_t *size);
+void tcc_vfs_set_source_reader(TCCVfsSourceReader *reader);
+
 #ifdef __cplusplus
 }
 #endif
