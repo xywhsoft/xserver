@@ -151,10 +151,23 @@ def check(exe: Path) -> None:
         (headers / "Used.h").write_text('#include "nested.inc"\n', encoding="utf-8")
         (headers / "Nested.inc").write_text('#define PROBE_VERSION "pack-v1"\n', encoding="utf-8")
         (headers / "Unused.h").write_text("/* unused */\n" * 8192, encoding="utf-8")
-        packaged = PROBE.replace('#define PROBE_VERSION "pack-v1"', '#include <headers/used.h>')
-        (site / "main.c").write_text(packaged, encoding="utf-8")
+        # More than 511 UTF-8 bytes while still fitting short Windows temp paths.
+        include = Path(*(["文" * 57] * 3))
+        assert len(include.as_posix().encode("utf-8")) > 511
+        (site / include).mkdir(parents=True)
+        (site / include / "sdk.h").write_text('#include <headers/used.h>\n', encoding="utf-8")
+        scripts = site / "script"
+        scripts.mkdir()
+        (run / "script").mkdir()
+        (scripts / "Local.h").write_text('#include <sdk.h>\n', encoding="utf-8")
+        (site / "Local.h").write_text('#error "package root shadowed script directory"\n', encoding="utf-8")
+        packaged = PROBE.replace('#define PROBE_VERSION "pack-v1"', '#include "Local.h"')
+        (scripts / "main.c").write_text(packaged, encoding="utf-8")
+        # Missing paths still obey the config limit, even above 1 KiB.
+        missing = "absent/" * 160 + "sdk"
         hosts = [{"enabled": True, "name": f"h{i}", "host": f"h{i}.local",
-                  "path": "wwwroot", "devlang": "c", "devfile": "main.c"}
+                  "path": "wwwroot", "devlang": "c", "devfile": "script/main.c",
+                  "dev_inc": f"{missing};{include.as_posix()}", "dev_lib": missing}
                  for i in range(4)]
         config = {"services": [{"enabled": True, "class": "http", "name": "t",
                                 "ip": "127.0.0.1", "port": port,
@@ -181,6 +194,14 @@ def check(exe: Path) -> None:
                     time.sleep(0.05)
                 check_hosts(port, "pack-v1")
                 assert get(port, "/sources") == (200, "restored")
+                local = run / "script/Local.h"
+                local.write_text('#define PROBE_VERSION "disk-header"\n', encoding="utf-8")
+                reload_site(port, "all")
+                check_hosts(port, "disk-header")
+                local.unlink()
+                reload_site(port, "all")
+                check_hosts(port, "pack-v1")
+                print("PASS sibling header, disk override and fallback to packed header", flush=True)
                 revisions = []
                 for kind in ("all", "server", "host"):
                     revisions.append(reload_site(port, kind))
@@ -193,21 +214,23 @@ def check(exe: Path) -> None:
                 check_hosts(port, "pack-v1")
                 config["probe_marker"] = "disk override"
                 (run / "xs.json").write_text(json.dumps(config), encoding="utf-8")
-                (run / "main.c").write_text(PROBE.replace('"pack-v1"', '"disk-v2"'), encoding="utf-8")
+                (run / "script/main.c").write_text(PROBE.replace('"pack-v1"', '"disk-v2"'), encoding="utf-8")
                 revision = reload_site(port, "all")
                 assert revision != revisions[0]
                 check_hosts(port, "disk-v2")
                 print("PASS disk config + source overrides", flush=True)
-                (run / "main.c").write_text("not valid C", encoding="utf-8")
+                (run / "script/main.c").write_text("not valid C", encoding="utf-8")
                 reload_site(port, "server", "failed")
                 check_hosts(port, "disk-v2")
                 print("PASS malformed config/source preserve the active generation", flush=True)
                 (run / "xs.json").unlink()
-                (run / "main.c").unlink()
+                (run / "script/main.c").unlink()
                 assert reload_site(port, "all") == revisions[0]
                 check_hosts(port, "pack-v1")
                 print("PASS removal of disk overrides restores VFS snapshots", flush=True)
                 trace = (root / "server.log").read_text(encoding="utf-8", errors="replace")
+                assert "[vfs] open source: script/Local.h" in trace
+                assert f"[vfs] open source: {include.as_posix()}/sdk.h" in trace
                 assert "[vfs] open source: Headers/Used.h" in trace
                 assert "[vfs] open source: Headers/Nested.inc" in trace
                 assert "[vfs] open source: Headers/Unused.h" not in trace

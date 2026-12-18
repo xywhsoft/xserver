@@ -20,6 +20,7 @@
 #include "../sdk/xsbase.h"
 #include "../../tcc/tcc_builtin_vfs.h"
 #include "../core/engine.h"
+#include "../core/xs_vfs.h"
 
 typedef struct XS_TccSymbol {
 	const char*		sName;
@@ -230,8 +231,27 @@ static TCCState* XS_TccCreate(void)
 	return pTcc;
 }
 
-/* host 级额外目录（dev_inc / dev_lib，分号分隔，相对 appPath 解析）：
- * 头目录同时注册 include 与 sysinclude（尖括号/引号都可命中），真实磁盘路径 */
+/* 只有站点内的目录才有包内副本。xrtPathRelative 按本机路径规则处理
+ * 根目录、分隔符和 Windows 盘符，包内键统一使用正斜杠。 */
+static bool XS_TccAddSiteDirectory(TCCState* pTcc, const char* sDir)
+{
+	if ( !XS_VfsActive() ) return true;
+	str sRel = xrtPathRelative(xrtStrView(XS_AppPath()), xrtStrView(sDir), XPATH_NATIVE);
+	if ( !sRel ) return true;	/* 例如另一个驱动器 */
+	for ( char* p = sRel; *p; ++p ) {
+		if ( *p == '\\' ) *p = '/';
+	}
+	bool bOk = true;
+	if ( strcmp(sRel, ".") && strcmp(sRel, "..") && strncmp(sRel, "../", 3) ) {
+		str sVirtual = xrtStrConcat(xrtStrView("/xs/site/"), xrtStrView(sRel));
+		bOk = sVirtual && tcc_add_include_path(pTcc, sVirtual) >= 0;
+		xrtFree(sVirtual);
+	}
+	xrtFree(sRel);
+	return bOk;
+}
+
+/* 配置层已将 dev_inc / dev_lib 逐段解析为绝对路径。 */
 static bool XS_TccAddHostPaths(TCCState* pTcc, const char* sList, bool bLib)
 {
 	const char* pSeg = sList;
@@ -239,21 +259,13 @@ static bool XS_TccAddHostPaths(TCCState* pTcc, const char* sList, bool bLib)
 	while ( pSeg != NULL && *pSeg != '\0' ) {
 		const char* pEnd = strchr(pSeg, ';');
 		size_t iLen = (pEnd != NULL) ? (size_t)(pEnd - pSeg) : strlen(pSeg);
-		char arrDir[1024];
 
 		while ( iLen > 0 && *pSeg == ' ' ) { pSeg++; iLen--; }
 		while ( iLen > 0 && pSeg[iLen - 1] == ' ' ) { iLen--; }
-		if ( iLen >= sizeof(arrDir) - 1 ) return false;
 		if ( iLen > 0 ) {
-			str sAbs;
+			str sAbs = xrtStrDupN(pSeg, iLen);
 			bool bOk = true;
-
-			memcpy(arrDir, pSeg, iLen);
-			arrDir[iLen] = '\0';
-			sAbs = xrtPathIsAbs(arrDir) ? xrtStrDup(arrDir) : xrtPathJoin(XS_AppPath(), arrDir);
-			if ( sAbs == NULL ) return false;
-			/* 缺失目录按文档静默跳过；一旦存在，只注册基于 appPath
-			 * 解析的唯一绝对路径，不再回落到进程启动目录。 */
+			if ( !sAbs ) return false;
 			if ( xrtDirExists(sAbs) ) {
 				if ( bLib ) {
 					bOk = tcc_add_library_path(pTcc, sAbs) >= 0;
@@ -262,6 +274,7 @@ static bool XS_TccAddHostPaths(TCCState* pTcc, const char* sList, bool bLib)
 					      tcc_add_sysinclude_path(pTcc, sAbs) >= 0;
 				}
 			}
+			if ( bOk && !bLib ) bOk = XS_TccAddSiteDirectory(pTcc, sAbs);
 			xrtFree(sAbs);
 			if ( !bOk ) return false;
 		}
@@ -270,29 +283,23 @@ static bool XS_TccAddHostPaths(TCCState* pTcc, const char* sList, bool bLib)
 	return true;
 }
 
-/* 带 host 环境的 TCC 创建：基础环境 + dev_inc/dev_lib（脚本编译用） */
-static TCCState* XS_TccCreateForHost(XS_HostInfo* pHost)
+/* 脚本本身挂载在唯一临时路径上。为引号包含补回原脚本目录，
+ * 每个目录先查磁盘再查站点包，最后保留站点根目录的兼容查找。 */
+static TCCState* XS_TccCreateForHost(XS_HostInfo* pHost, const char* sDevPath)
 {
 	TCCState* pTcc = XS_TccCreate();
-
-	if ( pTcc == NULL ) {
-		return NULL;
-	}
-	if ( pHost != NULL ) {
-		if ( pHost->DevInc != NULL ) {
-			if ( !XS_TccAddHostPaths(pTcc, pHost->DevInc, false) ) {
-				tcc_delete(pTcc);
-				return NULL;
-			}
-		}
-		if ( pHost->DevLib != NULL ) {
-			if ( !XS_TccAddHostPaths(pTcc, pHost->DevLib, true) ) {
-				tcc_delete(pTcc);
-				return NULL;
-			}
-		}
-	}
-	return pTcc;
+	if ( !pTcc ) return NULL;
+	str sDir = xrtPathParent(sDevPath);
+	bool bOk = sDir &&
+		XS_TccAddHostPaths(pTcc, pHost->DevInc, false) &&
+		XS_TccAddHostPaths(pTcc, pHost->DevLib, true) &&
+		tcc_add_include_path(pTcc, sDir) >= 0 &&
+		XS_TccAddSiteDirectory(pTcc, sDir) &&
+		(!XS_VfsActive() || tcc_add_include_path(pTcc, "/xs/site") >= 0);
+	xrtFree(sDir);
+	if ( bOk ) return pTcc;
+	tcc_delete(pTcc);
+	return NULL;
 }
 
 #endif

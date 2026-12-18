@@ -281,61 +281,12 @@ static XS_ScriptRuntime* XS_ScriptCompile(XS_HostInfo* pHost)
 		return NULL;
 	}
 	if ( g_GuardBus ) (void)xrtSha256(pData,iSize,digest);
-	pTcc = XS_TccCreateForHost(pHost);	/* 每个候选先拥有独立编译状态 */
+	pTcc = XS_TccCreateForHost(pHost, sDevPath);	/* 每个候选先拥有独立编译状态 */
 	if ( pTcc == NULL ) {
 		printf("[xs] tcc create failed\n");
 		XS_AppFree(pData, bFromVfs);
 		xrtFree(sDevPath);
 		return NULL;
-	}
-	/* TCC 路径配置属于本次编译，包内源码索引由全部脚本共享。 */
-	if ( XS_VfsActive() ) {
-		static const char* s_XS_SiteRoot = "/xs/site";
-		char aVirtual[1024];
-		char aRel[512];
-		tcc_add_include_path(pTcc, s_XS_SiteRoot);
-		/* dev_inc 目录的虚拟等价：DevInc 已被配置层解析为 appPath
-		 * 绝对路径（分号分隔）——剥前缀取相对部分映射 /xs/site/<相对> */
-		if ( pHost != NULL && pHost->DevInc != NULL ) {
-			const char* sApp = xsAppPath();
-			size_t nApp = sApp != NULL ? strlen(sApp) : 0;
-			const char* p = pHost->DevInc;
-			while ( *p != '\0' ) {
-				const char* q = strchr(p, ';');
-				size_t n = q != NULL ? (size_t)(q - p) : strlen(p);
-				const char* pUse = p;
-				size_t nUse = n;
-
-				if ( nApp > 0 && n > nApp + 1 &&
-				     strncmp(p, sApp, nApp) == 0 &&
-				     (p[nApp] == '/' || p[nApp] == '\\') ) {
-					pUse = p + nApp + 1;
-					nUse = n - nApp - 1;
-				}
-				/* 长度上限以实际写入的 aRel 为准：曾误用 aVirtual 的
-				 * 1024 上限，512~1007 的段会写穿 512 栈缓冲 */
-				if ( nUse > 0 && nUse < sizeof(aRel) ) {
-					size_t j = 0;
-					for ( size_t k = 0; k < nUse; k++ )
-						aRel[j++] = pUse[k] == '\\' ? '/' : pUse[k];
-					aRel[j] = 0;
-					snprintf(aVirtual, sizeof(aVirtual), "%s/%s",
-						s_XS_SiteRoot, aRel);
-					tcc_add_include_path(pTcc, aVirtual);
-				}
-				p = q != NULL ? q + 1 : p + n;
-			}
-		}
-	}
-	/* 脚本目录进包含路径：源码挂载在 VFS 虚路径下，引号包含无法
-	 * 按原始目录解析，需显式提供（脚本分 modules/ 子目录的常规姿势） */
-	{
-		str sIncDir = xrtPathParent(sDevPath);
-
-		if ( sIncDir != NULL && sIncDir[0] != '\0' ) {
-			tcc_add_include_path(pTcc, sIncDir);
-		}
-		xrtFree(sIncDir);
 	}
 	/* 唯一路径避免并行候选互相覆盖源码；add_file 返回后立即卸载。 */
 	snprintf(sVirtual, sizeof(sVirtual), "/xs/script/%p.c", (void*)pTcc);
