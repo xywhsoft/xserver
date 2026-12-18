@@ -683,6 +683,47 @@ class Proxy(unittest.TestCase):
             self.cfg['services'][0]['devfile'] = 'bad.c'
             self.reject('cannot combine proxy')
 
+    def test_tcp_half_close(self):
+        # Backend sends FIN first. The remaining client upload must survive
+        # a brief pause but cannot hold the only upstream slot forever.
+        with socket.socket() as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+            listener.bind(('127.0.0.1', 0))
+            listener.listen()
+            listener.settimeout(3)
+            endpoint = f'tcp://127.0.0.1:{listener.getsockname()[1]}'
+            self.cfg['services'] = [{'name': 'tcp', 'class': 'tcp', 'port': self.front, 'ip': '127.0.0.1',
+                                     'idle_timeout': 600, 'proxy': {'endpoint': endpoint, 'max_connections': 1}}]
+            payload = bytes(range(256)) * 512
+            for resume in [True, False]:
+                with self.running(), connect(self.front) as s, listener.accept()[0] as peer:
+                    peer.settimeout(3)
+                    peer.shutdown(socket.SHUT_WR)
+                    self.assertEqual(s.recv(1), b'')
+                    s.sendall(payload)
+                    s.shutdown(socket.SHUT_WR)
+                    if resume:
+                        time.sleep(.08)
+                        with peer.makefile('rb') as reader:
+                            self.assertTrue(reader.read() == payload)
+                        continue
+                    listener.settimeout(.15)
+                    deadline = time.monotonic() + 2.5
+                    while True:
+                        try:
+                            with connect(self.front) as probe:
+                                probe.sendall(b'x')
+                                with listener.accept()[0] as next_peer:
+                                    next_peer.settimeout(2)
+                                    self.assertEqual(next_peer.recv(1), b'x')
+                                    next_peer.sendall(b'y')
+                                    self.assertEqual(probe.recv(1), b'y')
+                            break
+                        except (ConnectionError, TimeoutError):
+                            if time.monotonic() >= deadline:
+                                self.fail('half-closed relay still owns the upstream slot')
+                            time.sleep(.03)
+
     def test_websocket(self):
         self.full.update(websocket=True)
         with self.running():

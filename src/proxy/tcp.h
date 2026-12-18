@@ -56,7 +56,10 @@ static void XS_PRelayPump(XS_PRelay* p)
 					XS_PRelayStop(p,false);
 			}
 		}
-		if ( p->shut[0] && p->shut[1] ) XS_PRelayStop(p,true);
+		/* FIN only schedules ShutdownWrite after the buffered bytes. Keep
+		 * the client registered for idle/retirement sweeps until both drain. */
+		if ( p->shut[0] && p->shut[1] && !XS_PPending(p->wire[0]) && !XS_PPending(p->wire[1]) )
+			XS_PRelayStop(p,true);
 	} while ( p->again && !p->stopping );
 	p->driving=false;
 	XS_PRelayDrop(p);
@@ -101,7 +104,10 @@ static void XS_PRelayClosed(xnetstream* s,xnetresult rc,const xerror* err,ptr da
 	int i=s==p->wire[1].tcp;
 	p->closed[i]=true;
 	if ( !i ) XS_RegistryRemove(p->record->pRegistry,p->record);
-	XS_PRelayStop(p,rc==XNET_RESULT_OK && p->eof[i] && p->shut[1-i]);
+	/* If a sweep closed one end first, no deadline would remain on
+	 * the other end. Never start an unbounded graceful close there. */
+	if ( !p->stopping )
+		XS_PRelayStop(p,rc==XNET_RESULT_OK && p->eof[i] && p->shut[1-i] && !XS_PPending(p->wire[1-i]));
 	XS_PRelayDrop(p);
 }
 
