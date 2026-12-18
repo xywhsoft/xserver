@@ -25,15 +25,17 @@ class SiteVfsFormatTests(unittest.TestCase):
     def test_format_constants_consistent(self):
         vfs = (ROOT / "src/core/xs_vfs.h").read_text(encoding="utf-8")
         pack = (ROOT / "src/core/xs_pack.h").read_text(encoding="utf-8")
+        self.assertIn('#include "xs_vfs.h"', pack)
         for name in ("XS_VFS_TRAILER_SIZE", "XS_VFS_HEADER_SIZE",
                      "XS_VFS_MAX_ENTRIES"):
             self.assertIn(f"#define {name}", vfs)
-        # 打包器复用运行时常量（include xs_vfs.h 且不自定义同名单 define）
-        self.assertNotIn(f"#define {name}", pack)
-        # 双方魔数一致（各自字面量定义）
-        self.assertIn("XS_VFS_TRAILER_MAGIC", vfs)
-        self.assertIn("XS_PACK_TRAILER_MAGIC", pack)
-        # 24B 尾标 / 64B 头
+            self.assertNotIn(f"#define {name}", pack)
+            self.assertIn(name, pack)
+        for field in ("TRAILER", "HEADER"):
+            magic = f"XS_VFS_{field}_MAGIC"
+            self.assertIn(f"{magic}[8]", vfs)
+            self.assertIn(magic, pack)
+            self.assertNotIn(f"XS_PACK_{field}_MAGIC", pack)
         self.assertIn("XS_VFS_TRAILER_SIZE 24u", vfs)
         self.assertIn("XS_VFS_HEADER_SIZE  64u", vfs)
 
