@@ -15,6 +15,9 @@
 
 #include <stdio.h>
 #include <string.h>
+#ifdef _WIN32
+#include <mstcpip.h>
+#endif
 
 #include "../sdk/xsbase.h"
 #include "../core/config.h"
@@ -82,6 +85,12 @@ typedef struct XS_HttpRecord {
 	struct XS_PTx* proxy;
 	xatomic64		tReadDeadline;	/* worker 写，扫描线程只读 */
 	uint64			iSent, iBlockedSince; /* 只由扫描线程访问 */
+#if defined(_WIN32) && defined(SIO_TCP_INFO)
+	xatomic32		tSendProbe;
+	uint64			iProbeSent;	/* 扫描线程记录所属的 XRT 完成量 */
+	uint64			iWireSent;	/* Worker 独占 TCP 累计值 */
+	uint32			iWireRetrans;
+#endif
 	bool			bQueued, bClosed, bEnd, bPaused, bDriving, bReadAgain;
 	bool			bWriteFailed;	/* 响应开始后任一写失败：禁止复用连接 */
 	/* 静态文件发送状态。TCP 持有文件和偏移；TLS 额外持有一个小的
@@ -1125,6 +1134,85 @@ static xnetstream* XS_HttpTransport(XS_ConnRecord* r)
 	return r->pTcp ? r->pTcp : xrtTlsStreamTransport(r->pTls);
 }
 
+static void XS_HttpDrive(XS_HttpRecord* pRec);
+
+static void XS_HttpDropTurn(XS_HttpRecord* r)
+{
+	if ( r->tReg.pTcp ) xrtNetStreamDestroy(r->tReg.pTcp);
+	else xrtTlsStreamDestroy(r->tReg.pTls);
+	XS_HttpRecordRelease(r);
+}
+
+/* 队列接手连接记录和传输层引用，回调结束后统一用 DropTurn 释放。 */
+static bool XS_HttpPostTurn(XS_HttpRecord* r, xnettaskproc proc)
+{
+	xnetworker* w = xrtNetStreamWorker(XS_HttpTransport(&r->tReg));
+	if ( !w || !XS_HttpRecordRetain(r) ) return false;
+	if ( r->tReg.pTcp ? !xrtNetStreamRef(r->tReg.pTcp) : !xrtTlsStreamRef(r->tReg.pTls) ) {
+		XS_HttpRecordRelease(r);
+		return false;
+	}
+	if ( xrtNetEnginePost(xrtNetWorkerEngine(w), xrtNetWorkerIndex(w), proc, r) ) return true;
+	XS_HttpDropTurn(r);
+	return false;
+}
+
+#if defined(_WIN32) && defined(SIO_TCP_INFO)
+enum {
+	XS_SEND_UNCHECKED, XS_SEND_SAMPLING, XS_SEND_BASELINE,
+	XS_SEND_CHECKING, XS_SEND_PROGRESS, XS_SEND_STALLED
+};
+
+/* IOCP 大块写完成之前，XRT 的 SentBytes 可能不变。只有连续两次扫描
+ * 未见完成量增加，才由 Worker 借用 socket 采样，登记锁内不做系统调用。 */
+static void XS_HttpCheckSend(xnetworker* worker, ptr data)
+{
+	XS_HttpRecord* r = data;
+	bool first = xrtAtomic32Load(&r->tSendProbe, XMEMORY_ACQUIRE) == XS_SEND_SAMPLING;
+	uint32 result = first ? XS_SEND_BASELINE : XS_SEND_STALLED;
+	(void)worker;
+	if ( !r->bClosed ) {
+		xnetsocket socket = xrtNetStreamSocket(XS_HttpTransport(&r->tReg));
+		TCP_INFO_v0 info;
+		DWORD version = 0, size = 0;
+		if ( socket && WSAIoctl((SOCKET)xrtNetSocketNative(socket), SIO_TCP_INFO,
+		     &version, sizeof(version), &info, sizeof(info), &size, NULL, NULL) == 0 &&
+		     size >= sizeof(info) ) {
+			/* 窗口关闭时重复发出的探测字节不能延长发送期限。 */
+			uint32 retrans = (uint32)info.BytesRetrans - r->iWireRetrans;
+			if ( !first && info.BytesOut > r->iWireSent &&
+			     info.BytesOut - r->iWireSent > retrans ) result = XS_SEND_PROGRESS;
+			r->iWireSent = info.BytesOut;
+			r->iWireRetrans = (uint32)info.BytesRetrans;
+		}
+	}
+	xrtAtomic32Store(&r->tSendProbe, result, XMEMORY_RELEASE);
+	XS_HttpDropTurn(r);
+}
+
+static bool XS_HttpSendStalled(XS_HttpRecord* r, uint64 now, bool due)
+{
+	uint32 state = xrtAtomic32Load(&r->tSendProbe, XMEMORY_ACQUIRE);
+	if ( state == XS_SEND_SAMPLING || state == XS_SEND_CHECKING ) return false;
+	/* 期间一旦有写完成，旧样本作废，避免中断下一次发送。 */
+	bool same = state != XS_SEND_UNCHECKED && r->iProbeSent == r->iSent;
+	if ( same ) {
+		if ( state == XS_SEND_STALLED ) return due;
+		if ( state == XS_SEND_PROGRESS ) {
+			r->iBlockedSince = now;
+			xrtAtomic32Store(&r->tSendProbe, XS_SEND_BASELINE, XMEMORY_RELEASE);
+			return false;
+		}
+		if ( !due ) return false;
+	}
+	r->iProbeSent = r->iSent;
+	xrtAtomic32Store(&r->tSendProbe, same ? XS_SEND_CHECKING : XS_SEND_SAMPLING, XMEMORY_RELEASE);
+	if ( XS_HttpPostTurn(r, XS_HttpCheckSend) ) return false;
+	xrtAtomic32Store(&r->tSendProbe, XS_SEND_UNCHECKED, XMEMORY_RELEASE);
+	return due;
+}
+#endif
+
 /* 发送期限只看实际写出字节，收包或继续排队均不能推迟。 */
 static bool XS_HttpExpired(XS_ConnRecord* reg, uint64 now)
 {
@@ -1142,17 +1230,14 @@ static bool XS_HttpExpired(XS_ConnRecord* reg, uint64 now)
 	if ( !r->iBlockedSince || stats.SentBytes != r->iSent ) {
 		r->iSent = stats.SentBytes;
 		r->iBlockedSince = now;
+		return false;
 	}
-	return now - r->iBlockedSince >= r->pRuntime->iSendMs;
-}
-
-static void XS_HttpDrive(XS_HttpRecord* pRec);
-
-static void XS_HttpDropTurn(XS_HttpRecord* r)
-{
-	if ( r->tReg.pTcp ) xrtNetStreamDestroy(r->tReg.pTcp);
-	else xrtTlsStreamDestroy(r->tReg.pTls);
-	XS_HttpRecordRelease(r);
+	bool due = now - r->iBlockedSince >= r->pRuntime->iSendMs;
+#if defined(_WIN32) && defined(SIO_TCP_INFO)
+	return XS_HttpSendStalled(r, now, due);
+#else
+	return due;
+#endif
 }
 
 static void XS_HttpContinue(xnetworker* worker, ptr data)
@@ -1169,22 +1254,12 @@ static void XS_HttpContinue(xnetworker* worker, ptr data)
 	XS_HttpDropTurn(r);
 }
 
-/* 只有长流水线需要投递。与读、关闭回调同一 worker，队列满时原地继续。 */
+/* 长流水线与读、关闭回调共用同一 Worker，队列满时原地继续。 */
 static bool XS_HttpYield(XS_HttpRecord* r)
 {
-	xnetworker* w = xrtNetStreamWorker(XS_HttpTransport(&r->tReg));
-	if ( !w || !XS_HttpRecordRetain(r) ) return false;
-	if ( r->tReg.pTcp ? !xrtNetStreamRef(r->tReg.pTcp) : !xrtTlsStreamRef(r->tReg.pTls) ) {
-		XS_HttpRecordRelease(r);
-		return false;
-	}
-	r->bQueued = xrtNetEnginePost(xrtNetWorkerEngine(w), xrtNetWorkerIndex(w), XS_HttpContinue, r);
-	if ( r->bQueued ) {
-		XS_HttpPause(r);
-		return true;
-	}
-	XS_HttpDropTurn(r);
-	return false;
+	r->bQueued = XS_HttpPostTurn(r, XS_HttpContinue);
+	if ( r->bQueued ) XS_HttpPause(r);
+	return r->bQueued;
 }
 
 #include "../proxy/http.h"
@@ -1398,6 +1473,9 @@ static bool XS_HttpAccept(XS_ListenerSlot* pSlot, xnetstream* pTcp, xtlsstream* 
 	XS_HttpRuntime* pRuntime = runtime;
 	r->pRuntime = pRuntime;
 	xrtAtomic64Init(&r->tReadDeadline, 0);
+#if defined(_WIN32) && defined(SIO_TCP_INFO)
+	xrtAtomic32Init(&r->tSendProbe, XS_SEND_UNCHECKED);
+#endif
 	r->pHost = r->tReg.pHost = pRuntime->pDefaultHost;
 	if ( !XS_StreamBind(&pRuntime->tRegistry, &r->tReg, &g_XS_HttpTlsStreamEvents) ) {
 		XS_HttpRecordRelease(r);

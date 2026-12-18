@@ -19,9 +19,11 @@ REQUEST = b"GET /text HTTP/1.1\r\nHost: localhost\r\n\r\n"
 BODY = b"xs3 http ok"
 
 
-def connect(port, tls=False, slow=False):
+def connect(port, tls=False, slow=False, paced=False):
     sock = socket.socket()
     sock.settimeout(4)
+    if paced:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
     if slow:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)
     sock.connect(("127.0.0.1", port))
@@ -40,7 +42,7 @@ def check_pipeline(sock, count):
     assert data.count(b"200 OK") == count and data.endswith(BODY), data[-100:]
 
 
-def file_pipeline(sock):
+def file_pipeline(sock, paced=False):
     # Wait longer than send_timeout in total, while continuing to receive.
     sock.sendall(b"GET /file.bin HTTP/1.1\r\nHost: localhost\r\n\r\n" + REQUEST * 40)
     with sock.makefile("rb") as reader:
@@ -50,9 +52,14 @@ def file_pipeline(sock):
             size = int(headers["Content-Length"])
             if not i:
                 assert size == 8 << 20
-                for _ in range(64):
-                    assert reader.read(128 << 10) == b"f" * (128 << 10)
-                    time.sleep(.015)
+                # IOCP completes a whole 512 KiB TransmitFile operation at
+                # once. On a small window the reader can make steady progress
+                # for several send deadlines before that completion arrives.
+                block = (32 if paced else 128) << 10
+                for part in range(size // block):
+                    assert reader.read(block) == b"f" * block
+                    if not paced or part < 24:
+                        time.sleep(.08 if paced else .015)
             else:
                 assert reader.read(size) == BODY
     check_pipeline(sock, 1)
@@ -208,6 +215,9 @@ def exercise(port, secure, cfg, config):
             time.sleep(.55)
             check_pipeline(sock, 1)
             file_pipeline(sock)
+        if os.name == "nt" and not tls:
+            with connect(target, paced=True) as sock:
+                file_pipeline(sock, paced=True)
         with connect(port) as held, connect(target, tls, slow=True) as stuck:
             check_pipeline(held, 1)
             stuck.sendall(b"GET /big.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")
