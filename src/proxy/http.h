@@ -26,7 +26,7 @@ struct XS_PTx {
 	XS_PLink* link;
 	XS_PBackend* peer;
 	unsigned next, attempts;
-	bool wrote, reused, downstreamError;
+	bool wrote, reused, downstreamError, draining;
 	XS_PWaitKind waitFor;
 	int status;
 	uint64 created, acquired, first, uploaded, downloaded;
@@ -426,20 +426,23 @@ static void XS_PTick(XS_PWatch* w, uint64 now)
 {
 	XS_PTx* t=(XS_PTx*)w;
 	XS_PGroup* g=w->lane->group;
-	if ( now==UINT64_MAX ) t->error=503;
-	else if ( !t->link ) {
+	if ( now==UINT64_MAX ) {
+		t->error=503;
+		if ( t->draining ) t->downstreamError=true;
+	} else if ( !t->link && !t->draining ) {
 		/* Only the head can acquire capacity. Expire other entries in O(1). */
 		if ( t->waitPrev && w->lane->waitHead!=t && now-t->start<g->waitMs ) return;
 		if ( w->lane->waitHead==t && now>=t->start+XS_PROXY_TICK_MS ) XS_PJoinReady(w->lane);
-	} else if ( !t->link->connected ) {
+	} else if ( t->link && !t->link->connected ) {
 		if ( now-t->start>=g->connectMs ) t->error=504;
 		else return;
 	} else {
 		if ( XS_PWriteStalled(XS_PClient(t->client),&t->queuedDown,&t->lastWrite,now,g->writeMs) ) {
 			t->downstreamError=true;
 			t->error=504;
-		}
-		else if ( t->tunnel && XS_PWriteStalled(t->link->wire,&t->queuedUp,&t->lastUpload,now,g->writeMs) )
+		} else if ( t->draining ) {
+			if ( t->queuedDown ) return;
+		} else if ( t->tunnel && XS_PWriteStalled(t->link->wire,&t->queuedUp,&t->lastUpload,now,g->writeMs) )
 			t->error=504;
 		else if ( !t->sent && !t->received && now-t->lastUpload>=g->writeMs ) t->error=504;
 		else if ( t->sent && !t->received && now-t->lastUpload>=g->headerMs ) t->error=504;
@@ -532,6 +535,7 @@ static int XS_PStep(XS_PTx* t)
 	XS_HttpRecord* r=t->client;
 	XS_PLink* p=t->link;
 	XS_PWire down=XS_PClient(r);
+	if ( t->draining ) return XS_PPending(down) ? 0 : 2;
 	if ( p && p->closed ) return 502;
 	if ( !p || !p->connected ) {
 		if ( t->requestDone && !XS_PWatchClient(r) ) return 400;
@@ -594,7 +598,15 @@ static int XS_PStep(XS_PTx* t)
 		     !XS_PPending(p->wire) && !XS_PPending(down) ) return 2;
 		return 0;
 	}
-	if ( t->responseDone ) return 2;
+	if ( t->responseDone ) {
+		if ( !XS_PPending(down) ) return 2;
+		/* Keep the downstream deadline until Drain, without tying up a
+		 * backend connection or body credit behind the final write. */
+		t->draining=true;
+		XS_PReturn(t,!t->closeBackend);
+		XS_HttpReleaseBody(r);
+		return 0;
+	}
 	if ( p->paused ) {
 		p->paused=false;
 		t->lastRead=XS_IdleNow();
@@ -676,7 +688,7 @@ static void XS_PDrive(XS_PTx* t)
 	do {
 		t->again=false;
 		if ( !held || r->bClosed ) break;
-		if ( !t->link && !t->error ) t->error=XS_PAcquire(t,XS_IdleNow());
+		if ( !t->link && !t->draining && !t->error ) t->error=XS_PAcquire(t,XS_IdleNow());
 		rc=t->error ? 0 : XS_PStep(t);
 		if ( rc>2 ) t->error=rc;
 		if ( t->error ) {

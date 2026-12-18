@@ -42,7 +42,7 @@ static void XS_PReport(XS_PTx* t)
 	if ( t->error ) ++l->failures;
 	if ( t->client->bClosed ) ++l->cancelled;
 	int code=t->error?t->error:(t->client->bClosed?499:t->status);
-	const char* phase=t->client->bClosed?"cancel":!t->error?"complete":
+	const char* phase=t->client->bClosed?"cancel":!t->error?"complete":t->draining?"drain":
 		t->waitFor==XS_P_WAIT_DNS?"dns":t->waitFor==XS_P_WAIT_SLOT?"queue":!t->link || !t->link->connected?"connect":
 		t->tunnel?"websocket":!t->sent?"upload":!t->received?"header":"body";
 	typedef unsigned long long Count;

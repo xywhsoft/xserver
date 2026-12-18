@@ -763,13 +763,21 @@ class Proxy(unittest.TestCase):
             self.assertEqual(json.loads(self.get('/api/a?x=2', host='www.test')[1])[0], '/a?x=2')
 
     def test_stalled_downstream(self):
+        self.check_stalled_downstream(16 << 20, b'status=504 phase=body')
+
+    def test_stalled_tail(self):
+        # With a small receive window on Windows the final block can still be
+        # queued when the backend finishes. Other kernels may absorb it all.
+        self.check_stalled_downstream(128 << 10, b'[xs] proxy ', close=True)
+
+    def check_stalled_downstream(self, size, marker, close=False):
         class LargeReply(Backend):
             def do_GET(self):
                 if self.path != '/huge':
                     return super().do_GET()
-                self.wfile.write(b'HTTP/1.1 200 OK\r\nContent-Length: 16777216\r\n\r\n')
+                self.wfile.write(b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n' % size)
                 block = b'y' * 65536
-                for _ in range(256):
+                for _ in range(size // len(block)):
                     self.wfile.write(block)
 
         self.back.RequestHandlerClass = LargeReply
@@ -780,9 +788,10 @@ class Proxy(unittest.TestCase):
             s.settimeout(3)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
             s.connect(('127.0.0.1', self.front))
-            s.sendall(b'GET /huge HTTP/1.1\r\nHost: api.test\r\n\r\n')
+            header = b'Connection: close\r\n' if close else b''
+            s.sendall(b'GET /huge HTTP/1.1\r\nHost: api.test\r\n' + header + b'\r\n')
             self.assertEqual(s.recv(1), b'H')
-            self.wait_log(b'status=504 phase=body')
+            self.wait_log(marker)
             # Keep the slow socket open. The close callback must return the only slot.
             deadline = time.monotonic() + 1
             while True:
