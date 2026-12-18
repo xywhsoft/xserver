@@ -700,6 +700,24 @@ class Proxy(unittest.TestCase):
                             self.assertEqual(h['Sec-WebSocket-Protocol'], 'demo')
                             self.assertEqual(f.read(8), b'\x81\x02hi\x81\x02ok')
 
+    @contextlib.contextmanager
+    def stalled_upload(self, s, blocks):
+        def upload():
+            with contextlib.suppress(OSError):
+                for block in blocks:
+                    s.sendall(block)
+
+        sender = threading.Thread(target=upload, daemon=True)
+        sender.start()
+        try:
+            yield
+        finally:
+            self.back.release.set()
+            with contextlib.suppress(OSError):
+                s.shutdown(socket.SHUT_RDWR)
+            sender.join(2)
+        self.assertFalse(sender.is_alive())
+
     def test_websocket_write_timeout(self):
         class Heartbeat(Backend):
             disable_nagle_algorithm = True
@@ -727,23 +745,11 @@ class Proxy(unittest.TestCase):
             # No pending writes yet. One-way traffic should outlive the write deadline.
             self.assertEqual(f.read(30), b'\x81\x01x' * 10)
 
-            def upload():
-                with contextlib.suppress(OSError):
-                    for i in range(1024):
-                        s.sendall(b'\x82\xfe\x40\x00' + i.to_bytes(4, 'big') + b'x' * 16384)
-
-            sender = threading.Thread(target=upload, daemon=True)
-            sender.start()
-            try:
+            frames = (b'\x82\xfe\x40\x00' + i.to_bytes(4, 'big') + b'x' * 16384 for i in range(1024))
+            with self.stalled_upload(s, frames):
                 self.assertEqual(f.read(9), b'\x81\x01x' * 3)
                 self.wait_log(b'status=504 phase=websocket')
                 self.assertEqual(self.get('/ok')[0].status, 200)
-            finally:
-                self.back.release.set()
-                with contextlib.suppress(OSError):
-                    s.shutdown(socket.SHUT_RDWR)
-                sender.join(2)
-            self.assertFalse(sender.is_alive())
 
     def test_rewrite(self):
         self.route.update(strip_prefix=True, rewrite_location=True, cookie_path=True,
@@ -806,6 +812,80 @@ class Proxy(unittest.TestCase):
                 s.sendall(b'POST /post HTTP/1.1\r\nHost: api.test\r\nExpect: 100-continue\r\n'
                           b'Content-Length: 3000001\r\n\r\n')
                 self.assertIn(b'413', s.recv(100))
+
+    def test_upload_resume(self):
+        def send_blocks(s, data):
+            for offset in range(0, len(data), 32768):
+                s.sendall(data[offset:offset + 32768])
+
+        class PauseUpload(Backend):
+            def do_POST(self):
+                if self.rfile.peek(1):
+                    self.server.entered.set()
+                    self.server.release.wait(3)
+                super().do_POST()
+
+        self.back.RequestHandlerClass = PauseUpload
+        self.back.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+        payload = bytes(range(256)) * 32768
+        self.full.update(stream_request=True, body_limit=len(payload))
+        self.cfg['engine'].update(http_body_limit=16384)
+        self.group.update(write_idle_timeout=3000)
+        with self.running(), concurrent.futures.ThreadPoolExecutor(1) as pool:
+            for chunked in [False, True]:
+                self.back.entered.clear()
+                self.back.release.clear()
+                with connect(self.front) as s, s.makefile('rb') as f:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+                    framing = b'Transfer-Encoding: chunked' if chunked else b'Content-Length: %d' % len(payload)
+                    s.sendall(b'POST /post HTTP/1.1\r\nHost: api.test\r\n' + framing + b'\r\n\r\n')
+                    prefix = b'400\r\n' + payload[:1024] + b'\r\n' if chunked else payload[:1024]
+                    s.sendall(prefix)
+                    self.assertTrue(self.back.entered.wait(2), 'first bytes were buffered')
+                    rest = payload[1024:]
+                    if chunked:
+                        rest = b'%x\r\n' % len(rest) + rest + b'\r\n0\r\n\r\n'
+                    # A second request in the same write must survive upload backpressure.
+                    sent = pool.submit(send_blocks, s, rest + b'GET /empty HTTP/1.1\r\nHost: api.test\r\n\r\n')
+                    try:
+                        with self.assertRaises(concurrent.futures.TimeoutError):
+                            sent.result(timeout=.15)
+                    finally:
+                        self.back.release.set()
+                    sent.result(timeout=4)
+                    self.assertIn(b'200 OK', f.readline())
+                    headers = http.client.parse_headers(f)
+                    self.assertEqual(int(headers['Content-Length']), len(payload))
+                    self.assertTrue(f.read(len(payload)) == payload, 'upload data changed')
+                    self.assertIn(b'204 No Content', f.readline())
+
+    def test_upload_timeout(self):
+        class StopReading(Backend):
+            def do_POST(self):
+                if self.path != '/stall':
+                    return super().do_POST()
+                self.close_connection = True
+                self.server.entered.set()
+                self.server.release.wait(4)
+
+        self.cfg['engine'].update(http_body_limit=16384)
+        self.back.RequestHandlerClass = StopReading
+        self.back.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+        self.group.update(max_connections=1, max_waiting=0, write_idle_timeout=250,
+                          response_header_timeout=5000, access_log=True)
+        self.full.update(stream_request=True, body_limit=16 << 20)
+        with self.running(), connect(self.front) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+            s.sendall(b'POST /stall HTTP/1.1\r\nHost: api.test\r\nContent-Length: 16777216\r\n\r\n')
+            self.assertTrue(self.back.entered.wait(2))
+
+            with self.stalled_upload(s, (b'x' * 32768 for _ in range(512))):
+                self.wait_log(b'status=504 phase=upload')
+                # The first request consumed the only stream window and upstream slot.
+                payload = bytes(range(256)) * 64
+                response, body = self.get('/post', method='POST', body=payload)
+                self.assertEqual(response.status, 200)
+                self.assertEqual(body, payload)
 
     def test_events(self):
         with self.running():
