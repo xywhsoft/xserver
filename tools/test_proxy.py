@@ -1010,6 +1010,19 @@ class Proxy(unittest.TestCase):
             else:
                 self.fail((self.root/'xs.log').read_text(errors='replace'))
 
+    def test_reload_compile_diagnostic(self):
+        from test_guard import SCRIPT
+        self.s['host_default'].update(devfile='app.c', devlang='c')
+        entry = self.root/'app.c'
+        entry.write_text(SCRIPT, encoding='utf8')
+        with self.running():
+            entry.write_text('#error xs_reload_diagnostic\n', encoding='utf8')
+            self.assertEqual(self.get('/reload', host='www.test')[1], b'ready')
+            # The diagnostic must be visible while the original service is still running.
+            self.wait_log(b'xs_reload_diagnostic')
+            self.wait_log(b'script compile failed')
+            self.assertEqual(self.get('/chunks')[1], b'abcde')
+
     def test_reload_rollback(self):
         from test_guard import SCRIPT
         self.s['host_default'].update(devfile='app.c', devlang='c')

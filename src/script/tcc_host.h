@@ -32,6 +32,8 @@ static void XS_TccErrorProc(void* pOpaque, const char* sMsg)
 {
 	(void)pOpaque;
 	fprintf(stderr, "[tcc] %s\n", sMsg);
+	/* Keep compile errors visible even when a failed reload leaves xs running. */
+	fflush(stderr);
 }
 
 /* —— xrt 全量符号（tools/gen_xrt_symbols.py 生成）—— */
