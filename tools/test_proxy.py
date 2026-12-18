@@ -266,6 +266,39 @@ class Proxy(unittest.TestCase):
                             self.assertEqual(res.status, 200)
                             self.assertEqual(json.loads(body)[2]['Host'], host)
 
+    def test_queue_reuse(self):
+        self.cfg['engine']['workers'] = 1
+        self.group.update(max_connections=1, max_waiting=8, queue_timeout=2000)
+        received = []
+
+        class RecordingBackend(Backend):
+            def do_GET(self):
+                received.append(self.path)
+                super().do_GET()
+
+        self.back.RequestHandlerClass = RecordingBackend
+        with self.running():
+            first = self.client()
+            first.request('GET', '/wait', headers={'Host': 'api.test'})
+            self.assertTrue(self.back.entered.wait(1))
+            queued = []
+            for i in range(self.group['max_waiting']):
+                c = self.client()
+                c.request('GET', f'/item/{i}', headers={'Host': 'api.test'})
+                queued.append(c)
+                # Confirm the worker has also handled a subsequent local request.
+                self.assertEqual(self.get('/local.txt', host='www.test')[1], b'local')
+            self.assertEqual(self.get('/excess')[0].status, 503)
+            self.back.release.set()
+            ports = set()
+            for c in [first, *queued]:
+                res = c.getresponse()
+                self.assertEqual(res.status, 200)
+                ports.add(json.loads(res.read())[1])
+            self.assertEqual(received, ['/wait'] + [f'/item/{i}' for i in range(len(queued))])
+            self.assertEqual(len(ports), 1)
+            self.assertEqual(self.get('/ok')[0].status, 200)
+
     def test_timeouts(self):
         self.group.update(max_connections=1, max_waiting=1, queue_timeout=100,
                           response_header_timeout=650)

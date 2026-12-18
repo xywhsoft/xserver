@@ -4,6 +4,7 @@
 #include "http_fields.h"
 #include "dns.h"
 
+typedef enum { XS_P_WAIT_NONE, XS_P_WAIT_DNS, XS_P_WAIT_SLOT } XS_PWaitKind;
 typedef struct XS_PTx XS_PTx;
 typedef struct XS_PLink {
 	XS_PWatch watch;
@@ -21,10 +22,12 @@ typedef struct XS_PLink {
 struct XS_PTx {
 	XS_PWatch watch;
 	XS_HttpRecord* client;
+	XS_PTx *waitNext, **waitPrev;
 	XS_PLink* link;
 	XS_PBackend* peer;
 	unsigned next, attempts;
-	bool wrote, resolving, reused, downstreamError;
+	bool wrote, reused, downstreamError;
+	XS_PWaitKind waitFor;
 	int status;
 	uint64 created, acquired, first, uploaded, downloaded;
 	XS_POutput request, response;
@@ -41,6 +44,66 @@ struct XS_PTx {
 #include "stats.h"
 
 static void XS_PDrive(XS_PTx* t);
+
+/* Post the lane, never a transaction pointer. A waiting client can disappear
+ * or time out before the worker runs the task. The clock remains a fallback. */
+static void XS_PWakeHead(xnetworker* worker, ptr data)
+{
+	(void)worker;
+	XS_PLane* l=data;
+	if ( l->waitHead ) XS_PDrive(l->waitHead);
+	XS_GenerationRelease(l->group->gen);
+}
+
+static void XS_PWake(XS_PLane* l)
+{
+	if ( !l->waitHead || xrtNetPostPending(&l->wake) ) return;
+	XS_ServerGeneration* gen=l->group->gen;
+	if ( !XS_GenerationRetain(gen) ) return;
+	if ( !xrtNetPost(xrtNetEngineWorker(gen->pServer->Engine,l->index),&l->wake,XS_PWakeHead,l) )
+		XS_GenerationRelease(gen);
+}
+
+static void XS_PUnqueue(XS_PTx* t)
+{
+	if ( !t->waitPrev ) return;
+	XS_PLane* l=t->watch.lane;
+	bool first=l->waitHead==t;
+	*t->waitPrev=t->waitNext;
+	if ( t->waitNext ) t->waitNext->waitPrev=t->waitPrev;
+	else l->waitTail=t->waitPrev;
+	t->waitPrev=NULL;
+	t->waitNext=NULL;
+	if ( first ) XS_PWake(l);
+}
+
+/* DNS and capacity share the admission budget. Only resolved requests
+ * enter the worker's FIFO, so a slow lookup cannot block other peers. */
+static int XS_PWait(XS_PTx* t, XS_PWaitKind kind, uint64 now)
+{
+	XS_PLane* l=t->watch.lane;
+	XS_PGroup* g=l->group;
+	if ( t->waiting && t->waitFor==kind ) return 0;
+	t->waitFor=kind;
+	if ( !t->waiting && !XS_PAdmit(&g->quota->waiting,g->maxWait) ) return 503;
+	t->waiting=true;
+	t->start=now;
+	if ( kind==XS_P_WAIT_DNS ) XS_PUnqueue(t);
+	else {
+		t->waitPrev=l->waitTail;
+		*l->waitTail=t;
+		l->waitTail=&t->waitNext;
+	}
+	return 0;
+}
+
+static void XS_PLeaveWait(XS_PTx* t)
+{
+	if ( !t->waiting ) return;
+	XS_PUnqueue(t);
+	xrtAtomic32FetchSub(&t->watch.lane->group->quota->waiting,1,XMEMORY_RELEASE);
+	t->waiting=false;
+}
 
 static XS_PWire XS_PClient(XS_HttpRecord* r)
 {
@@ -70,7 +133,7 @@ static void XS_PIdle(XS_PWatch* w, uint64 now)
 	XS_PLink* p=(XS_PLink*)w;
 	if ( now>=p->expires || XS_GenerationIsRetired(p->group->gen) ||
 	     p->trim!=xrtAtomic32Load(&p->group->quota->trim,XMEMORY_RELAXED) ||
-	     xrtAtomic32Load(&p->group->quota->waiting,XMEMORY_RELAXED) ) {
+	     (!w->lane->waitHead && xrtAtomic32Load(&p->group->quota->waiting,XMEMORY_RELAXED)) ) {
 		XS_PUncache(p);
 		XS_PAbort(p->wire);
 	}
@@ -97,6 +160,7 @@ static void XS_PReturn(XS_PTx* t, bool reuse)
 			if ( l->idle ) l->idle->prev=&p->next;
 			l->idle=p;
 			++l->cached;
+			XS_PWake(l);
 			if ( p->paused && p->wire.tcp ) {
 				p->paused=false;
 				if ( !xrtNetStreamResume(p->wire.tcp) ) XS_PAbort(p->wire);
@@ -130,6 +194,7 @@ static void XS_PClosed(XS_PLink* p)
 	p->closed=true;
 	XS_PUncache(p);
 	XS_PRelease(p->group);
+	XS_PWake(p->watch.lane);
 	if ( p->tx ) XS_PDrive(p->tx);
 	XS_PLinkRelease(p);
 }
@@ -200,6 +265,14 @@ static int XS_PAcquire(XS_PTx* t, uint64 now)
 {
 	XS_PLane* l=t->watch.lane;
 	XS_PGroup* g=l->group;
+	if ( t->waiting ) {
+		if ( t->waitFor==XS_P_WAIT_DNS ) {
+			if ( now-t->start>=g->connectMs ) return 504;
+		} else {
+			if ( now-t->start>=g->waitMs ) return 503;
+			if ( l->waitHead!=t ) return 0;
+		}
+	}
 	if ( !t->peer ) {
 		for ( unsigned i=0;i<g->count;++i ) {
 			XS_PBackend* e=&g->peers[t->next++%g->count];
@@ -213,32 +286,24 @@ static int XS_PAcquire(XS_PTx* t, uint64 now)
 	xnetaddr target;
 	int dns=XS_PAddress(g,t->peer,now,&target);
 	if ( dns<0 ) return 502;
-	t->resolving=!dns;
-	if ( !dns ) {
-		if ( !t->waiting && !XS_PAdmit(&g->quota->waiting,g->maxWait) ) return 503;
-		t->waiting=true;
-		return 0;
-	}
+	if ( !dns ) return XS_PWait(t,XS_P_WAIT_DNS,now);
+	if ( l->waitHead && l->waitHead!=t ) return XS_PWait(t,XS_P_WAIT_SLOT,now);
 	XS_PLink* p=l->idle;
 	while ( p && (p->site!=t->client->iSite || p->peer!=t->peer || !xrtNetAddrEqual(&p->address,&target)) ) p=p->next;
 	if ( p ) { t->reused=true; XS_PUncache(p); }
 	else {
 		bool reserved=XS_PReserve(g);
-		if ( !reserved && !g->maxWait ) {
-			/* Other workers trim on their own clocks. Keep charging the socket
-			 * until its real Close, including when abort is asynchronous. */
-			xrtAtomic32FetchAdd(&g->quota->trim,1,XMEMORY_RELAXED);
+		if ( !reserved ) {
+			if ( !g->maxWait ) xrtAtomic32FetchAdd(&g->quota->trim,1,XMEMORY_RELAXED);
+			/* No idle entry matched this site, peer and address. The close
+			 * callback returns the credit, possibly after this turn. */
 			if ( l->idle ) {
 				XS_PLink* stale=l->idle;
 				XS_PUncache(stale);
 				XS_PAbort(stale->wire);
 				reserved=XS_PReserve(g);
 			}
-		}
-		if ( !reserved ) {
-			if ( !t->waiting && !XS_PAdmit(&g->quota->waiting,g->maxWait) ) return 503;
-			t->waiting=true;
-			return 0;
+			if ( !reserved ) return XS_PWait(t,XS_P_WAIT_SLOT,now);
 		}
 		p=xrtCalloc(1,sizeof(*p));
 		if ( !p || !XS_GenerationRetain(g->gen) ) {
@@ -246,6 +311,7 @@ static int XS_PAcquire(XS_PTx* t, uint64 now)
 			XS_PRelease(g);
 			return 503;
 		}
+		p->watch.lane=l;
 		p->group=g;
 		p->peer=t->peer;
 		p->address=target;
@@ -258,10 +324,8 @@ static int XS_PAcquire(XS_PTx* t, uint64 now)
 			return 502;
 		}
 	}
-	if ( t->waiting ) {
-		xrtAtomic32FetchSub(&g->quota->waiting,1,XMEMORY_RELEASE);
-		t->waiting=false;
-	}
+	XS_PLeaveWait(t);
+	t->waitFor=XS_P_WAIT_NONE;
 	if ( !t->acquired ) t->acquired=now;
 	++p->refs;
 	p->tx=t;
@@ -276,9 +340,8 @@ static void XS_PTick(XS_PWatch* w, uint64 now)
 	XS_PGroup* g=w->lane->group;
 	if ( now==UINT64_MAX ) t->error=503;
 	else if ( !t->link ) {
-		if ( t->resolving ) {
-			if ( now-t->start>=g->connectMs ) t->error=504;
-		} else if ( now-t->start>=g->waitMs ) t->error=503;
+		/* Only the head can acquire capacity. Expire other entries in O(1). */
+		if ( t->waitPrev && w->lane->waitHead!=t && now-t->start<g->waitMs ) return;
 	} else if ( !t->link->connected ) {
 		if ( now-t->start>=g->connectMs ) t->error=504;
 		else return;
@@ -482,7 +545,7 @@ static void XS_PFinish(XS_PTx* t)
 	bool close=t->closeClient || t->error || r->bEnd || XS_GenerationIsRetired(g->gen);
 	r->proxy=NULL;
 	XS_PUnwatch(&t->watch);
-	if ( t->waiting ) xrtAtomic32FetchSub(&g->quota->waiting,1,XMEMORY_RELEASE);
+	XS_PLeaveWait(t);
 	XS_PReport(t);
 	XS_PReturn(t,!r->bClosed && !t->error && !t->closeBackend && t->responseDone);
 	XS_HttpReleaseBody(r);

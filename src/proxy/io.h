@@ -15,6 +15,8 @@ struct XS_PLane {
 	XS_PGroup* group;
 	XS_PWatch *head, *cursor;
 	struct XS_PLink* idle;
+	struct XS_PTx *waitHead, **waitTail;
+	xnetpost wake;
 	unsigned index, cached, active;
 	uint64 finished, cancelled, failures, reused, retries;
 	uint64 waitHistogram[18];
@@ -29,6 +31,8 @@ static bool XS_PLanes(XS_PGroup* g)
 	for ( unsigned i=0;i<n;++i ) {
 		g->lanes[i].index=i;
 		g->lanes[i].group=g;
+		g->lanes[i].waitTail=&g->lanes[i].waitHead;
+		if ( !xrtNetPostInit(&g->lanes[i].wake) ) return false;
 	}
 	return true;
 }
