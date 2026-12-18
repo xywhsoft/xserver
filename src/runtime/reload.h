@@ -66,7 +66,6 @@ typedef struct XS_ReloadCoordinator {
 	XS_App*			pApp;
 	char*			sConfigPath;
 	XS_ReloadIntent*	pPendingHead;
-	XS_ReloadIntent*	pPendingTail;
 	XS_ReloadIntent*	pActive;
 	uint32			iPendingCount;
 	XS_ReloadId		iNextId;
@@ -298,16 +297,6 @@ static bool XS_ReloadIntentDominates(
 	return false;
 }
 
-static void XS_ReloadPendingTailRefreshLocked(void)
-{
-	XS_ReloadIntent* pIntent;
-
-	g_XS_Reload.pPendingTail = NULL;
-	for ( pIntent = g_XS_Reload.pPendingHead; pIntent != NULL; pIntent = pIntent->pNext ) {
-		g_XS_Reload.pPendingTail = pIntent;
-	}
-}
-
 static XS_ReloadId XS_ReloadSubmit(
 	XS_ReloadKind iKind,
 	const char* sServerName,
@@ -318,7 +307,6 @@ static XS_ReloadId XS_ReloadSubmit(
 	XS_ReloadIntent** ppLink;
 	XS_ReloadResult* pSlot;
 	XS_ReloadId iId;
-	bool bReplacesPending = false;
 
 	if ( g_XS_Reload.pLock == NULL ||
 	     (iKind != XS_RELOAD_KIND_ALL && sServerName == NULL) ||
@@ -340,14 +328,12 @@ static XS_ReloadId XS_ReloadSubmit(
 		XS_ReloadIntentFree(pIntent);
 		return 0;
 	}
-	for ( XS_ReloadIntent* pOld = g_XS_Reload.pPendingHead;
-	      pOld != NULL; pOld = pOld->pNext ) {
-		if ( XS_ReloadIntentDominates(pIntent, pOld) ) {
-			bReplacesPending = true;
-			break;
-		}
-	}
-	if ( g_XS_Reload.iPendingCount >= XS_RELOAD_PENDING_LIMIT && !bReplacesPending ) {
+	/* 先找首个可覆盖项或队尾。满队列只接受能释放槽位的请求，
+	 * 结果票据预留成功前不要改动旧队列。 */
+	ppLink = &g_XS_Reload.pPendingHead;
+	while ( *ppLink && !XS_ReloadIntentDominates(pIntent, *ppLink) )
+		ppLink = &(*ppLink)->pNext;
+	if ( !*ppLink && g_XS_Reload.iPendingCount >= XS_RELOAD_PENDING_LIMIT ) {
 		xrtMutexUnlock(g_XS_Reload.pLock);
 		XS_ReloadIntentFree(pIntent);
 		return 0;
@@ -373,7 +359,7 @@ static XS_ReloadId XS_ReloadSubmit(
 	snprintf(pSlot->Message, sizeof(pSlot->Message), "accepted");
 
 	/* 新意图覆盖所有尚未执行且被其作用域包含的旧意图。 */
-	for ( ppLink = &g_XS_Reload.pPendingHead; *ppLink != NULL; ) {
+	while ( *ppLink != NULL ) {
 		XS_ReloadIntent* pOld = *ppLink;
 
 		if ( XS_ReloadIntentDominates(pIntent, pOld) ) {
@@ -387,18 +373,12 @@ static XS_ReloadId XS_ReloadSubmit(
 			ppLink = &pOld->pNext;
 		}
 	}
-	XS_ReloadPendingTailRefreshLocked();
 	if ( g_XS_Reload.pActive != NULL && !g_XS_Reload.pActive->bCommitted &&
 	     !g_XS_Reload.pActive->bStaging &&
 	     XS_ReloadIntentDominates(pIntent, g_XS_Reload.pActive) ) {
 		g_XS_Reload.pActive->bSuperseded = true;
 	}
-	if ( g_XS_Reload.pPendingTail != NULL ) {
-		g_XS_Reload.pPendingTail->pNext = pIntent;
-	} else {
-		g_XS_Reload.pPendingHead = pIntent;
-	}
-	g_XS_Reload.pPendingTail = pIntent;
+	*ppLink = pIntent;
 	g_XS_Reload.iPendingCount++;
 	(void)xrtCondSignal(g_XS_Reload.pCond);
 	xrtMutexUnlock(g_XS_Reload.pLock);
@@ -481,7 +461,6 @@ static int32 XS_ReloadThreadProc(ptr pData)
 		g_XS_Reload.pPendingHead = pIntent->pNext;
 		pIntent->pNext = NULL;
 		g_XS_Reload.iPendingCount--;
-		XS_ReloadPendingTailRefreshLocked();
 		g_XS_Reload.pActive = pIntent;
 		XS_ReloadResultUpdateLocked(pIntent, XS_RELOAD_PREPARING, "preparing immutable snapshot");
 		xrtMutexUnlock(g_XS_Reload.pLock);
@@ -562,7 +541,6 @@ static void XS_ReloadQuiesce(void)
 	}
 	pPending = g_XS_Reload.pPendingHead;
 	g_XS_Reload.pPendingHead = NULL;
-	g_XS_Reload.pPendingTail = NULL;
 	g_XS_Reload.iPendingCount = 0;
 	for ( XS_ReloadIntent* pIt = pPending; pIt != NULL; pIt = pIt->pNext ) {
 		XS_ReloadResultUpdateLocked(pIt, XS_RELOAD_CANCELLED, "cancelled by shutdown");

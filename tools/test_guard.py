@@ -248,6 +248,46 @@ def relative_config(s):
         assert len(set(s.pids())) == 2, s.log()
 
 
+def reload_queue(s):
+    # ServiceInit runs on the reload controller. Its first invocation lets us
+    # fill the queue deterministically without racing a consumer or sleeping.
+    s.guard['enabled'] = False
+    code = SCRIPT + r'''
+void ServiceInit(XS_HostInfo* h) {
+    XS_ReloadId ids[64];
+    XS_ReloadResult result;
+    char name[32];
+    if (!xsReloadQuery(1, &result) || result.State != XS_RELOAD_PREPARING) return;
+    for (unsigned i=0; i<64; ++i) {
+        snprintf(name, sizeof(name), "pending-%u", i);
+        if (!(ids[i] = xsReloadServerSubmit(name))) return;
+    }
+    if (xsReloadServerSubmit("overflow")) return;
+    unsigned positions[] = {63, 0, 32, 32};
+    for (unsigned j=0; j<4; ++j) {
+        unsigned i = positions[j];
+        XS_ReloadId old = ids[i];
+        snprintf(name, sizeof(name), "pending-%u", i);
+        if (!(ids[i] = xsReloadServerSubmit(name))) return;
+        if (!xsReloadQuery(old, &result) || result.State != XS_RELOAD_SUPERSEDED) return;
+        if (xsReloadServerSubmit("overflow")) return;
+    }
+    if (!xsReloadAllSubmit()) return;
+    for (unsigned i=0; i<64; ++i)
+        if (!xsReloadQuery(ids[i], &result) || result.State != XS_RELOAD_SUPERSEDED) return;
+    printf("pending queue verified\n");
+}
+'''
+    with s.running(ready=False):
+        s.wait('[xs] running')
+        (s.site / 'app.c').write_text(code, encoding='utf8')
+        assert get(s.port, '/reload') == (200, b'ready')
+        s.wait('pending queue verified', timeout=5)
+        s.wait('[xs] reload all: revision ', count=2, timeout=5)
+        assert get(s.port) == (200, b'ready')
+    assert s.proc.returncode == 0 and s.log().count('pending queue verified') == 1, s.log()
+
+
 def reload_checks(s):
     with s.running():
         s.wait('probe ok service=http')
@@ -802,7 +842,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--exe', type=Path, required=True)
     args = parser.parse_args()
-    cases = [config_checks, lifecycle, stalled, partial, service_checks, reload_checks, relative_config,
+    cases = [config_checks, lifecycle, stalled, partial, service_checks, reload_checks, reload_queue, relative_config,
              protocols, packed, startup_failure, progress, parent_death, startup_timeout,
              retention, chunked, informational, tls_probe, worker_policy, worker_progress, stop_backoff, disabled, timer_owner, shutdown_order, init_timers,
              timer_unlink, timer_cancel_pressure, timer_cancel_cross_worker, timer_retirement_pressure,
