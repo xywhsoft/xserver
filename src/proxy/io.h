@@ -16,11 +16,12 @@ struct XS_PLane {
 	XS_PWatch *head, *cursor;
 	struct XS_PLink* idle;
 	struct XS_PTx *waitHead, **waitTail;
+	struct XS_PLane *readyNext, *readyPrev;
 	xnetpost wake;
-	unsigned index, cached, active;
+	unsigned index, cached, active, opened;
 	uint64 finished, cancelled, failures, reused, retries;
 	uint64 waitHistogram[18];
-	bool armed;
+	bool armed, registered;
 };
 
 static bool XS_PLanes(XS_PGroup* g)
@@ -51,7 +52,7 @@ static void XS_PClock(xnetworker*,uint64,xnetresult,ptr);
 static bool XS_PArm(XS_PLane* l)
 {
 	XS_ServerGeneration* gen=l->group->gen;
-	return xrtNetEngineAfter(gen->pServer->Engine,l->index,25,XS_PClock,l)!=0;
+	return xrtNetEngineAfter(gen->pServer->Engine,l->index,XS_PROXY_TICK_MS,XS_PClock,l)!=0;
 }
 
 static void XS_PClock(xnetworker* worker,uint64 id,xnetresult rc,ptr data)

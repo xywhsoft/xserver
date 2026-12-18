@@ -2,16 +2,20 @@
 #define XS_PROXY_CONFIG_H
 
 /* All borrowed strings belong to this generation's immutable configuration.
- * Only the admission counters are shared across a reload. */
+ * Same-name generations share admission counters and wake notifications. */
 #define XS_PROXY_WINDOW 16384u
 #define XS_PROXY_BUFFER 131072u
 #define XS_PROXY_HEAD 32768u
+#define XS_PROXY_TICK_MS 25u
+#define XS_PROXY_LOCAL_BURST 8u
 
 typedef struct XS_PQuota {
 	struct XS_PQuota* next;
 	str server, group;
 	uint32 refs;
-	xatomic32 open, waiting, trim;
+	xatomic32 open, waiting, trim, readyCount;
+	xspinlock readyLock;
+	struct XS_PLane* ready;
 } XS_PQuota;
 
 static XS_PQuota* g_ProxyQuotas;
@@ -27,7 +31,7 @@ static XS_PQuota* XS_PShare(const char* server, const char* group)
 		if ( q ) {
 			q->server=xrtStrDup(server);
 			q->group=xrtStrDup(group);
-			if ( !q->server || !q->group ) {
+			if ( !q->server || !q->group || !xrtSpinInit(&q->readyLock) ) {
 				xrtFree(q->server);
 				xrtFree(q->group);
 				xrtFree(q);
@@ -36,6 +40,7 @@ static XS_PQuota* XS_PShare(const char* server, const char* group)
 				xrtAtomic32Init(&q->open,0);
 				xrtAtomic32Init(&q->waiting,0);
 				xrtAtomic32Init(&q->trim,0);
+				xrtAtomic32Init(&q->readyCount,0);
 				q->refs=1;
 				q->next=g_ProxyQuotas;
 				g_ProxyQuotas=q;
@@ -54,6 +59,7 @@ static void XS_PUnshare(XS_PQuota* q)
 		XS_PQuota** p=&g_ProxyQuotas;
 		while ( *p!=q ) p=&(*p)->next;
 		*p=q->next;
+		xrtSpinUnit(&q->readyLock);
 		xrtFree(q->server);
 		xrtFree(q->group);
 		xrtFree(q);

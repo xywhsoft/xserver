@@ -299,6 +299,33 @@ class Proxy(unittest.TestCase):
             self.assertEqual(len(ports), 1)
             self.assertEqual(self.get('/ok')[0].status, 200)
 
+    def test_queue_workers(self):
+        # Hold one worker's only upstream until both workers have queued work.
+        self.cfg['engine']['workers'] = 2
+        self.group.update(max_connections=1, max_waiting=32, queue_timeout=2500, access_log=True)
+        with self.running():
+            first = self.client()
+            first.request('GET', '/wait', headers={'Host': 'api.test'})
+            self.assertTrue(self.back.entered.wait(1))
+            queued = []
+            for i in range(self.group['max_waiting']):
+                c = self.client()
+                c.request('GET', f'/queued/{i}', headers={'Host': 'api.test'})
+                queued.append(c)
+            self.assertEqual(self.get('/excess')[0].status, 503)
+            self.back.release.set()
+            first.getresponse().read()
+            for i, c in enumerate(queued):
+                res = c.getresponse()
+                self.assertEqual(res.status, 200)
+                self.assertEqual(json.loads(res.read())[0], f'/queued/{i}')
+        log = (self.root/'xs.log').read_text(errors='replace')
+        workers = [line.split('worker=')[1].split()[0] for line in log.splitlines()
+                   if '[xs] proxy group=python' in line and 'status=200 phase=complete' in line]
+        self.assertEqual(len(workers), 1 + len(queued))
+        self.assertEqual(len(set(workers[:12])), 2, workers)
+        self.assertIn('status=503 phase=queue', log)
+
     def test_timeouts(self):
         self.group.update(max_connections=1, max_waiting=1, queue_timeout=100,
                           response_header_timeout=650)
@@ -474,6 +501,14 @@ class Proxy(unittest.TestCase):
         s.sendall(f'GET {path} HTTP/1.1\r\nHost: api.test\r\n\r\n'.encode())
         return s
 
+    def wait_log(self, marker, timeout=2):
+        deadline = time.monotonic() + timeout
+        path = self.root/'xs.log'
+        while marker not in path.read_bytes():
+            if time.monotonic() >= deadline:
+                self.fail(path.read_text(errors='replace')[-1200:])
+            time.sleep(.01)
+
     def test_waiting_reset(self):
         self.cfg['engine']['workers'] = 1
         self.group.update(max_connections=1, max_waiting=1, queue_timeout=2400, access_log=True)
@@ -484,11 +519,7 @@ class Proxy(unittest.TestCase):
             with self.reset_client('/gone'):
                 self.assertEqual(self.get('/excess')[0].status, 503)
             # The queue slot must be refunded before /wait responds or times out.
-            deadline = time.monotonic() + 1
-            while b'status=499 phase=cancel' not in (self.root/'xs.log').read_bytes():
-                if time.monotonic() >= deadline:
-                    self.fail((self.root/'xs.log').read_text(errors='replace')[-1200:])
-                time.sleep(.01)
+            self.wait_log(b'status=499 phase=cancel', 1)
             # A clean half-close, in contrast, still expects a complete response.
             live = self.client()
             live.request('GET', '/live', headers={'Host': 'api.test'})
@@ -714,6 +745,41 @@ class Proxy(unittest.TestCase):
                 self.assertTrue(new.recv(256).startswith(b'[xs3-tcp]'))
                 tcp_echo(new, b'after')
                 ws_echo(new_ws, b'after')
+
+    def test_queue_reload(self):
+        from test_guard import SCRIPT
+        self.s['host_default'].update(devfile='app.c', devlang='c')
+        (self.root/'app.c').write_text(SCRIPT, encoding='utf8')
+        self.cfg['engine']['workers'] = 3
+        self.group.update(max_connections=1, max_waiting=2, queue_timeout=2300, access_log=True)
+        headers = {'Host': 'api.test'}
+        with backend() as other, self.running():
+            held = self.client()
+            held.request('GET', '/wait', headers=headers)
+            self.assertTrue(self.back.entered.wait(1))
+            with self.reset_client('/old-queued'):
+                self.group['endpoints'] = [f'http://127.0.0.1:{other.server_port}']
+                self.save()
+                with contextlib.closing(self.client()) as admin:
+                    self.assertEqual(self.get('/reload', admin, host='www.test')[1], b'ready')
+                self.wait_log(b'[xs] reload all: revision')
+                new = self.client()
+                new.request('GET', '/new-queued', headers=headers)
+                self.assertEqual(self.get('/both-full')[0].status, 503)
+            # A cancelled old-generation waiter must leave the shared ring.
+            self.wait_log(b'status=499 phase=cancel', 1)
+            last = self.client()
+            last.request('GET', '/after-cancel', headers=headers)
+            self.assertEqual(self.get('/full-again')[0].status, 503)
+            self.back.release.set()
+            self.assertEqual(json.loads(held.getresponse().read())[-1], self.back.server_port)
+            for c, path in [(new, '/new-queued'), (last, '/after-cancel')]:
+                res = c.getresponse()
+                self.assertEqual(res.status, 200)
+                message = json.loads(res.read())
+                self.assertEqual((message[0], message[-1]), (path, other.server_port))
+            self.wait_log(b"generation finalized: server 'edge' (connections=0)")
+            self.assertEqual(self.get('/ok')[0].status, 200)
 
     def test_reload_drain(self):
         from test_guard import SCRIPT

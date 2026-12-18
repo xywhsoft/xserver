@@ -14,8 +14,8 @@ typedef struct XS_PLink {
 	XS_PWire wire;
 	xnetaddr address;
 	XS_PTx* tx;
-	uint64 expires;
-	unsigned site, refs, trim;
+	uint64 expires, turnEnd;
+	unsigned site, refs, trim, served;
 	bool connected, eof, closed, paused;
 } XS_PLink;
 
@@ -55,13 +55,77 @@ static void XS_PWakeHead(xnetworker* worker, ptr data)
 	XS_GenerationRelease(l->group->gen);
 }
 
+/* Takes one generation reference. A pending post already owns its own. */
+static void XS_PPostWake(XS_PLane* l)
+{
+	XS_ServerGeneration* gen=l->group->gen;
+	if ( xrtNetPostPending(&l->wake) ||
+	     !xrtNetPost(xrtNetEngineWorker(gen->pServer->Engine,l->index),&l->wake,XS_PWakeHead,l) )
+		XS_GenerationRelease(gen);
+}
+
 static void XS_PWake(XS_PLane* l)
 {
-	if ( !l->waitHead || xrtNetPostPending(&l->wake) ) return;
-	XS_ServerGeneration* gen=l->group->gen;
-	if ( !XS_GenerationRetain(gen) ) return;
-	if ( !xrtNetPost(xrtNetEngineWorker(gen->pServer->Engine,l->index),&l->wake,XS_PWakeHead,l) )
-		XS_GenerationRelease(gen);
+	if ( l->waitHead && XS_GenerationRetain(l->group->gen) ) XS_PPostWake(l);
+}
+
+/* Only lanes without an upstream or with a delayed head ask other workers
+ * to surrender capacity. The ring shares no transactions or sockets.
+ * Only the owner changes membership. The lock protects the ring links,
+ * and is always released before any network operation or task submission. */
+static void XS_PJoinReady(XS_PLane* l)
+{
+	if ( l->registered ) return;
+	l->registered=true;
+	XS_PQuota* q=l->group->quota;
+	xrtSpinLock(&q->readyLock);
+	if ( !q->ready ) {
+		l->readyNext=l->readyPrev=l;
+		q->ready=l;
+	} else {
+		l->readyNext=q->ready;
+		l->readyPrev=q->ready->readyPrev;
+		l->readyPrev->readyNext=l;
+		q->ready->readyPrev=l;
+	}
+	xrtAtomic32FetchAdd(&q->readyCount,1,XMEMORY_RELEASE);
+	xrtSpinUnlock(&q->readyLock);
+}
+
+static void XS_PLeaveReady(XS_PLane* l)
+{
+	if ( !l->registered ) return;
+	l->registered=false;
+	XS_PQuota* q=l->group->quota;
+	xrtSpinLock(&q->readyLock);
+	if ( q->ready==l ) q->ready=l->readyNext==l ? NULL : l->readyNext;
+	l->readyPrev->readyNext=l->readyNext;
+	l->readyNext->readyPrev=l->readyPrev;
+	l->readyPrev=l->readyNext=NULL;
+	xrtAtomic32FetchSub(&q->readyCount,1,XMEMORY_RELEASE);
+	xrtSpinUnlock(&q->readyLock);
+}
+
+/* Rotate after the transport actually refunds the shared connection slot.
+ * Pin the destination under the lock, including during generation drain. */
+static void XS_PWakeAvailable(XS_PLane* owner)
+{
+	XS_PQuota* q=owner->group->quota;
+	if ( !owner->opened && owner->waitHead ) XS_PJoinReady(owner);
+	if ( !xrtAtomic32Load(&q->readyCount,XMEMORY_ACQUIRE) ) {
+		XS_PWake(owner);
+		return;
+	}
+	xrtSpinLock(&q->readyLock);
+	XS_PLane* l=q->ready;
+	if ( l ) {
+		if ( l==owner ) l=l->readyNext;
+		q->ready=l->readyNext;
+		if ( !XS_GenerationRetain(l->group->gen) ) l=NULL;
+	}
+	xrtSpinUnlock(&q->readyLock);
+	if ( l ) XS_PPostWake(l);
+	else XS_PWake(owner);
 }
 
 static void XS_PUnqueue(XS_PTx* t)
@@ -74,7 +138,10 @@ static void XS_PUnqueue(XS_PTx* t)
 	else l->waitTail=t->waitPrev;
 	t->waitPrev=NULL;
 	t->waitNext=NULL;
-	if ( first ) XS_PWake(l);
+	if ( first ) {
+		if ( !l->waitHead || l->opened ) XS_PLeaveReady(l);
+		XS_PWake(l);
+	}
 }
 
 /* DNS and capacity share the admission budget. Only resolved requests
@@ -90,6 +157,7 @@ static int XS_PWait(XS_PTx* t, XS_PWaitKind kind, uint64 now)
 	t->start=now;
 	if ( kind==XS_P_WAIT_DNS ) XS_PUnqueue(t);
 	else {
+		if ( !l->opened ) XS_PJoinReady(l);
 		t->waitPrev=l->waitTail;
 		*l->waitTail=t;
 		l->waitTail=&t->waitNext;
@@ -133,7 +201,7 @@ static void XS_PIdle(XS_PWatch* w, uint64 now)
 	XS_PLink* p=(XS_PLink*)w;
 	if ( now>=p->expires || XS_GenerationIsRetired(p->group->gen) ||
 	     p->trim!=xrtAtomic32Load(&p->group->quota->trim,XMEMORY_RELAXED) ||
-	     (!w->lane->waitHead && xrtAtomic32Load(&p->group->quota->waiting,XMEMORY_RELAXED)) ) {
+	     (!w->lane->waitHead && xrtAtomic32Load(&p->group->quota->readyCount,XMEMORY_ACQUIRE)) ) {
 		XS_PUncache(p);
 		XS_PAbort(p->wire);
 	}
@@ -150,11 +218,17 @@ static void XS_PReturn(XS_PTx* t, bool reuse)
 	if ( !p->closed ) {
 		/* With no queue, an incompatible idle link must not own the last slot. */
 		p->trim=xrtAtomic32Load(&g->quota->trim,XMEMORY_RELAXED);
-		if ( !g->maxWait && xrtAtomic32Load(&g->quota->open,XMEMORY_ACQUIRE)>=g->maxOpen )
-			reuse=false;
+		uint64 now=XS_IdleNow();
+		bool full=xrtAtomic32Load(&g->quota->open,XMEMORY_ACQUIRE)>=g->maxOpen;
+		if ( !g->maxWait && full ) reuse=false;
+		/* A live stream belongs to one worker. Under contention bound its
+		 * local burst, then give a different worker a chance to dial. */
+		++p->served;
+		if ( xrtAtomic32Load(&g->quota->readyCount,XMEMORY_ACQUIRE)>(l->registered ? 1u : 0u) &&
+		     (!l->waitHead || (full && (p->served>=XS_PROXY_LOCAL_BURST || now>=p->turnEnd))) ) reuse=false;
 		if ( reuse && !p->eof && !XS_GenerationIsRetired(g->gen) && l->cached<g->maxIdle &&
 		     !xrtNetBufSize(XS_PInput(p->wire)) && XS_PWatchStart(l,&p->watch,XS_PIdle) ) {
-			p->expires=XS_IdleNow()+g->idleMs;
+			p->expires=now+g->idleMs;
 			p->prev=&l->idle;
 			p->next=l->idle;
 			if ( l->idle ) l->idle->prev=&p->next;
@@ -193,8 +267,9 @@ static void XS_PClosed(XS_PLink* p)
 {
 	p->closed=true;
 	XS_PUncache(p);
+	--p->watch.lane->opened;
 	XS_PRelease(p->group);
-	XS_PWake(p->watch.lane);
+	XS_PWakeAvailable(p->watch.lane);
 	if ( p->tx ) XS_PDrive(p->tx);
 	XS_PLinkRelease(p);
 }
@@ -311,6 +386,7 @@ static int XS_PAcquire(XS_PTx* t, uint64 now)
 			XS_PRelease(g);
 			return 503;
 		}
+		p->turnEnd=now+XS_PROXY_TICK_MS;
 		p->watch.lane=l;
 		p->group=g;
 		p->peer=t->peer;
@@ -323,6 +399,7 @@ static int XS_PAcquire(XS_PTx* t, uint64 now)
 			xrtFree(p);
 			return 502;
 		}
+		++l->opened;
 	}
 	XS_PLeaveWait(t);
 	t->waitFor=XS_P_WAIT_NONE;
@@ -342,6 +419,7 @@ static void XS_PTick(XS_PWatch* w, uint64 now)
 	else if ( !t->link ) {
 		/* Only the head can acquire capacity. Expire other entries in O(1). */
 		if ( t->waitPrev && w->lane->waitHead!=t && now-t->start<g->waitMs ) return;
+		if ( w->lane->waitHead==t && now>=t->start+XS_PROXY_TICK_MS ) XS_PJoinReady(w->lane);
 	} else if ( !t->link->connected ) {
 		if ( now-t->start>=g->connectMs ) t->error=504;
 		else return;
