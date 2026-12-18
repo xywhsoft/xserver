@@ -102,8 +102,10 @@ def response(reader, status=200, expected=None):
 
 def body_budget(port, secure, cfg, config):
     def request(data, status=200, expected=None):
-        with connect(port) as sock, sock.makefile("rb") as reader:
-            sock.sendall(data)
+        # With one slot held, the last client's close may still be pending.
+        # Admit a GET first, then send the body-budget probe exactly once.
+        with admitted_http(port) as client, client.sock.makefile("rb") as reader:
+            client.sock.sendall(data)
             response(reader, status, expected)
 
     full = b"x" * LIMIT
