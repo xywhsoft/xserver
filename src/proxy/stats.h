@@ -42,16 +42,18 @@ static void XS_PReport(XS_PTx* t)
 	if ( t->error ) ++l->failures;
 	if ( t->client->bClosed ) ++l->cancelled;
 	int code=t->error?t->error:(t->client->bClosed?499:t->status);
-	const char* phase=t->client->bClosed?"cancel":!t->error?"complete":t->draining?"drain":
-		t->waitFor==XS_P_WAIT_DNS?"dns":t->waitFor==XS_P_WAIT_SLOT?"queue":!t->link || !t->link->connected?"connect":
+	const char* phase=t->client->bClosed?"cancel":!t->error?"complete":t->draining==XS_P_DRAIN_RESPONSE?"drain":
+		t->waitFor==XS_P_WAIT_DNS?"dns":t->waitFor==XS_P_WAIT_SLOT?"queue":
+		!t->draining && (!t->link || !t->link->connected)?"connect":
 		t->tunnel?"websocket":!t->sent?"upload":!t->received?"header":"body";
 	typedef unsigned long long Count;
 	char line[XS_LOG_BYTES];
-	int n=snprintf(line,sizeof(line),"[xs] proxy group=%s generation=%llu worker=%u peer=%d status=%d phase=%s "
+	int n=snprintf(line,sizeof(line),"[xs] proxy group=%s generation=%llu worker=%u peer=%d status=%d phase=%s%s "
 		"queue_ms=%llu first_byte_ms=%lld total_ms=%llu sent=%llu received=%llu "
 		"open=%u waiting=%u active=%u idle=%u requests=%llu reused=%llu retries=%llu "
 		"failures=%llu cancelled=%llu queue_p50_le_ms=%u queue_p99_le_ms=%u\n",
 		g->name,(Count)g->gen->iCookie,l->index,t->peer?(int)(t->peer-g->peers):-1,code,phase,
+		t->draining==XS_P_DRAIN_FAILURE && t->downstreamError ? " drain_aborted=1" : "",
 		(Count)queue,t->first?(long long)(t->first-t->created):-1LL,(Count)(now-t->created),
 		(Count)t->uploaded,(Count)t->downloaded,
 		(unsigned)xrtAtomic32Load(&g->quota->open,XMEMORY_RELAXED),

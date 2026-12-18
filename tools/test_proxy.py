@@ -770,20 +770,67 @@ class Proxy(unittest.TestCase):
         # queued when the backend finishes. Other kernels may absorb it all.
         self.check_stalled_downstream(128 << 10, b'[xs] proxy ', close=True)
 
-    def check_stalled_downstream(self, size, marker, close=False):
+    def test_truncated_response(self):
+        payload = bytes(range(256)) * 512
+
+        class Truncated(Backend):
+            def do_GET(self):
+                if self.path not in ('/short', '/chunked'):
+                    return super().do_GET()
+                self.close_connection = True
+                if self.path == '/short':
+                    header = b'Content-Length: %d\r\n\r\n' % (len(payload) + 1)
+                else:
+                    header = b'Transfer-Encoding: chunked\r\n\r\n%x\r\n' % (len(payload) + 1)
+                self.wfile.write(b'HTTP/1.1 200 OK\r\n' + header + payload)
+                self.server.entered.set()
+
+        self.back.RequestHandlerClass = Truncated
+        self.group.update(max_connections=1, max_waiting=0, write_idle_timeout=2500)
+        with self.running():
+            for path in ['/short', '/chunked']:
+                self.back.entered.clear()
+                with socket.socket() as s:
+                    s.settimeout(4)
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+                    s.connect(('127.0.0.1', self.front))
+                    s.sendall(f'GET {path} HTTP/1.1\r\nHost: api.test\r\n\r\n'.encode())
+                    s.shutdown(socket.SHUT_WR)
+                    self.assertTrue(self.back.entered.wait(2))
+                    with http.client.HTTPResponse(s) as r:
+                        r.begin()
+                        self.assertEqual(r.status, 200)
+                        with self.assertRaises(http.client.IncompleteRead) as caught:
+                            r.read()
+                        self.assertTrue(caught.exception.partial == payload)
+                self.assertEqual(self.get('/ok')[0].status, 200)
+
+    def test_stalled_truncated_tail(self):
+        for mode, status in [('short', 502), ('chunked', 502), ('timeout', 504)]:
+            with self.subTest(mode=mode):
+                self.check_stalled_downstream(128 << 10, f'status={status} phase=body'.encode(), mode=mode)
+
+    def check_stalled_downstream(self, size, marker, close=False, mode='complete'):
         class LargeReply(Backend):
             def do_GET(self):
                 if self.path != '/huge':
                     return super().do_GET()
-                self.wfile.write(b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n' % size)
+                self.close_connection = mode != 'complete'
+                if mode == 'chunked':
+                    self.wfile.write(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n' % (size + 1))
+                else:
+                    length = size if mode == 'complete' else size + 1
+                    self.wfile.write(b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n' % length)
                 block = b'y' * 65536
                 for _ in range(size // len(block)):
                     self.wfile.write(block)
+                if mode == 'timeout':
+                    self.server.release.wait(3)
 
         self.back.RequestHandlerClass = LargeReply
         self.s.update(connection_limit=1)
-        self.group.update(max_connections=1, max_waiting=0, write_idle_timeout=250,
-                          read_idle_timeout=5000, access_log=True)
+        self.group.update(max_connections=1, max_waiting=0, write_idle_timeout=400 if mode == 'timeout' else 250,
+                          read_idle_timeout=150 if mode == 'timeout' else 5000, access_log=True)
         with self.running(), socket.socket() as s:
             s.settimeout(3)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)

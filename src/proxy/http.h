@@ -26,7 +26,8 @@ struct XS_PTx {
 	XS_PLink* link;
 	XS_PBackend* peer;
 	unsigned next, attempts;
-	bool wrote, reused, downstreamError, draining;
+	bool wrote, reused, downstreamError;
+	enum { XS_P_DRAIN_NONE, XS_P_DRAIN_RESPONSE, XS_P_DRAIN_FAILURE } draining;
 	XS_PWaitKind waitFor;
 	int status;
 	uint64 created, acquired, first, uploaded, downloaded;
@@ -427,8 +428,9 @@ static void XS_PTick(XS_PWatch* w, uint64 now)
 	XS_PTx* t=(XS_PTx*)w;
 	XS_PGroup* g=w->lane->group;
 	if ( now==UINT64_MAX ) {
-		t->error=503;
-		if ( t->draining ) t->downstreamError=true;
+		if ( !t->error ) t->error=503;
+		/* No timer remains to bound a new or ongoing final drain. */
+		if ( t->committed ) t->downstreamError=true;
 	} else if ( !t->link && !t->draining ) {
 		/* Only the head can acquire capacity. Expire other entries in O(1). */
 		if ( t->waitPrev && w->lane->waitHead!=t && now-t->start<g->waitMs ) return;
@@ -439,7 +441,7 @@ static void XS_PTick(XS_PWatch* w, uint64 now)
 	} else {
 		if ( XS_PWriteStalled(XS_PClient(t->client),&t->queuedDown,&t->lastWrite,now,g->writeMs) ) {
 			t->downstreamError=true;
-			t->error=504;
+			if ( !t->error ) t->error=504;
 		} else if ( t->draining ) {
 			if ( t->queuedDown ) return;
 		} else if ( t->tunnel && XS_PWriteStalled(t->link->wire,&t->queuedUp,&t->lastUpload,now,g->writeMs) )
@@ -535,7 +537,6 @@ static int XS_PStep(XS_PTx* t)
 	XS_HttpRecord* r=t->client;
 	XS_PLink* p=t->link;
 	XS_PWire down=XS_PClient(r);
-	if ( t->draining ) return XS_PPending(down) ? 0 : 2;
 	if ( p && p->closed ) return 502;
 	if ( !p || !p->connected ) {
 		if ( t->requestDone && !XS_PWatchClient(r) ) return 400;
@@ -598,15 +599,7 @@ static int XS_PStep(XS_PTx* t)
 		     !XS_PPending(p->wire) && !XS_PPending(down) ) return 2;
 		return 0;
 	}
-	if ( t->responseDone ) {
-		if ( !XS_PPending(down) ) return 2;
-		/* Keep the downstream deadline until Drain, without tying up a
-		 * backend connection or body credit behind the final write. */
-		t->draining=true;
-		XS_PReturn(t,!t->closeBackend);
-		XS_HttpReleaseBody(r);
-		return 0;
-	}
+	if ( t->responseDone ) return 2;
 	if ( p->paused ) {
 		p->paused=false;
 		t->lastRead=XS_IdleNow();
@@ -688,15 +681,27 @@ static void XS_PDrive(XS_PTx* t)
 	do {
 		t->again=false;
 		if ( !held || r->bClosed ) break;
-		if ( !t->link && !t->draining && !t->error ) t->error=XS_PAcquire(t,XS_IdleNow());
+		if ( t->draining ) {
+			rc=t->downstreamError || !XS_PPending(down) ? 2 : 0;
+			break;
+		}
+		if ( !t->link && !t->error ) t->error=XS_PAcquire(t,XS_IdleNow());
 		rc=t->error ? 0 : XS_PStep(t);
 		if ( rc>2 ) t->error=rc;
 		if ( t->error ) {
-			if ( r->bClosed || !XS_PRetry(t) ) break;
-			rc=1;
+			if ( r->bClosed ) break;
+			rc=XS_PRetry(t) ? 1 : 2;
+		}
+		/* Even a truncated response can have a blocked final write. Release
+		 * the backend now, keep its failure for the log and never retry on Drain. */
+		if ( rc==2 && t->committed && !r->bClosed && !t->downstreamError && XS_PPending(down) ) {
+			t->draining=t->error ? XS_P_DRAIN_FAILURE : XS_P_DRAIN_RESPONSE;
+			XS_PReturn(t,!t->error && !t->closeBackend && t->responseDone);
+			XS_HttpReleaseBody(r);
+			rc=0;
 		}
 	} while ( rc!=2 && (rc==1 || t->again) );
-	if ( t->error || r->bClosed || !held || rc==2 ) XS_PFinish(t);
+	if ( r->bClosed || !held || rc==2 ) XS_PFinish(t);
 	else t->driving=false;
 	if ( held ) XS_PDrop(down);
 	XS_HttpRecordRelease(r);
