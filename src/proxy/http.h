@@ -17,7 +17,7 @@ typedef struct XS_PLink {
 	XS_PTx* tx;
 	uint64 expires, turnEnd;
 	unsigned site, refs, trim, served;
-	bool connected, eof, closed, paused, trimClaimed;
+	bool connected, eof, closed, paused, trimClaimed, handoff;
 } XS_PLink;
 
 struct XS_PTx {
@@ -197,6 +197,25 @@ static void XS_PUncache(XS_PLink* p)
 	XS_PUnwatch(&p->watch);
 }
 
+/* Each waiting worker needs one opportunity to dial. Count in-flight
+ * handoffs until Close actually releases the slot, otherwise a single
+ * waiter can make every idle link in a timer sweep close at once. */
+static bool XS_PYieldSlot(XS_PLink* p)
+{
+	XS_PQuota* q=p->group->quota;
+	uint32 self=p->watch.lane->registered ? 1u : 0u;
+	uint32 ready=xrtAtomic32Load(&q->readyCount,XMEMORY_ACQUIRE);
+	if ( ready<=self ) return false;
+	uint32 closing=xrtAtomic32Load(&q->handingOff,XMEMORY_ACQUIRE);
+	while ( closing<ready-self && xrtAtomic32Load(&q->open,XMEMORY_ACQUIRE)>=p->group->maxOpen ) {
+		if ( xrtAtomic32CompareExchange(&q->handingOff,&closing,closing+1,XMEMORY_ACQ_REL,XMEMORY_ACQUIRE) ) {
+			p->handoff=true;
+			return true;
+		}
+	}
+	return false;
+}
+
 static void XS_PIdle(XS_PWatch* w, uint64 now)
 {
 	XS_PLink* p=(XS_PLink*)w;
@@ -204,7 +223,7 @@ static void XS_PIdle(XS_PWatch* w, uint64 now)
 		p->trimClaimed=XS_StreamCoverShortage(XS_PBufferCost(p->group));
 	if ( p->trimClaimed || now>=p->expires || XS_GenerationIsRetired(p->group->gen) ||
 	     p->trim!=xrtAtomic32Load(&p->group->quota->trim,XMEMORY_RELAXED) ||
-	     (!w->lane->waitHead && xrtAtomic32Load(&p->group->quota->readyCount,XMEMORY_ACQUIRE)) ) {
+	     (!w->lane->waitHead && XS_PYieldSlot(p)) ) {
 		XS_PUncache(p);
 		XS_PAbort(p->wire);
 	}
@@ -222,13 +241,12 @@ static void XS_PReturn(XS_PTx* t, bool reuse)
 		/* With no queue, an incompatible idle link must not own the last slot. */
 		p->trim=xrtAtomic32Load(&g->quota->trim,XMEMORY_RELAXED);
 		uint64 now=XS_IdleNow();
-		bool full=xrtAtomic32Load(&g->quota->open,XMEMORY_ACQUIRE)>=g->maxOpen;
-		if ( !g->maxWait && full ) reuse=false;
+		if ( !g->maxWait && xrtAtomic32Load(&g->quota->open,XMEMORY_ACQUIRE)>=g->maxOpen ) reuse=false;
 		/* A live stream belongs to one worker. Under contention bound its
 		 * local burst, then give a different worker a chance to dial. */
 		++p->served;
-		if ( xrtAtomic32Load(&g->quota->readyCount,XMEMORY_ACQUIRE)>(l->registered ? 1u : 0u) &&
-		     (!l->waitHead || (full && (p->served>=XS_PROXY_LOCAL_BURST || now>=p->turnEnd))) ) reuse=false;
+		if ( reuse && (!l->waitHead || p->served>=XS_PROXY_LOCAL_BURST || now>=p->turnEnd) &&
+		     XS_PYieldSlot(p) ) reuse=false;
 		if ( reuse && !p->eof && !XS_GenerationIsRetired(g->gen) && l->cached<g->maxIdle &&
 		     !xrtNetBufSize(XS_PInput(p->wire)) && XS_PWatchStart(l,&p->watch,XS_PIdle) ) {
 			p->expires=now+g->idleMs;
@@ -274,6 +292,7 @@ static void XS_PClosed(XS_PLink* p)
 	XS_PUncache(p);
 	--p->watch.lane->opened;
 	XS_PRelease(p->group,p->trimClaimed);
+	if ( p->handoff ) xrtAtomic32FetchSub(&p->group->quota->handingOff,1,XMEMORY_RELEASE);
 	XS_PWakeAvailable(p->watch.lane);
 	if ( p->wakeOnClose ) XS_PWake(p->wakeOnClose);
 	if ( p->tx ) XS_PDrive(p->tx);

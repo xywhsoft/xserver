@@ -13,7 +13,7 @@ typedef struct XS_PQuota {
 	struct XS_PQuota* next;
 	str server, group;
 	uint32 refs;
-	xatomic32 open, waiting, trim, readyCount;
+	xatomic32 open, waiting, trim, readyCount, handingOff;
 	xspinlock readyLock;
 	struct XS_PLane* ready;
 } XS_PQuota;
@@ -41,6 +41,7 @@ static XS_PQuota* XS_PShare(const char* server, const char* group)
 				xrtAtomic32Init(&q->waiting,0);
 				xrtAtomic32Init(&q->trim,0);
 				xrtAtomic32Init(&q->readyCount,0);
+			xrtAtomic32Init(&q->handingOff,0);
 				q->refs=1;
 				q->next=g_ProxyQuotas;
 				g_ProxyQuotas=q;

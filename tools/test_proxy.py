@@ -432,6 +432,35 @@ class Proxy(unittest.TestCase):
             self.assertEqual(len(ports), 1)
             self.assertEqual(self.get('/ok')[0].status, 200)
 
+    def test_queue_idle_retention(self):
+        # Populate one worker's pool with one idle link per site. A single
+        # waiter on the other worker needs exactly one of those credits.
+        closed = []
+        closed_one = threading.Event()
+
+        class RecordingBackend(Backend):
+            disable_nagle_algorithm = True
+
+            def finish(self):
+                closed.append(self.client_address[1])
+                closed_one.set()
+                super().finish()
+
+        self.back.RequestHandlerClass = RecordingBackend
+        self.cfg['engine'].update(workers=2)
+        self.group.update(max_connections=6, max_idle_per_worker=6, queue_timeout=1500)
+        hosts = [f'cached{i}.test' for i in range(6)]
+        for i, host in enumerate(hosts):
+            self.s['hosts'].append({'name': f'cached{i}', 'host': host, 'proxy_routes': [dict(self.full)]})
+        with self.running():
+            first = self.client()
+            peers = {json.loads(self.get('/warm', first, host)[1])[1] for host in hosts}
+            self.assertEqual(len(peers), 6)
+            self.assertEqual(self.get('/other')[0].status, 200)
+            self.assertTrue(closed_one.wait(1))
+            time.sleep(.1)
+            self.assertEqual(len(peers.intersection(closed)), 1, closed)
+
     def test_queue_workers(self):
         self.exercise_queue_workers()
 
