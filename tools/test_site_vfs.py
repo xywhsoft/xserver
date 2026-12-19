@@ -59,6 +59,26 @@ def http_get(path: str = "/", port: int | None = None,
         return 0, b""
 
 
+def check_live_override(www: Path, packed: bytes) -> None:
+    # A slow reader keeps the disk file open while the overlay is withdrawn.
+    # The in-flight response must retain its original content and length.
+    path = www / "big.js"
+    payload = bytes(range(256)) * 32768
+    path.write_bytes(payload)
+    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)) as conn:
+        conn.connect()
+        conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 << 10)
+        conn.request("GET", "/big.js")
+        with conn.getresponse() as response:
+            check("live disk override started",
+                  response.status == 200 and response.length == len(payload))
+            first = response.read(1024)
+            path.rename(www / "withdrawn.js")
+            check("new reader sees pack after rename",
+                  http_get("/big.js") == (200, packed))
+            check("in-flight reader retains disk file", first + response.read() == payload)
+
+
 def wait_up(port: int, timeout: float = 10.0) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -250,6 +270,7 @@ def main() -> int:
             check("pack fallback for others",
                   code == 200 and b"pack-about" in body)
 
+            check_live_override(www, (site / "wwwroot" / "big.js").read_bytes())
             (www / "about.html").write_bytes(b"disk-error")
             check("custom 404 disk override",
                   http_get("/missing.html", host="h3.local") == (404, b"disk-error"))

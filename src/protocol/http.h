@@ -378,7 +378,9 @@ static xfile XS_HttpRootOpenFile(xroot pRoot, const char* sRel, xfileinfo* pInfo
 	if ( pRoot == NULL || sRel == NULL || sRel[0] == '\0' || pInfo == NULL ) return NULL;
 	xrtFileOptionsInit(&tOpt);
 	tOpt.Flags = XFILE_READ;
-	tOpt.Share = XFILE_SHARE_READ;
+	/* Windows 允许撤下或改名磁盘覆盖文件。发送中的句柄仍读原文件，
+	 * 不共享写权限，避免原地改写破坏已发出的 Content-Length。 */
+	tOpt.Share = XFILE_SHARE_READ | XFILE_SHARE_DELETE;
 	hFile = xrtRootFileOpen(pRoot, sRel, &tOpt);
 	if ( hFile == NULL ) return NULL;
 	if ( !xrtFileStat(hFile, pInfo) || pInfo->Type != XFILE_TYPE_FILE ) {
