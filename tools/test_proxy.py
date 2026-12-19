@@ -562,6 +562,49 @@ class Proxy(unittest.TestCase):
             self.assertEqual(res.status, 200)
             self.assertEqual(json.loads(res.read())[0], '/live')
 
+    def test_buffered_waiting_reset(self):
+        # Confirm that a complete upload has entered the only queue slot
+        # before disconnecting. No upstream slot is freed during these probes.
+        tls_port = port()
+        while tls_port == self.front:
+            tls_port = port()
+        self.s.update(tls=True, ip_tls='127.0.0.1', port_tls=tls_port)
+        tls = Path(__file__).resolve().parents[1]/'release'/'tls'
+        self.s['host_default'].update(tls_cert=str(tls/'xtps_cert.pem'), tls_key=str(tls/'xtps_key.pem'))
+        self.cfg['engine'].update(workers=1, http_body_limit=65536)
+        self.group.update(max_connections=1, max_waiting=1, queue_timeout=2400, access_log=True)
+        data = b'x' * 32768
+        cases = [(b'Content-Length: 32768', data),
+                 (b'Transfer-Encoding: chunked', b'8000\r\n' + data + b'\r\n0\r\nX-T: end\r\n\r\n')]
+        with self.running():
+            first = self.client()
+            first.request('GET', '/wait', headers={'Host': 'api.test'})
+            self.assertTrue(self.back.entered.wait(1))
+            cancelled = 0
+            for secure in (False, True):
+                for framing, payload in cases:
+                    with contextlib.ExitStack() as stack:
+                        s = stack.enter_context(connect(tls_port if secure else self.front))
+                        if secure:
+                            ctx = ssl._create_unverified_context()
+                            s = stack.enter_context(ctx.wrap_socket(s, server_hostname='localhost'))
+                        self.reset_on_close(s)
+                        s.sendall(b'POST /post HTTP/1.1\r\nHost: api.test\r\nExpect: 100-continue\r\n'
+                                  + framing + b'\r\n\r\n' + payload)
+                        with s.makefile('rb') as r:
+                            self.assertIn(b'100 Continue', r.readline())
+                            self.assertEqual(r.readline(), b'\r\n')
+                        self.assertEqual(self.get('/excess')[0].status, 503)
+                    cancelled += 1
+                    deadline = time.monotonic() + 1
+                    while (self.root/'xs.log').read_bytes().count(b'status=499 phase=cancel') < cancelled:
+                        if time.monotonic() >= deadline:
+                            self.fail(f'queue not refunded after reset {secure=} {framing=}')
+                        time.sleep(.01)
+            self.back.release.set()
+            first.getresponse().read()
+            self.assertEqual(self.get('/post', method='POST', body=data * 2)[1], data * 2)
+
     def test_client_reset(self):
         self.group.update(max_connections=1, queue_timeout=1000)
         with self.running():

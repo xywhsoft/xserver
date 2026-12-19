@@ -1371,7 +1371,7 @@ static void XS_HttpProcess(XS_HttpRecord* pRec)
 		if ( deadline ) xrtAtomic64Store(&pRec->tReadDeadline, 0, XMEMORY_RELEASE);
 		deadline = 0;
 		if ( status==1 && pRec->route ) {
-			status=XS_PStart(pRec);
+			status=XS_PStart(pRec,wire);
 			if ( !status ) return;
 		}
 		if ( status != 1 ) {
