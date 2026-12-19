@@ -256,8 +256,9 @@ static int XS_PWait(XS_PTx* t, XS_PWaitKind kind, uint64 now)
 		if ( l->waitHead==t ) {
 			/* A burst may reach one worker just before its peers. Let a
 			 * recent local grant serve it before taking a warm peer link.
-			 * Short deadlines and process shortages need an immediate wake. */
-			l->deferIdle=l->opened && g->maxIdle && g->waitMs>2*XS_PROXY_TICK_MS &&
+			 * A full sweep of waiting plus timer alignment can take two
+			 * ticks. Defer only when that fits in half the queue budget. */
+			l->deferIdle=l->opened && g->maxIdle && g->waitMs>=4*XS_PROXY_TICK_MS &&
 				now<l->lastGrant+XS_PROXY_TICK_MS &&
 				xrtAtomic32Load(&g->quota->open,XMEMORY_ACQUIRE)>=g->maxOpen;
 			if ( !l->deferIdle ) XS_PRequestIdle(l);

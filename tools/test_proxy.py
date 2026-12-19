@@ -663,6 +663,35 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
             # Allow occasional stalls without accepting repeated replacement.
             self.assertLess(len(ports), len(clients) // 6, ports)
 
+    def test_queue_short_idle_handoff(self):
+        # A 75 ms deadline cannot spare two sweeps waiting to ask an idle
+        # peer. Keep one local request active and borrow the other slot.
+        self.cfg['engine'].update(workers=2)
+        self.group.update(max_connections=2, queue_timeout=75, access_log=True)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool, self.running():
+            self.back.process_request = lambda sock, addr: pool.submit(
+                self.back.process_request_thread, sock, addr)
+            first, other, queued = (self.client() for _ in range(3))
+            for c in (first, other, queued):
+                c.connect()
+            for _ in range(5):
+                for c in (first, other):
+                    self.assertEqual(self.get('/warm', c)[0].status, 200)
+                self.back.entered.clear()
+                self.back.release.clear()
+                first.request('GET', '/wait', headers={'Host': 'api.test'})
+                try:
+                    self.assertTrue(self.back.entered.wait(1))
+                    self.assertEqual(self.get('/empty', queued)[0].status, 204)
+                finally:
+                    self.back.release.set()
+                first.getresponse().read()
+        log = (self.root/'xs.log').read_text(errors='replace')
+        waits = [int(line.split('queue_ms=')[1].split()[0]) for line in log.splitlines()
+                 if '[xs] proxy group=python' in line and 'status=204 phase=complete' in line]
+        self.assertEqual(len(waits), 5, log[-1200:])
+        self.assertLess(sorted(waits)[2], 25, waits)
+
     def test_queue_worker_expansion(self):
         # Keep both workers warm, then load only the first one. Even if
         # its own link is making progress it should claim the idle slot.
