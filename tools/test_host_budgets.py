@@ -133,6 +133,30 @@ def bounded_growth(exe, packed):
             assert receive_frame(first) == (2, b'a'*4096)
 
 
+def completed_messages(exe, packed):
+    for process, service, message, count in [(0, 65536, 16384, 32), (0, 1024, 1024, 4), (1024, 8192, 1024, 4)]:
+        with ws_site(exe, packed, process=process, service=service, message=message) as port:
+            with contextlib.ExitStack() as stack:
+                clients = [stack.enter_context(connect_ws(port)) for _ in range(count)]
+                for i, sock in enumerate(clients + clients[::-1]):
+                    payload = bytes([i])*257
+                    send_frame(sock, 2, payload)
+                    assert receive_frame(sock) == (2, payload), (process, service, i)
+                    # A pong orders the next client after the echo callback has returned.
+                    send_frame(sock, 9, b'barrier')
+                    assert receive_frame(sock) == (10, b'barrier')
+                if count == 32:
+                    # Several simultaneous partial messages share each worker.
+                    # Returning one buffer must not overwrite a different prefix.
+                    for i, sock in enumerate(clients[:8]):
+                        send_frame(sock, 2, bytes([i])*333, final=False)
+                        send_frame(sock, 9, b'barrier')
+                        assert receive_frame(sock) == (10, b'barrier')
+                    for i in reversed(range(8)):
+                        send_frame(clients[i], 0, b'end')
+                        assert receive_frame(clients[i]) == (2, bytes([i])*333+b'end')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--exe', type=Path, required=True)
@@ -144,6 +168,9 @@ def main():
     for packed in (False, True):
         bounded_growth(exe, packed)
     print('PASS WS growth respects actual payload and both memory ceilings')
+    for packed in (False, True):
+        completed_messages(exe, packed)
+    print('PASS idle WS connections leave room for other senders')
     with tempfile.TemporaryDirectory(prefix='xs-host-budgets-') as raw:
         site = Path(raw)
         (site/'http.c').write_bytes((ROOT/'release/script/http_main.c').read_bytes())

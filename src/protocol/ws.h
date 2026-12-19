@@ -25,6 +25,12 @@
 #define XS_WS_MAX_FIELDS		16
 #define XS_WS_MESSAGE_RETAIN_LIMIT	(256 * 1024)
 
+/* 每个 Worker 在本代只缓存一块空闲累积缓冲。正在拼接的消息独占自己的缓冲。 */
+typedef struct XS_WsCache {
+	unsigned char*	data;
+	size_t		capacity;
+} XS_WsCache;
+
 typedef struct XS_WsRuntime {
 	XS_ServerInfo*		pServer;
 	bool			bTls;
@@ -35,6 +41,9 @@ typedef struct XS_WsRuntime {
 	str			sProtocol;	/* ws_protocol 旋钮（可空） */
 	uint64			iMessageLimit;	/* effective limit shared with the native stream */
 	XS_ByteBudget		tMessageBudget;
+	XS_WsCache*		pCaches;
+	uint32			iCacheCount;
+	size_t			iCacheLimit;
 	XS_ConnRegistry		tRegistry;
 	XS_ServerGeneration*	pGeneration;
 } XS_WsRuntime;
@@ -47,6 +56,7 @@ typedef struct XS_WsConn {
 	xhttp1head		tHead;
 	xhttpfield		arrFields[XS_WS_MAX_FIELDS];
 	/* 消息累积器 */
+	XS_WsCache*		pCache;
 	unsigned char*		pMsg;
 	size_t			iMsgSize;
 	size_t			iMsgCap;
@@ -60,6 +70,21 @@ static xwsstream* XS_WsRef(XS_ConnRecord* pRecord)
 {
 	xwsstream* ws = ((XS_WsConn*)pRecord)->pWs;
 	return ws ? xrtWsStreamRef(ws) : NULL;
+}
+
+/* 保留缓冲计入单代额度，所有缓存合计至少留出一条最大消息的空间。
+ * 启用跨代总预算时不缓存，避免空闲代阻止其他服务接收消息。 */
+static void XS_WsCacheInit(XS_WsRuntime* rt)
+{
+	if ( g_XS_WsBudget.Limit ) return;
+	uint32 n = xrtNetEngineWorkerCount(rt->pServer->Engine);
+	if ( !n ) return;
+	uint64 limit = (rt->tMessageBudget.Limit - rt->iMessageLimit) / n;
+	if ( !limit ) return;
+	rt->pCaches = xrtCalloc(n, sizeof(*rt->pCaches));
+	if ( !rt->pCaches ) return;
+	rt->iCacheCount = n;
+	rt->iCacheLimit = limit > XS_WS_MESSAGE_RETAIN_LIMIT ? XS_WS_MESSAGE_RETAIN_LIMIT : (size_t)limit;
 }
 
 static bool XS_WsConnRetain(XS_WsConn* pConn)
@@ -92,6 +117,22 @@ static void XS_WsMessageFree(XS_WsConn* pConn)
 	pConn->pMsg = NULL;
 	pConn->iMsgCap = 0;
 	pConn->iMsgSize = 0;
+}
+
+/* 只在所属 Worker 上交还。分片期间若已有其他消息填回缓存，直接释放本块。 */
+static void XS_WsReturnMessage(XS_WsConn* pConn)
+{
+	XS_WsCache* cache = pConn->pCache;
+	pConn->iMsgSize = 0;
+	if ( !pConn->iMsgCap ) return;
+	if ( !cache || cache->data || pConn->iMsgCap > pConn->pRuntime->iCacheLimit ) {
+		XS_WsMessageFree(pConn);
+		return;
+	}
+	cache->data = pConn->pMsg;
+	cache->capacity = pConn->iMsgCap;
+	pConn->pMsg = NULL;
+	pConn->iMsgCap = 0;
 }
 
 static void XS_WsConnRelease(XS_WsConn* pConn)
@@ -281,6 +322,10 @@ static bool XS_WsUpgrade(XS_WsConn* pConn)
 		(void)xrtWsStreamAbort(pWs);
 		return false;
 	}
+	if ( pRuntime->pCaches ) {
+		uint32 i = xrtNetWorkerIndex(xrtWsStreamWorker(pWsGuard));
+		if ( i < pRuntime->iCacheCount ) pConn->pCache = &pRuntime->pCaches[i];
+	}
 	/* Attach 已成功后只能走 WS 终态；101 发送失败时不再发第二个 HTTP 响应。 */
 	if ( !XS_WsSendRaw(pConn, arrHead, iSize) ) {
 		(void)xrtWsStreamAbort(pWsGuard);
@@ -461,6 +506,14 @@ static void XS_WsOnMessageData(xwsstream* pStream, xbytesview Data, ptr pData)
 		XS_WsRejectMessage(pConn, pStream, 1009, XRT_STR_LITERAL("message too big"));
 		goto Done;
 	}
+	/* 到首段非空数据才取走缓存，容量与已预留的额度一起转移。 */
+	if ( !pConn->iMsgCap && iNeeded && pConn->pCache && pConn->pCache->data ) {
+		XS_WsCache* cache = pConn->pCache;
+		pConn->pMsg = cache->data;
+		pConn->iMsgCap = cache->capacity;
+		cache->data = NULL;
+		cache->capacity = 0;
+	}
 	if ( iNeeded > pConn->iMsgCap ) {
 		size_t iNewCap = pConn->iMsgCap > SIZE_MAX / 2 ?
 			SIZE_MAX : pConn->iMsgCap * 2u;
@@ -520,11 +573,7 @@ static void XS_WsOnMessageEnd(xwsstream* pStream, ptr pData)
 		}
 		XS_ScriptLeave(pPrevious);
 	}
-	pConn->iMsgSize = 0;
-	/* 小/中等消息复用累积器；单次大消息的峰值不保留到连接终态。 */
-	if ( pConn->iMsgCap > XS_WS_MESSAGE_RETAIN_LIMIT ) {
-		XS_WsMessageFree(pConn);
-	}
+	XS_WsReturnMessage(pConn);
 	XS_WsStreamCallbackLeave(pConn, pStream);
 }
 
@@ -721,6 +770,7 @@ static bool XS_WsStartEx(
 		snprintf(sErr, iErrCap, "ws_memory_limit must cover ws_message_limit and fit size_t"); return false;
 	}
 	XS_ByteBudgetInit(&pRuntime->tMessageBudget, iVal);
+	XS_WsCacheInit(pRuntime);
 	if ( !XS_CustomReadUIntDefault(pServer->Custom, "idle_timeout", &iVal,
 		XS_IDLE_TIMEOUT_DEFAULT_MS, sErr, iErrCap) ) return false;
 	if ( !XS_CustomReadUInt(pServer->Custom, "retire_timeout", &pRuntime->tRegistry.iRetireMs,
@@ -869,6 +919,13 @@ static void XS_WsUnit(void* data)
 	if ( pRuntime == NULL ) {
 		return;
 	}
+	for ( uint32 i = 0; i < pRuntime->iCacheCount; ++i ) {
+		XS_WsCache* cache = &pRuntime->pCaches[i];
+		if ( !cache->data ) continue;
+		xrtFree(cache->data);
+		XS_WsRelease(pRuntime, cache->capacity);
+	}
+	xrtFree(pRuntime->pCaches);
 	xrtFree(pRuntime->sProtocol);
 	XS_TlsTableUnit(&pRuntime->tTls);
 	if ( pRuntime->pListenerSlot != NULL ) {
