@@ -189,10 +189,17 @@ static size_t XS_HttpAvail(XS_HttpRecord* pRec)
 
 static xhttp1status XS_HttpParseHead(XS_HttpRecord* pRec, xhttp1errorinfo* pErr)
 {
+	/* 连续输入可直接借用到 PinHead。仅有跨块输入时才需逐行定位和合并。 */
+	const xnetbuf* buf = XS_HttpBuffer(pRec);
+	xnetspan span;
+	if ( xrtNetBufFront(buf, &span) && span.Size == xrtNetBufSize(buf) ) {
+		return xrtHttp1RequestParse((xbytesview){span.Data, span.Size},
+			&pRec->tHead, &pRec->pRuntime->tLimits, pErr);
+	}
 	if ( pRec->tReg.pTls != NULL ) {
 		return xrtHttp1RequestParseTls(pRec->tReg.pTls, &pRec->tHead, &pRec->pRuntime->tLimits, pErr);
 	}
-	return xrtHttp1RequestParseBuffer((xnetbuf*)xrtNetStreamBuffer(pRec->tReg.pTcp),
+	return xrtHttp1RequestParseBuffer((xnetbuf*)buf,
 		&pRec->tHead, &pRec->pRuntime->tLimits, pErr);
 }
 
@@ -1274,7 +1281,7 @@ static int XS_HttpBegin(XS_HttpRecord* r)
 {
 	XS_HttpRuntime* rt = r->pRuntime;
 	xhttpfield fields[XS_HTTP_MAX_FIELDS];
-	xhttp1errorinfo err;
+	xhttp1errorinfo err = {0};
 
 	r->iSite = 0;
 	r->tReg.pHost = r->pHost = rt->pDefaultHost;
@@ -1332,7 +1339,8 @@ static void XS_HttpProcess(XS_HttpRecord* pRec)
 		size_t wire = 0;
 		int status = 1;
 		if ( pRec->iPhase == XS_HTTP_HEAD ) {
-			if ( xrtAtomic32Load(&pRec->tReg.tProxyIdle,XMEMORY_ACQUIRE) && XS_HttpAvail(pRec) ) {
+			if ( !XS_HttpAvail(pRec) ) return;
+			if ( xrtAtomic32Load(&pRec->tReg.tProxyIdle,XMEMORY_ACQUIRE) ) {
 				uint32 phase=xrtAtomic32Exchange(&pRec->tReg.tProxyIdle,0,XMEMORY_ACQ_REL);
 				if ( phase==2 || XS_GenerationIsRetired(pRuntime->pGeneration) ) {
 					XS_HttpFinishRequestNow(pRec,true);
@@ -1340,7 +1348,7 @@ static void XS_HttpProcess(XS_HttpRecord* pRec)
 				}
 			}
 			if ( requests == 32 ) {
-				if ( !XS_HttpAvail(pRec) || XS_HttpYield(pRec) ) return;
+				if ( XS_HttpYield(pRec) ) return;
 				requests = 0;
 			}
 			++requests;

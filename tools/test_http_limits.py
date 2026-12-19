@@ -214,6 +214,15 @@ def exercise(port, secure, cfg, config):
             with connect(target, tls) as sock:
                 trickle(sock, prefix)
         with connect(target, tls) as sock:
+            # A head can end mid-block or cross into a later TCP read/TLS record.
+            # The last byte completes it with the next two requests in the same write.
+            fields = b"".join(b"X-Pad-%d: " % i + b"x" * 512 + b"\r\n" for i in range(20))
+            sock.sendall(REQUEST[:-2] + fields + b"\r")
+            time.sleep(.04)
+            sock.sendall(b"\n" + REQUEST * 2)
+            with sock.makefile("rb") as reader:
+                for _ in range(3):
+                    response(reader, 200, BODY)
             check_pipeline(sock, 129)
             time.sleep(.55)
             check_pipeline(sock, 1)
