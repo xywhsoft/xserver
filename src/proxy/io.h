@@ -20,6 +20,7 @@ struct XS_PLane {
 	xnetpost wake;
 	unsigned index, active, opened;
 	xatomic32 cached; /* Single writer. Other workers use the count only as a hint. */
+	uint64 lastGrant;
 	uint64 finished, cancelled, failures, reused, retries;
 	uint64 waitHistogram[18];
 	bool armed, registered;

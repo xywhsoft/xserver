@@ -542,6 +542,9 @@ static int XS_PAcquire(XS_PTx* t, uint64 now)
 		}
 		++l->opened;
 	}
+	/* A successful checkout advances the FIFO. Time spent behind this
+	 * request is not evidence that the next head lacks local capacity. */
+	l->lastGrant=now;
 	XS_PLeaveWait(t);
 	t->waitFor=XS_P_WAIT_NONE;
 	if ( !t->acquired ) t->acquired=now;
@@ -581,7 +584,13 @@ static void XS_PTick(XS_PWatch* w, uint64 now)
 	} else if ( !t->link && !t->draining ) {
 		/* Only the head can acquire capacity. Expire other entries in O(1). */
 		if ( t->waitPrev && w->lane->waitHead!=t && now-t->start<g->waitMs ) return;
-		if ( w->lane->waitHead==t && now>=t->start+XS_PROXY_TICK_MS ) XS_PJoinReady(w->lane);
+		/* A lane with a link can still be stalled (e.g. a long tunnel).
+		 * Allow up to half the queue budget, capped at four sweeps, since
+		 * its last grant before asking peers to give up a live link. */
+		uint32 grace=g->waitMs/2;
+		if ( grace>4*XS_PROXY_TICK_MS ) grace=4*XS_PROXY_TICK_MS;
+		if ( w->lane->waitHead==t && now>=t->start+XS_PROXY_TICK_MS &&
+		     now>=w->lane->lastGrant+grace ) XS_PJoinReady(w->lane);
 	} else if ( t->link && !t->link->connected ) {
 		if ( XS_PConnectExpired(t,now) ) t->error=504;
 		else return;

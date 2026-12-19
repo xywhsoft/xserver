@@ -548,6 +548,42 @@ class Proxy(unittest.TestCase):
         ports = self.exercise_queue_workers()
         self.assertLess(len(ports), self.group['max_waiting'] // 2)
 
+    def test_queue_tls_progress(self):
+        # One warm TLS link per worker. Requests near the tail of a healthy
+        # FIFO already waited through several sweeps before reaching its head.
+        class DelayedBackend(Backend):
+            disable_nagle_algorithm = True
+
+            def setup(self):
+                super().setup()
+                time.sleep(.03)
+                self.connection.do_handshake()
+
+            def do_GET(self):
+                time.sleep(.01)
+                super().do_GET()
+
+        self.use_https_backend(defer_handshake=True)
+        self.back.RequestHandlerClass = DelayedBackend
+        self.cfg['engine'].update(workers=2)
+        self.group.update(max_connections=2, max_waiting=48, queue_timeout=5000)
+        with self.running():
+            clients = [self.client() for _ in range(48)]
+            for c in clients:
+                c.connect()
+            ports = {json.loads(self.get('/warm', c)[1])[1] for c in clients[:2]}
+            self.assertEqual(len(ports), 2)
+            for i, c in enumerate(clients):
+                c.request('GET', f'/step/{i}', headers={'Host': 'api.test'})
+            for i, c in enumerate(clients):
+                res = c.getresponse()
+                self.assertEqual(res.status, 200)
+                path, port, *_ = json.loads(res.read())
+                self.assertEqual(path, f'/step/{i}')
+                ports.add(port)
+            # Allow occasional stalls without accepting repeated replacement.
+            self.assertLess(len(ports), len(clients) // 6, ports)
+
     def exercise_queue_workers(self):
         # Hold one worker's only upstream until both workers have queued work.
         self.cfg['engine']['workers'] = 2
