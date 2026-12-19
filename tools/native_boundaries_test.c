@@ -832,6 +832,44 @@ static bool active_writer(XS_ConnRecord* record, uint64 now, uint64* last)
 	return false;
 }
 
+static uint64 blockedSince;
+static bool drained_writer(XS_ConnRecord* record, uint64 now, uint64* last)
+{
+	XS_RegistryWriteDrained(record, now, last, &blockedSince);
+	return false;
+}
+
+static void check_write_drain(void)
+{
+	XS_ConnRegistry reg = {0};
+	XS_ConnRecord conn = {0};
+	xrtAtomic32Init(&conn.tApplicationIdle, 0);
+	xrtAtomic64Init(&conn.tLastActive, 100);
+	reg.iIdleMs = 400;
+	reg.procExpired = drained_writer;
+	/* The write completed between sweeps, before the next block was queued. */
+	blockedSince = 985;
+	assert(XS_RegistryDue(&reg, &conn, 1137) == XS_SWEEP_IDLE);
+	assert(!blockedSince);
+	assert(XS_RegistryDue(&reg, &conn, 1537) == XS_SWEEP_IDLE);
+	assert(XS_RegistryDue(&reg, &conn, 1538) == XS_SWEEP_CLOSE);
+	assert(XS_RegistryDue(&reg, &conn, 1537 + XS_STREAM_DRAIN_MS) == XS_SWEEP_ABORT);
+
+	/* The worker touched the connection after the sweep took its snapshot. */
+	uint64 last = 1137;
+	blockedSince = 1600;
+	xrtAtomic64Store(&conn.tLastActive, 2000, XMEMORY_RELAXED);
+	XS_RegistryWriteDrained(&conn, 1900, &last, &blockedSince);
+	assert(!blockedSince && last == 2000);
+	assert(xrtAtomic64Load(&conn.tLastActive, XMEMORY_RELAXED) == 2000);
+
+	reg.iIdleMs = 0;
+	blockedSince = 2100;
+	assert(XS_RegistryDue(&reg, &conn, 2200) == XS_SWEEP_IDLE);
+	assert(!blockedSince && xrtAtomic64Load(&conn.tLastActive, XMEMORY_RELAXED) == 2000);
+	puts("PASS write drain renews idle once and preserves a newer worker timestamp");
+}
+
 static void check_drain_deadlines(void)
 {
 	XS_ServerGeneration gen = {0};
@@ -1001,6 +1039,7 @@ int main(void)
 	check_head_probe();
 	check_chunked_probe();
 	check_proxy_sweep();
+	check_write_drain();
 	check_drain_deadlines();
 	check_closing_sweep();
 	check_retire_schedule(0);

@@ -163,6 +163,16 @@ static void XS_RegistryTouch(XS_ConnRecord* pRecord)
 	if ( tNow ) xrtAtomic64Store(&pRecord->tLastActive, tNow, XMEMORY_RELAXED);
 }
 
+/* 队列从有待发数据变为空也是一次写进度。后续空扫描不续期，
+ * 若 Worker 在本轮扫描中更新了时间，保留并采用它的新值。 */
+static void XS_RegistryWriteDrained(XS_ConnRecord* r, uint64 now, uint64* last, uint64* blockedSince)
+{
+	if ( !*blockedSince ) return;
+	*blockedSince = 0;
+	if ( *last && *last < now && xrtAtomic64CompareExchange(&r->tLastActive,
+	     last, now, XMEMORY_RELAXED, XMEMORY_RELAXED) ) *last = now;
+}
+
 static void XS_RegistryStopAccepting(XS_ConnRegistry* pReg)
 {
 	if ( pReg->pLock == NULL ) return;
@@ -204,7 +214,7 @@ static XS_SweepMode XS_RegistryDue(XS_ConnRegistry* p, XS_ConnRecord* r, uint64 
 		}
 	}
 	if ( xrtAtomic32Load(&r->tApplicationIdle, XMEMORY_ACQUIRE) ) return due;
-	/* 协议可用传输进度补充本轮的活动时间，不回写或覆盖 Worker 的新时间。 */
+	/* 协议可用传输进度补充本轮的活动时间。队列排空时按快照更新，供下一轮使用。 */
 	uint64 last = p->iIdleMs ? xrtAtomic64Load(&r->tLastActive, XMEMORY_RELAXED) : 0;
 	if ( p->procExpired && p->procExpired(r, now, &last) ) return XS_SWEEP_ABORT;
 	if ( !p->iIdleMs ) return due;

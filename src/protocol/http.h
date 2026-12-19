@@ -1232,7 +1232,7 @@ static bool XS_HttpExpired(XS_ConnRecord* reg, uint64 now, uint64* last)
 	if ( !send && !idle ) return false;
 	size_t pending = reg->pTcp ? xrtNetStreamPending(reg->pTcp) : xrtTlsStreamPending(reg->pTls);
 	if ( !pending ) {
-		if ( r->iBlockedSince ) r->iBlockedSince = 0;
+		XS_RegistryWriteDrained(reg, now, last, &r->iBlockedSince);
 		return false;
 	}
 	xnetstreamstats stats;
