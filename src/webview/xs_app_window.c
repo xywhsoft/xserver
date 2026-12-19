@@ -249,11 +249,13 @@ enum { XS_APP_FB_ASK = 0, XS_APP_FB_SILENT, XS_APP_FB_HEADLESS };
 enum { XS_APP_NAV_LOADING = 0, XS_APP_NAV_URL, XS_APP_NAV_FAIL, XS_APP_NAV_SHUTDOWN };
 
 typedef struct XS_AppWindow {
-	XS_ServerInfo*		pServer;	/* 配置快照借用，只读 */
+	char*			sName;		/* 窗口独立拥有，可跨越服务换代 */
+	uint32			iServer;	/* 仅在开放重载前首次导航时使用 */
 	HANDLE			hThread;
-	volatile void*		pWebview;	/* 仅 UI 线程写，创建完成后其余线程可读 */
-	volatile LONG		iNavState;	/* XS_APP_NAV_* */
-	HWND			hWnd;		/* 同上 */
+	SRWLOCK			tLock;		/* 串行化 dispatch 与 UI 撤销句柄 */
+	void*			pWebview;
+	LONG			iNavState;	/* XS_APP_NAV_* */
+	HWND			hWnd;
 	WNDPROC			pOrigProc;	/* close=hide 子类化原_proc */
 	char			sTitle[128];
 	char			sTargetUrl[1024];	/* 状态缓冲：写缓冲在置状态之前 */
@@ -261,7 +263,6 @@ typedef struct XS_AppWindow {
 	int			iWidth, iHeight, iMinWidth, iMinHeight;
 	int			iClose;
 	int			iDebug;
-	volatile LONG		iAlive;
 } XS_AppWindow;
 
 static XS_AppWindow g_tWindows[XS_MAX_APP_WINDOWS];
@@ -269,6 +270,7 @@ static int g_iWindowCount;
 static volatile LONG g_iLiveStopWindows;	/* close=stop 存活计数 */
 static HANDLE g_hSingleMutex, g_hWakeEvent;
 static void* g_pWaitRegistration;
+static HANDLE g_hAutoClose, g_hCancelAutoClose;
 
 /* 与 lib/webview webview_hint_t 数值对齐：NONE=0 MIN=1 MAX=2 FIXED=3。
  * MIN 误写为 3（FIXED）会把窗口缩到 min 尺寸并剥掉 WS_THICKFRAME。 */
@@ -382,25 +384,17 @@ static void app_state_save(HWND hWnd, const char* sName)
 	fclose(f);
 }
 
-/* 按 HWND 反查窗口记录：不能占用窗口的 GWLP_USERDATA（WebView2 内部槽位，
-   抢占会在 STOP 模式关闭路径崩溃——实测 c0000005）。 */
-static XS_AppWindow* app_win_by_hwnd(HWND hWnd)
-{
-	int i;
-
-	for ( i = 0; i < g_iWindowCount; i++ )
-		if ( g_tWindows[i].hWnd == hWnd && g_tWindows[i].iAlive )
-			return &g_tWindows[i];
-	return NULL;
-}
+/* 用独立属性关联 UI 线程的窗口，保留 WebView2 自用的 GWLP_USERDATA。 */
+static const WCHAR g_sWindowProp[] = L"xs.AppWindow";
 
 static LRESULT CALLBACK app_wnd_proc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 {
-	XS_AppWindow* pWin = app_win_by_hwnd(hWnd);
+	XS_AppWindow* pWin = (XS_AppWindow*)GetPropW(hWnd, g_sWindowProp);
+	if ( uMsg == WM_NCDESTROY ) RemovePropW(hWnd, g_sWindowProp);
 
 	/* 关闭前保存窗口状态（此刻窗口仍存活，矩形可读） */
 	if ( pWin != NULL && uMsg == WM_CLOSE )
-		app_state_save(hWnd, pWin->pServer->Name);
+		app_state_save(hWnd, pWin->sName);
 	if ( pWin != NULL && uMsg == WM_CLOSE
 		&& pWin->iClose == XS_APP_CLOSE_HIDE ) {
 		ShowWindow(hWnd, SW_HIDE);
@@ -419,54 +413,59 @@ static DWORD WINAPI app_ui_thread(LPVOID pParam)
 
 	/* webview 官方契约：STA 前置（设计 §14 M0 记录第 3 条） */
 	CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
-	pWin->pWebview = xsWvCreate(pWin->iDebug);
-	if ( pWin->pWebview == NULL ) {
+	void* pWebview = xsWvCreate(pWin->iDebug);
+	if ( pWebview == NULL ) {
 		printf("[xs] app '%s': webview create failed, headless\n",
-			pWin->pServer->Name);
+			pWin->sName);
 		CoUninitialize();
 		if ( pWin->iClose == XS_APP_CLOSE_STOP )
 			InterlockedDecrement(&g_iLiveStopWindows);
-		pWin->iAlive = 0;
 		return 0;
 	}
-	xsWvSetTitle((void*)pWin->pWebview, pWin->sTitle);
+	xsWvSetTitle(pWebview, pWin->sTitle);
 	if ( pWin->iWidth > 0 && pWin->iHeight > 0 )
-		xsWvSetSize((void*)pWin->pWebview, pWin->iWidth, pWin->iHeight, WV_HINT_NONE);
+		xsWvSetSize(pWebview, pWin->iWidth, pWin->iHeight, WV_HINT_NONE);
 	if ( pWin->iMinWidth > 0 && pWin->iMinHeight > 0 )
-		xsWvSetSize((void*)pWin->pWebview, pWin->iMinWidth, pWin->iMinHeight, WV_HINT_MIN);
-	pWin->hWnd = (HWND)xsWvGetWindow((void*)pWin->pWebview);
+		xsWvSetSize(pWebview, pWin->iMinWidth, pWin->iMinHeight, WV_HINT_MIN);
+	HWND hWnd = (HWND)xsWvGetWindow(pWebview);
 	/* 常驻子类化：hide 语义 + 所有窗口的关闭前状态保存 */
-	if ( pWin->hWnd != NULL ) {
+	if ( hWnd != NULL && SetPropW(hWnd, g_sWindowProp, (HANDLE)pWin) ) {
 		int x = 0, y = 0, w = 0, h = 0, m = 0;
 
-		if ( app_state_load(pWin->pServer->Name, &x, &y, &w, &h, &m) ) {
-			SetWindowPos(pWin->hWnd, NULL, x, y, w, h,
+		if ( app_state_load(pWin->sName, &x, &y, &w, &h, &m) ) {
+			SetWindowPos(hWnd, NULL, x, y, w, h,
 				SWP_NOZORDER | SWP_NOACTIVATE);
-			if ( m ) ShowWindow(pWin->hWnd, SW_MAXIMIZE);
+			if ( m ) ShowWindow(hWnd, SW_MAXIMIZE);
 		}
-		pWin->pOrigProc = (WNDPROC)SetWindowLongPtrW(pWin->hWnd,
+		pWin->pOrigProc = (WNDPROC)SetWindowLongPtrW(hWnd,
 			GWLP_WNDPROC, (LONG_PTR)app_wnd_proc);
 	}
 	/* 创建完成，自查导航状态：早于本线程完成的通知在此生效 */
-	iState = InterlockedCompareExchange(&pWin->iNavState, 0, 0);
+	AcquireSRWLockExclusive(&pWin->tLock);
+	pWin->hWnd = hWnd;
+	pWin->pWebview = pWebview;
+	iState = pWin->iNavState;
+	ReleaseSRWLockExclusive(&pWin->tLock);
 	if ( iState == XS_APP_NAV_URL )
-		xsWvNavigate((void*)pWin->pWebview, pWin->sTargetUrl);
+		xsWvNavigate(pWebview, pWin->sTargetUrl);
 	else if ( iState == XS_APP_NAV_FAIL )
-		xsWvNavigate((void*)pWin->pWebview, pWin->sFailPage);
+		xsWvNavigate(pWebview, pWin->sFailPage);
 	else if ( iState == XS_APP_NAV_SHUTDOWN )
-		xsWvTerminate((void*)pWin->pWebview);
+		xsWvTerminate(pWebview);
 	else
-		xsWvNavigate((void*)pWin->pWebview, g_sLoadingPage);
+		xsWvNavigate(pWebview, g_sLoadingPage);
 	if ( iState != XS_APP_NAV_SHUTDOWN )
-		xsWvRun((void*)pWin->pWebview);	/* 窗口销毁（或 dispatch 终止）时返回 */
-	xsWvDestroy((void*)pWin->pWebview);
+		xsWvRun(pWebview);	/* 窗口销毁（或 dispatch 终止）时返回 */
+	AcquireSRWLockExclusive(&pWin->tLock);
 	pWin->pWebview = NULL;
+	pWin->hWnd = NULL;
+	ReleaseSRWLockExclusive(&pWin->tLock);
+	xsWvDestroy(pWebview);
 	CoUninitialize();
 	if ( pWin->iClose == XS_APP_CLOSE_STOP
 		&& InterlockedDecrement(&g_iLiveStopWindows) == 0 ) {
 		XS_RequestStop();	/* 全部 stop 型窗口已关闭：请求优雅停机 */
 	}
-	pWin->iAlive = 0;
 	return 0;
 }
 
@@ -506,10 +505,13 @@ static void app_job_show(void* pWv, void* pArg)
 	}
 }
 
-static void app_dispatch(XS_AppWindow* pWin, void (*pFn)(void*, void*), void* pArg)
+/* 锁内发布状态或投递任务，避免投给已销毁或尚未就绪的 WebView。 */
+static void app_dispatch(XS_AppWindow* pWin, LONG iState, void (*pFn)(void*, void*))
 {
-	if ( pWin != NULL && pWin->pWebview != NULL )
-		xsWvDispatch((void*)pWin->pWebview, pFn, pArg);
+	AcquireSRWLockExclusive(&pWin->tLock);
+	pWin->iNavState = iState;
+	if ( pWin->pWebview != NULL ) xsWvDispatch(pWin->pWebview, pFn, pWin);
+	ReleaseSRWLockExclusive(&pWin->tLock);
 }
 
 /* 唤起事件（线程池回调）：marshal 到各 UI 线程显示 hide 窗口 */
@@ -521,10 +523,11 @@ static VOID CALLBACK app_wake_cb(PVOID pParam, BOOLEAN bTimeout)
 	for ( i = 0; i < g_iWindowCount; i++ ) {
 		XS_AppWindow* pWin = &g_tWindows[i];
 
-		if ( pWin->iClose == XS_APP_CLOSE_HIDE && pWin->iAlive
-			&& pWin->hWnd != NULL ) {
-			app_dispatch(pWin, app_job_show, pWin->hWnd);
-		}
+		if ( pWin->iClose != XS_APP_CLOSE_HIDE ) continue;
+		AcquireSRWLockShared(&pWin->tLock);
+		if ( pWin->pWebview && pWin->hWnd )
+			xsWvDispatch(pWin->pWebview, app_job_show, pWin->hWnd);
+		ReleaseSRWLockShared(&pWin->tLock);
 	}
 }
 
@@ -574,14 +577,13 @@ static DWORD WINAPI app_autoclose_thread(LPVOID pParam)
 {
 	int i;
 
-	Sleep((int)(intptr_t)pParam);
+	if ( WaitForSingleObject(g_hCancelAutoClose, (DWORD)(intptr_t)pParam) != WAIT_TIMEOUT ) return 0;
 	for ( i = 0; i < g_iWindowCount; i++ ) {
 		XS_AppWindow* pWin = &g_tWindows[i];
 
-		if ( pWin->hWnd != NULL )
-			PostMessageW(pWin->hWnd, WM_CLOSE, 0, 0);
-		else if ( pWin->pWebview != NULL )
-			app_dispatch(pWin, app_job_terminate, NULL);
+		AcquireSRWLockShared(&pWin->tLock);
+		if ( pWin->hWnd ) PostMessageW(pWin->hWnd, WM_CLOSE, 0, 0);
+		ReleaseSRWLockShared(&pWin->tLock);
 	}
 	return 0;
 }
@@ -714,11 +716,16 @@ void XS_AppWindowOpen(XS_App* pApp)
 			continue;
 		pWin = &g_tWindows[g_iWindowCount];
 		ZeroMemory(pWin, sizeof *pWin);
-		pWin->pServer = pServer;
+		InitializeSRWLock(&pWin->tLock);
+		pWin->sName = xrtStrDup(pServer->Name);
+		if ( !pWin->sName ) {
+			printf("[xs] app '%s': cannot copy window name, headless\n", pServer->Name);
+			continue;
+		}
+		pWin->iServer = i;
 		pCfg = app_window_object(pServer);
 		if ( pCfg != NULL ) {
 			app_cfg_str(pCfg, "title", pWin->sTitle, sizeof pWin->sTitle, "xs app");
-			app_cfg_str(pCfg, "url", pWin->sTargetUrl, sizeof pWin->sTargetUrl, "/");
 			pWin->iWidth = app_cfg_int(pCfg, "width", 1280, 200, 32767);
 			pWin->iHeight = app_cfg_int(pCfg, "height", 800, 200, 32767);
 			pWin->iMinWidth = app_cfg_int(pCfg, "min_width", 0, 0, 32767);
@@ -730,21 +737,20 @@ void XS_AppWindowOpen(XS_App* pApp)
 		}
 		else {
 			snprintf(pWin->sTitle, sizeof pWin->sTitle, "xs app");
-			snprintf(pWin->sTargetUrl, sizeof pWin->sTargetUrl, "/");
 			pWin->iWidth = 1280;
 			pWin->iHeight = 800;
 			pWin->iClose = XS_APP_CLOSE_STOP;
 		}
-		pWin->iAlive = 1;
 		if ( pWin->iClose == XS_APP_CLOSE_STOP )
-			g_iLiveStopWindows++;
+			InterlockedIncrement(&g_iLiveStopWindows);
 		pWin->hThread = CreateThread(NULL, 0, app_ui_thread, pWin, 0, NULL);
 		if ( pWin->hThread == NULL ) {
 			printf("[xs] app '%s': UI thread create failed, headless\n",
 				pServer->Name);
 			if ( pWin->iClose == XS_APP_CLOSE_STOP )
 				InterlockedDecrement(&g_iLiveStopWindows);
-			pWin->iAlive = 0;
+			xrtFree(pWin->sName);
+			pWin->sName = NULL;
 			continue;
 		}
 		g_iWindowCount++;
@@ -772,9 +778,9 @@ void XS_AppWindowOpen(XS_App* pApp)
 		int iMs = atoi(getenv("XS_APP_AUTOCLOSE_MS"));
 
 		if ( iMs > 0 ) {
-			HANDLE h = CreateThread(NULL, 0, app_autoclose_thread,
+			g_hCancelAutoClose = CreateEventW(NULL, TRUE, FALSE, NULL);
+			if ( g_hCancelAutoClose ) g_hAutoClose = CreateThread(NULL, 0, app_autoclose_thread,
 				(LPVOID)(intptr_t)iMs, 0, NULL);
-			if ( h != NULL ) CloseHandle(h);
 		}
 	}
 }
@@ -783,20 +789,15 @@ void XS_AppWindowNavigate(XS_App* pApp)
 {
 	int i;
 
-	(void)pApp;
 	for ( i = 0; i < g_iWindowCount; i++ ) {
 		XS_AppWindow* pWin = &g_tWindows[i];
 		char sUrl[1024];
 
-		XS_AppUrlBuild(pWin->pServer, sUrl, sizeof sUrl);
-		/* 先写缓冲后置状态（Interlocked 全屏障），UI 线程创建完成
-		 * 后自查生效；若窗口已就绪则直接 dispatch 导航 */
+		XS_AppUrlBuild(pApp->Servers[pWin->iServer], sUrl, sizeof sUrl);
 		snprintf(pWin->sTargetUrl, sizeof pWin->sTargetUrl, "%s", sUrl);
-		InterlockedExchange(&pWin->iNavState, XS_APP_NAV_URL);
-		if ( pWin->iAlive && pWin->pWebview != NULL )
-			app_dispatch(pWin, app_job_navigate, pWin);
+		app_dispatch(pWin, XS_APP_NAV_URL, app_job_navigate);
 		printf("[xs] app '%s': frontend ready -> %s\n",
-			pWin->pServer->Name, sUrl);
+			pWin->sName, sUrl);
 	}
 }
 
@@ -810,9 +811,7 @@ void XS_AppWindowFail(const char* sErr)
 		app_error_page((sErr != NULL && sErr[0] != '\0') ? sErr
 			: "服务装配失败，详见控制台日志", pWin->sFailPage,
 			sizeof pWin->sFailPage);
-		InterlockedExchange(&pWin->iNavState, XS_APP_NAV_FAIL);
-		if ( pWin->iAlive && pWin->pWebview != NULL )
-			app_dispatch(pWin, app_job_fail, pWin);
+		app_dispatch(pWin, XS_APP_NAV_FAIL, app_job_fail);
 	}
 }
 
@@ -830,25 +829,36 @@ void XS_AppWindowClose(void)
 {
 	int i;
 
-	/* 先置 SHUTDOWN 状态：仍在初始化的窗口创建完成后自查即自行终止；
-	 * 已就绪的窗口经 dispatch 在 UI 线程终止（M0 实测结论）。 */
-	for ( i = 0; i < g_iWindowCount; i++ ) {
-		XS_AppWindow* pWin = &g_tWindows[i];
-
-		InterlockedExchange(&pWin->iNavState, XS_APP_NAV_SHUTDOWN);
-		if ( pWin->iAlive && pWin->pWebview != NULL )
-			app_dispatch(pWin, app_job_terminate, NULL);
-	}
-	for ( i = 0; i < g_iWindowCount; i++ ) {
-		if ( g_tWindows[i].hThread != NULL ) {
-			WaitForSingleObject(g_tWindows[i].hThread, 5000);
-			CloseHandle(g_tWindows[i].hThread);
-			g_tWindows[i].hThread = NULL;
-		}
-	}
 	if ( g_pWaitRegistration != NULL ) {
 		UnregisterWaitEx((HANDLE)g_pWaitRegistration, INVALID_HANDLE_VALUE);
 		g_pWaitRegistration = NULL;
 	}
+	if ( g_hCancelAutoClose ) {
+		SetEvent(g_hCancelAutoClose);
+		if ( g_hAutoClose ) {
+			WaitForSingleObject(g_hAutoClose, INFINITE);
+			CloseHandle(g_hAutoClose);
+			g_hAutoClose = NULL;
+		}
+		CloseHandle(g_hCancelAutoClose);
+		g_hCancelAutoClose = NULL;
+	}
+	for ( i = 0; i < g_iWindowCount; i++ )
+		app_dispatch(&g_tWindows[i], XS_APP_NAV_SHUTDOWN, app_job_terminate);
+	for ( i = 0; i < g_iWindowCount; i++ ) {
+		XS_AppWindow* pWin = &g_tWindows[i];
+		if ( WaitForSingleObject(pWin->hThread, INFINITE) != WAIT_OBJECT_0 ) {
+			fprintf(stderr, "[xs] app '%s': UI thread wait failed (%lu)\n",
+				pWin->sName, (unsigned long)GetLastError());
+			continue;	/* 未确认退出时保留窗口独立拥有的数据。 */
+		}
+		CloseHandle(pWin->hThread);
+		pWin->hThread = NULL;
+		xrtFree(pWin->sName);
+		pWin->sName = NULL;
+	}
+	if ( g_hWakeEvent ) CloseHandle(g_hWakeEvent);
+	if ( g_hSingleMutex ) CloseHandle(g_hSingleMutex);
+	g_hWakeEvent = g_hSingleMutex = NULL;
 	g_iWindowCount = 0;
 }

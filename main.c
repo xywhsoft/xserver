@@ -307,6 +307,7 @@ int main(int argc, char** argv)
 	int iExit = 1;
 	XS_App tApp;
 	char sConfigPath[4200];
+	bool bFrontendOpen = false;
 	const char* sArgConfig = NULL;
 	char** pOwnedArgv = NULL;
 	int iOwnedArgc = 0;
@@ -497,9 +498,11 @@ int main(int argc, char** argv)
 
 	/* app 前端：loading 窗先于引擎启动（设计 §4 缝合点①）；
 	 * 二次实例在此退出（唤醒信号已发给首实例）。 */
+	bFrontendOpen = true;
 	XS_AppFrontendInit(&tApp);
 	if ( g_XS_Stop ) {
 		printf("[xs] bye (secondary instance)\n");
+		XS_AppFrontendUnit();
 		XS_ConfigFree(&tApp);
 		return XS_MainExit(0, pOwnedArgv, iOwnedArgc);
 	}
@@ -550,13 +553,14 @@ int main(int argc, char** argv)
 		if ( !g_GuardBus->workers || g_GuardBus->workers>XS_GUARD_WORKERS ) goto Drain;
 		XS_GuardPublish(&tApp);
 	}
-	XS_ReloadRuntimeStart();
 	if ( !XS_AcmeDaemonStart(&tApp, tApp.Acme,
 		tApp.ParseError, sizeof(tApp.ParseError)) ) {
 		printf("[xs] %s\n", tApp.ParseError);
 		/* 续签守护失败不阻断服务：证书维持现状，重启后重试 */
 	}
 	XS_AppFrontendReady(&tApp);
+	/* 窗口与证书索引不再借用初始拓扑后才受理重载。 */
+	XS_ReloadRuntimeStart();
 
 	/* 信号与待机 */
 #if defined(_WIN32) || defined(_WIN64)
@@ -584,10 +588,11 @@ int main(int argc, char** argv)
 	 * 退役 custom → 排空 reaper 上的 ServiceUnit/终析构 → 配置释放。 */
 	if ( g_GuardBus ) XS_GWRITE(g_GuardBus->stopping,1);
 	printf("[xs] stopping\n");
-	XS_AppFrontendUnit();
-	XS_AcmeDaemonStop();	/* 先于服务排空：续签写盘+刷新链不再触达拓扑 */
 	iExit = 0;
 Drain:
+	XS_AppFrontendUnit();
+	bFrontendOpen = false;
+	XS_AcmeDaemonStop();	/* 先于服务排空，等待在途续签结束。 */
 	/* 装配失败时也停止跟踪脚本，保留 supervisor 的 startup_failed 分类。 */
 	if ( g_GuardBus && !XS_GREAD(g_GuardBus->ready) ) XS_GWRITE(g_GuardBus->failed,1);
 	XS_ServersDrain(&tApp);
@@ -615,6 +620,7 @@ StopEngine:
 		XS_EngineDestroy(&tApp);
 	}
 FreeConfig:
+	if ( bFrontendOpen ) XS_AppFrontendUnit();
 	XS_ConfigFree(&tApp);
 	if ( iExit == 0 ) printf("[xs] bye\n");
 	return XS_MainExit(iExit, pOwnedArgv, iOwnedArgc);

@@ -5,6 +5,7 @@
 #define XS_USE_XACME
 #define XACME_MODULE_ALL
 #include "src/core/config.h"
+#include "src/core/appnode.h"
 #include "src/runtime/generation.h"
 #include "src/runtime/byte_budget.h"
 #define XS_VFS_IMPLEMENTATION
@@ -322,6 +323,26 @@ static void check_config_ownership(void)
 	puts("PASS detached server and host configuration lifetime");
 }
 
+static void check_window_url(void)
+{
+	XS_ServerInfo s = {0};
+	char url[1024];
+	s.Custom = xrtJsonParse(xrtStrView("{\"window\":{\"url\":\"index.html\"}}"));
+	s.IP = "::1";
+	s.PortBound = 12345;
+	XS_AppUrlBuild(&s, url, sizeof(url));
+	assert(!strcmp(url, "http://[::1]:12345/index.html"));
+	s.IP = "127.0.0.1";
+	XS_AppUrlBuild(&s, url, sizeof(url));
+	assert(!strcmp(url, "http://127.0.0.1:12345/index.html"));
+	xrtValueRelease(s.Custom);
+	s.Custom = xrtJsonParse(xrtStrView("{\"window\":{\"url\":\"https://example.invalid/\"}}"));
+	XS_AppUrlBuild(&s, url, sizeof(url));
+	assert(!strcmp(url, "https://example.invalid/"));
+	xrtValueRelease(s.Custom);
+	puts("PASS app URL assembly");
+}
+
 static int32 race_cache(ptr arg)
 {
 	unsigned start = *(unsigned*)arg;
@@ -570,6 +591,7 @@ int main(void)
 	assert(!XS_TextValid("a\0b", 3, 3));
 	assert(xrtMemDebugEnable(true));
 	check_labels();
+	check_window_url();
 	check_config_ownership();
 	check_acme();
 	check_config(valid_config, true, "");

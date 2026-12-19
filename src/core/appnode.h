@@ -31,35 +31,15 @@ static bool XS_ServerIsApp(const XS_ServerInfo* pServer)
 }
 
 /* window 描述符为固化字段（设计 §3）：reload 改动不生效也不参与端点判定，
- * 但必须明确提示需重启——序列化两侧 Custom.window 对比（提示性日志，
- * 键序极端差异下的误报无害）。仅在新旧皆为 app 服务时调用。 */
+ * 变更时明确提示需重启。仅在新旧皆为 app 服务时调用。 */
 static void XS_AppWindowDiffNote(const XS_ServerInfo* pOld, const XS_ServerInfo* pNew)
 {
 	xvalue* pWinA = (pOld->Custom != NULL)
 		? xrtValueObjectGet(pOld->Custom, XRT_STR_LITERAL("window")) : NULL;
 	xvalue* pWinB = (pNew->Custom != NULL)
 		? xrtValueObjectGet(pNew->Custom, XRT_STR_LITERAL("window")) : NULL;
-	str sA = NULL, sB = NULL;
 
-	if ( (pWinA == NULL) != (pWinB == NULL)
-		|| (pWinA != NULL && xrtValueType(pWinA) != XVALUE_OBJECT)
-		|| (pWinB != NULL && xrtValueType(pWinB) != XVALUE_OBJECT) ) {
-		/* 一侧无 window 或类型异常：视为变更提示 */
-	}
-	else if ( pWinA != NULL ) {
-		sA = xrtJsonStringify(pWinA, false, NULL);
-		sB = xrtJsonStringify(pWinB, false, NULL);
-		if ( sA != NULL && sB != NULL && strcmp(sA, sB) == 0 ) {
-			xrtFree(sA);
-			xrtFree(sB);
-			return;	/* 未变更 */
-		}
-	}
-	else {
-		return;	/* 双侧均无 window */
-	}
-	xrtFree((void*)sA);
-	xrtFree((void*)sB);
+	if ( pWinA == pWinB || (pWinA && pWinB && xrtValueEqual(pWinA, pWinB)) ) return;
 	printf("[xs] app '%s': window fields changed; restart required to apply\n",
 		pNew->Name != NULL ? pNew->Name : "?");
 }
@@ -89,9 +69,10 @@ static void XS_AppUrlBuild(const XS_ServerInfo* pServer, char* sOut, size_t iCap
 		snprintf(sOut, iCap, "%s", sUrl);
 		return;
 	}
-	snprintf(sOut, iCap, "http://%s:%u%s", sIp,
+	bool bIPv6 = strchr(sIp, ':') != NULL && sIp[0] != '[';
+	snprintf(sOut, iCap, "http://%s%s%s:%u%s%s", bIPv6 ? "[" : "", sIp, bIPv6 ? "]" : "",
 		(unsigned int)(pServer->PortBound != 0 ? pServer->PortBound
-			: pServer->Port), sUrl);
+			: pServer->Port), sUrl[0] == '/' ? "" : "/", sUrl);
 }
 
 #if defined(XS_USE_WEBVIEW) && defined(_WIN32)
