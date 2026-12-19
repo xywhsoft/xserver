@@ -80,10 +80,10 @@ def upgrade_ws(sock):
 
 
 @contextlib.contextmanager
-def ws_site(exe, packed, *, process, service, message):
+def ws_site(exe, packed, *, process, service, message, source=WS_SOURCE):
     with tempfile.TemporaryDirectory(prefix='xs-ws-budgets-') as raw:
         site = Site(exe, Path(raw))
-        (site.site/'app.c').write_text(WS_SOURCE, encoding='utf-8')
+        (site.site/'app.c').write_text(source, encoding='utf-8')
         site.data = {'engine': {'workers': 2, 'ws_memory_limit': process}, 'services': [
             {'class': 'ws', 'name': 'ws', 'ip': '127.0.0.1', 'port': site.port,
              'ws_message_limit': message, 'ws_memory_limit': service, 'devfile': 'app.c'}]}
@@ -157,11 +157,48 @@ def completed_messages(exe, packed):
                         assert receive_frame(clients[i]) == (2, bytes([i])*333+b'end')
 
 
+def unhandled_messages(exe, packed):
+    text_only = r'''
+#include <xsbase.h>
+void WsText(XS_HostInfo* host, xwsstream* ws, xstrview text) {
+    (void)host; (void)xrtWsStreamText(ws, text);
+}
+'''
+    for source, handled, ignored in [(WS_SOURCE, 2, 1), (text_only, 1, 2)]:
+        with ws_site(exe, packed, process=4096, service=4096, message=4096, source=source) as port:
+            with connect_ws(port) as first, connect_ws(port) as second:
+                # The ignored prefix must leave room for a complete application message.
+                send_frame(first, ignored, b'a'*4096, final=False)
+                send_frame(first, 9, b'barrier')
+                assert receive_frame(first) == (10, b'barrier')
+                send_frame(second, handled, b'b'*4096, final=False)
+                send_frame(second, 9, b'barrier')
+                assert receive_frame(second) == (10, b'barrier')
+                # The ignored opcode is still allowed while that budget is full.
+                send_frame(first, 0)
+                send_frame(first, ignored, b'ignored')
+                send_frame(first, 9, b'next')
+                assert receive_frame(first) == (10, b'next')
+                send_frame(second, 0)
+                assert receive_frame(second) == (handled, b'b'*4096)
+                send_frame(second, 9, b'done')
+                assert receive_frame(second) == (10, b'done')
+                send_frame(first, handled, b'echo')
+                assert receive_frame(first) == (handled, b'echo')
+                # XRT must still enforce the per-message size limit.
+                send_frame(first, ignored, b'x'*4097)
+                code, data = receive_frame(first)
+                assert code == 8 and int.from_bytes(data[:2], 'big') == 1009
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--exe', type=Path, required=True)
     args = parser.parse_args()
     exe = args.exe.resolve()
+    for packed in (False, True):
+        unhandled_messages(exe, packed)
+    print('PASS WS skips unhandled payloads without bypassing message size limits')
     for packed in (False, True):
         rejected_fragment(exe, packed)
     print('PASS rejected WS fragments release memory before close acknowledgement')

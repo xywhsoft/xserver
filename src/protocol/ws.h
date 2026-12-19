@@ -63,7 +63,7 @@ typedef struct XS_WsConn {
 	uint8			iMsgOpcode;
 	bool			bUpgradeStarted;
 	bool			bHandshakeDone;
-	bool			bMessageFailed;
+	bool			bSkipMessage;
 } XS_WsConn;
 
 static xwsstream* XS_WsRef(XS_ConnRecord* pRecord)
@@ -474,14 +474,18 @@ static void XS_WsOnMessageBegin(xwsstream* pStream, const xwsmessageinfo* pInfo,
 	XS_RegistryTouch(&pConn->tReg);
 	pConn->iMsgSize = 0;
 	pConn->iMsgOpcode = pInfo->Opcode;
-	pConn->bMessageFailed = false;
+	/* 脚本在升级时固定。未导出对应回调时只由 xrt 解析并校验消息。 */
+	XS_ScriptRuntime* script = pConn->tReg.pScript;
+	pConn->bSkipMessage = !script ||
+		!((pInfo->Opcode == XWS_OPCODE_TEXT && script->procWsText) ||
+		  (pInfo->Opcode == XWS_OPCODE_BINARY && script->procWsBinary));
 	XS_WsStreamCallbackLeave(pConn, pStream);
 }
 
 /* 消息已无法投递，先归还累积缓冲。对端可能迟迟不确认关闭。 */
 static void XS_WsRejectMessage(XS_WsConn* pConn, xwsstream* pStream, uint16 code, xstrview reason)
 {
-	pConn->bMessageFailed = true;
+	pConn->bSkipMessage = true;
 	XS_WsMessageFree(pConn);
 	(void)xrtWsStreamClose(pStream, code, reason);
 }
@@ -495,7 +499,7 @@ static void XS_WsOnMessageData(xwsstream* pStream, xbytesview Data, ptr pData)
 	if ( !XS_WsStreamCallbackEnter(pConn, pStream) ) return;
 	iLimit = pConn->pRuntime->iMessageLimit;
 	XS_RegistryTouch(&pConn->tReg);
-	if ( pConn->bMessageFailed ) goto Done;
+	if ( pConn->bSkipMessage ) goto Done;
 	if ( Data.Size > SIZE_MAX - pConn->iMsgSize ) {
 		XS_WsRejectMessage(pConn, pStream, 1009, XRT_STR_LITERAL("message too big"));
 		goto Done;
@@ -558,13 +562,13 @@ static void XS_WsOnMessageEnd(xwsstream* pStream, ptr pData)
 	if ( !XS_WsStreamCallbackEnter(pConn, pStream) ) return;
 	pScript = pConn->tReg.pScript;
 	XS_RegistryTouch(&pConn->tReg);
-	if ( !pConn->bMessageFailed && pScript != NULL ) {
+	if ( !pConn->bSkipMessage ) {
 		XS_ScriptRuntime* pPrevious = XS_ScriptEnter(pScript);
 
-		if ( pConn->iMsgOpcode == XWS_OPCODE_TEXT && pScript->procWsText != NULL ) {
+		if ( pConn->iMsgOpcode == XWS_OPCODE_TEXT ) {
 			pScript->procWsText(pConn->tReg.pHost, pStream,
 				xrtStrViewN((cstr)pConn->pMsg, pConn->iMsgSize));
-		} else if ( pConn->iMsgOpcode == XWS_OPCODE_BINARY && pScript->procWsBinary != NULL ) {
+		} else {
 			xbytesview tData;
 
 			tData.Data = pConn->pMsg;
