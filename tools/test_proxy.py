@@ -7,6 +7,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
 import ssl
@@ -1083,6 +1084,24 @@ class Proxy(unittest.TestCase):
         self.cfg['engine']['workers'] = 3
         self.group.update(max_connections=1, max_waiting=2, queue_timeout=2300, access_log=True)
         headers = {'Host': 'api.test'}
+
+        def fill_last_slot(first, second):
+            # Workers can receive these connections in either order. Exactly one
+            # must be rejected before the queue deadline, the other must wait.
+            pending = {}
+            for path in (first, second):
+                client = self.client()
+                client.request('GET', path, headers=headers)
+                pending[client.sock] = (client, path)
+            ready, _, _ = select.select(list(pending), [], [], 1.5)
+            self.assertEqual(len(ready), 1, 'expected one immediate queue rejection')
+            rejected, _ = pending.pop(ready[0])
+            response = rejected.getresponse()
+            self.assertEqual(response.status, 503)
+            response.read()
+            rejected.close()
+            return next(iter(pending.values()))
+
         with backend() as other, self.running():
             held = self.client()
             held.request('GET', '/wait', headers=headers)
@@ -1093,17 +1112,13 @@ class Proxy(unittest.TestCase):
                 with contextlib.closing(self.client()) as admin:
                     self.assertEqual(self.get('/reload', admin, host='www.test')[1], b'ready')
                 self.wait_log(b'[xs] reload all: revision')
-                new = self.client()
-                new.request('GET', '/new-queued', headers=headers)
-                self.assertEqual(self.get('/both-full')[0].status, 503)
+                new = fill_last_slot('/new-queued', '/both-full')
             # A cancelled old-generation waiter must leave the shared ring.
             self.wait_log(b'status=499 phase=cancel', 1)
-            last = self.client()
-            last.request('GET', '/after-cancel', headers=headers)
-            self.assertEqual(self.get('/full-again')[0].status, 503)
+            last = fill_last_slot('/after-cancel', '/full-again')
             self.back.release.set()
             self.assertEqual(json.loads(held.getresponse().read())[-1], self.back.server_port)
-            for c, path in [(new, '/new-queued'), (last, '/after-cancel')]:
+            for c, path in (new, last):
                 res = c.getresponse()
                 self.assertEqual(res.status, 200)
                 message = json.loads(res.read())
