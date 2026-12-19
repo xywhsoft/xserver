@@ -800,7 +800,7 @@ static int XS_PStep(XS_PTx* t)
 				t->downstreamError=true;
 				return 408;
 			}
-			rc=XS_PBody(down,&r->tBody,r->tPlan,&t->request,r->bEnd,&t->requestDone);
+			rc=XS_PBody(down,&r->tBody,r->pRuntime->iReceiveLimit,&t->request,r->bEnd,&t->requestDone);
 			if ( rc<0 ) return rc==-2 ? 413 : 400;
 			if ( deadline && t->requestDone )
 				xrtAtomic64Store(&r->tReadDeadline,0,XMEMORY_RELEASE);
@@ -859,7 +859,7 @@ static int XS_PStep(XS_PTx* t)
 		if ( p->wire.tcp && !xrtNetStreamResume(p->wire.tcp) ) return 502;
 	}
 	if ( !t->received ) rc=XS_PReadHead(t);
-	else rc=XS_PBody(p->wire,&t->reader,t->plan,&t->response,p->eof,&t->responseDone);
+	else rc=XS_PBody(p->wire,&t->reader,XS_PROXY_WINDOW,&t->response,p->eof,&t->responseDone);
 	if ( rc<0 ) return 502;
 	if ( rc==1 ) t->lastRead=XS_IdleNow();
 	return rc;

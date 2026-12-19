@@ -183,15 +183,18 @@ static cbytes XS_PSnapshot(const xnetbuf* input, unsigned char* scratch, size_t 
 /* Decode only the current bounded snapshot. Compact consecutive payloads
  * in place before reframing, without waiting for another read or consuming
  * any part of a pipelined message. Extensions and trailers stay local. */
-static int XS_PBody(XS_PWire src, xhttp1body* body, xhttp1bodyplan plan,
+static int XS_PBody(XS_PWire src, xhttp1body* body, size_t window,
 	XS_POutput* out, bool eof, bool* done)
 {
 	unsigned char bytes[XS_PROXY_WINDOW];
 	const xnetbuf* input=XS_PInput(src);
 	size_t avail=xrtNetBufSize(input), n=avail;
-	if ( n>sizeof(bytes) ) n=sizeof(bytes);
-	if ( plan.Mode==XHTTP1_BODY_FIXED && n>body->Remaining ) n=(size_t)body->Remaining;
-	cbytes view=XS_PSnapshot(input,bytes,n,plan.Mode==XHTTP1_BODY_CHUNKED);
+	/* A partial trailer is retained as a whole. A full receive window
+	 * cannot grow, even when TLS has space for an extra record. */
+	if ( window>sizeof(bytes) ) window=sizeof(bytes);
+	if ( n>window ) n=window;
+	if ( body->Mode==XHTTP1_BODY_FIXED && n>body->Remaining ) n=(size_t)body->Remaining;
+	cbytes view=XS_PSnapshot(input,bytes,n,body->Mode==XHTTP1_BODY_CHUNKED);
 	if ( !view ) return -1;
 	size_t consumed=0, payload=0;
 	do {
@@ -227,7 +230,7 @@ static int XS_PBody(XS_PWire src, xhttp1body* body, xhttp1bodyplan plan,
 		*done=status==XHTTP1_BODY_DONE || xrtHttp1BodyDone(body);
 		if ( !used || status==XHTTP1_BODY_MORE ) break;
 	} while ( consumed<n && !*done );
-	bool chunk=plan.Mode==XHTTP1_BODY_CHUNKED || plan.Mode==XHTTP1_BODY_CLOSE;
+	bool chunk=body->Mode==XHTTP1_BODY_CHUNKED || body->Mode==XHTTP1_BODY_CLOSE;
 	xstrbuf* b=&out->bytes;
 	if ( payload ) {
 		if ( chunk && !xrtStrBufAppendFormat(b,"%x\r\n",(unsigned)payload) ) return -1;
@@ -237,6 +240,6 @@ static int XS_PBody(XS_PWire src, xhttp1body* body, xhttp1bodyplan plan,
 	if ( *done && chunk && !XS_PADD(b,"0\r\n\r\n") ) return -1;
 	if ( !XS_PConsume(src,consumed) ) return -1;
 	if ( consumed || *done ) return 1;
-	return n==sizeof(bytes) || eof || !XS_PReadMore(src) ? -1 : 0;
+	return n==window || eof || !XS_PReadMore(src) ? -1 : 0;
 }
 #endif

@@ -118,7 +118,11 @@ class Backend(http.server.BaseHTTPRequestHandler):
         if self.headers.get('Transfer-Encoding') == 'chunked':
             body = bytearray()
             while True:
-                n = int(self.rfile.readline(), 16)
+                line = self.rfile.readline()
+                if not line:  # The proxy cancels the upstream on a rejected upload.
+                    self.close_connection = True
+                    return
+                n = int(line, 16)
                 body.extend(self.rfile.read(n))
                 self.rfile.read(2)
                 if not n:
@@ -781,6 +785,63 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
             self.assertEqual(packet.count(b'HTTP/1.1 200'), 2)
             self.assertIn(b'\r\n\r\n' + SMALL_BODY + b'HTTP/1.1 200', packet)
             self.assertTrue(packet.endswith(b'local'))
+
+    def test_streaming_trailer_window(self):
+        class Receiving(Backend):
+            def do_POST(self):
+                self.server.entered.set()
+                super().do_POST()
+
+        self.back.RequestHandlerClass = Receiving
+        limit = 4096
+        secure = port()
+        while secure == self.front:
+            secure = port()
+        shutil.copytree(Path(__file__).resolve().parents[1]/'release/tls', self.root/'tls')
+        self.s['host_default'].update(tls_cert='tls/xtps_cert.pem', tls_key='tls/xtps_key.pem')
+        self.s.update(tls=True, ip_tls='127.0.0.1', port_tls=secure, recv_limit=limit,
+                      header_limit=limit, body_timeout=0, idle_timeout=0)
+        self.cfg['engine'].update(workers=1, http_body_limit=16384)
+        self.full.update(stream_request=True, body_limit=65536)
+        self.group.update(max_connections=1, max_waiting=1, write_idle_timeout=15000, access_log=True)
+        prefix = (b'POST /post HTTP/1.1\r\nHost: api.test\r\nExpect: 100-continue\r\n'
+                  b'Transfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n')
+        field = b'X-End: '
+        field += b'a' * (limit - len(field) - 4)
+        tls = ssl._create_unverified_context()
+        for packed in (False, True):
+            with self.running(packed=packed):
+                for endpoint in (self.front, secure):
+                    for tail in (b'\r\n\r\n', b'bbbb', b'b\r\n\r\n'):
+                        with contextlib.ExitStack() as stack:
+                            s = stack.enter_context(connect(endpoint))
+                            if endpoint == secure:
+                                s = stack.enter_context(tls.wrap_socket(s, server_hostname='localhost'))
+                            r = stack.enter_context(s.makefile('rb'))
+                            self.back.entered.clear()
+                            s.sendall(prefix)
+                            self.assertIn(b'100 Continue', r.readline())
+                            self.assertTrue(self.back.entered.wait(2))
+                            self.assertEqual(r.readline(), b'\r\n')
+                            if tail == b'\r\n\r\n':
+                                # The final LF fills the window. Leave the next request untouched.
+                                s.sendall(field + tail[:-1])
+                                s.sendall(b'\nGET /empty HTTP/1.1\r\nHost: api.test\r\n\r\n')
+                                self.assertIn(b'200 OK', r.readline())
+                                self.assertEqual(http.client.parse_headers(r)['Content-Length'], '1')
+                                self.assertEqual(r.read(1), b'x')
+                                self.assertIn(b'204 ', r.readline())
+                                http.client.parse_headers(r)
+                            else:
+                                s.sendall(field + tail)
+                                try:
+                                    self.assertIn(b'400 ', r.readline())
+                                except ConnectionResetError:
+                                    # TCP can reset on close with an extra byte still in the kernel.
+                                    self.assertEqual((endpoint, tail), (self.front, b'b\r\n\r\n'))
+                                # A second chunked upload needs the full budget and only link.
+                                self.assertEqual(self.get('/post', method='POST', body=iter([b'ok']))[1], b'ok')
+            self.assertEqual((self.root/'xs.log').read_bytes().count(b' status=400 '), 4)
 
     def test_trailer_storage(self):
         def fields(count):
