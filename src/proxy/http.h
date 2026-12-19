@@ -691,8 +691,9 @@ static void XS_PTick(XS_PWatch* w, uint64 now)
 static int XS_PFlush(XS_PWire dest, XS_POutput* out)
 {
 	xstrview v=xrtStrBufView(&out->bytes);
-	if ( out->offset==v.Size ) return 0;
-	int n=XS_PSend(dest,v.Data+out->offset,v.Size-out->offset);
+	size_t size=XS_PSendSize(dest,v.Size-out->offset);
+	if ( !size ) return 0;
+	int n=XS_PSend(dest,v.Data+out->offset,size);
 	if ( n>0 ) {
 		out->offset+=(size_t)n;
 		if ( out->offset==v.Size ) {

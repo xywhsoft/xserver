@@ -47,6 +47,57 @@ static uint64 registryNow;
 #include "src/core/xs_pack.h"
 #include <assert.h>
 
+/* An opposite-direction wake must not copy blocked data again. Use real
+ * segmented input, count peeks, and model short writes at the TLS boundary. */
+static xnetbuf pipeInput;
+static size_t pipePending, pipePeeked, pipeSent;
+static unsigned pipePauses, pipeResumes;
+#define xrtNetStreamBuffer(s) (&pipeInput)
+#define xrtNetStreamPending(s) pipePending
+#define xrtTlsStreamPending(s) pipePending
+#define xrtNetStreamPause(s) ((void)++pipePauses)
+#define xrtNetStreamResume(s) (++pipeResumes, true)
+#define xrtNetStreamConsume(s,n) xrtNetBufConsume(&pipeInput,n)
+#define xrtNetBufPeek(b,i,p,n) (pipePeeked+=(n),xrtNetBufPeek(b,i,p,n))
+#define xrtNetStreamSend(s,p,n) (pipeSent+=(n), XNET_RESULT_OK)
+#define xrtTlsStreamSend(s,p,n,used) (*(used)=(n)/2, pipeSent+=*(used), XTLS_AGAIN)
+#include "src/proxy/wire.h"
+#undef xrtTlsStreamSend
+#undef xrtNetStreamSend
+#undef xrtNetBufPeek
+#undef xrtNetStreamConsume
+#undef xrtNetStreamResume
+#undef xrtNetStreamPause
+#undef xrtTlsStreamPending
+#undef xrtNetStreamPending
+#undef xrtNetStreamBuffer
+
+static void check_proxy_pipe(void)
+{
+	static unsigned char payload[XS_PROXY_WINDOW+1];
+	XS_PWire tcp = {.tcp=(xnetstream*)&pipeInput};
+	XS_PWire tls = {.tls=(xtlsstream*)&pipeInput};
+	bool paused = false;
+	assert(xrtNetBufInit(&pipeInput, NULL));
+	assert(xrtNetBufAppendBorrow(&pipeInput, payload, 1));
+	assert(xrtNetBufAppendBorrow(&pipeInput, payload+1, XS_PROXY_WINDOW));
+	pipePending = XS_PROXY_BUFFER/2;
+	assert(XS_PPipe(tcp, tcp, &paused) == 0 && paused);
+	assert(XS_PPipe(tcp, tls, &paused) == 0 && paused);
+	assert(pipePauses == 1 && pipePeeked == 0 && pipeSent == 0);
+	assert(xrtNetBufSize(&pipeInput) == sizeof(payload));
+
+	--pipePending;
+	assert(XS_PPipe(tcp, tls, &paused) == XS_PROXY_WINDOW/2);
+	assert(pipePeeked == XS_PROXY_WINDOW && pipeSent == XS_PROXY_WINDOW/2);
+	assert(xrtNetBufSize(&pipeInput) == sizeof(payload)-pipeSent);
+	assert(XS_PPipe(tcp, tcp, &paused) == XS_PROXY_WINDOW/2+1);
+	assert(pipeSent == sizeof(payload) && !xrtNetBufSize(&pipeInput));
+	assert(XS_PPipe(tcp, tcp, &paused) == 0 && !paused && pipeResumes == 1);
+	xrtNetBufClear(&pipeInput);
+	puts("PASS blocked proxy pipe skips peeks, then resumes after partial TLS and TCP writes");
+}
+
 static unsigned generationWrites;
 static char generationLine[2048];
 
@@ -1061,6 +1112,7 @@ int main(void)
 	check_head_probe();
 	check_chunked_probe();
 	check_proxy_rotation();
+	check_proxy_pipe();
 	check_proxy_sweep();
 	check_write_drain();
 	check_drain_deadlines();
