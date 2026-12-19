@@ -1058,6 +1058,52 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
                 peers = [json.loads(self.get('/ok', c)[1])[-1] for _ in range(6)]
                 self.assertEqual(peers, [self.back.server_port, other.server_port]*3)
 
+    def test_queue_cooldown(self):
+        # Both waiters chose their peers before the first upstream failed.
+        # The request already sent to that upstream must never be replayed.
+        dropped = []
+
+        class Offline(Backend):
+            def do_GET(self):
+                dropped.append(self.path)
+                if self.path == '/hold':
+                    self.server.entered.set()
+                    self.server.release.wait(5)
+                self.close_connection = True
+
+        self.cfg['engine']['workers'] = 1
+        self.group.update(max_connections=1, max_waiting=2, queue_timeout=3000,
+                          failure_timeout=60000, retry_connect=False)
+        self.back.RequestHandlerClass = Offline
+        with backend() as other:
+            self.group['endpoints'].append(f'http://127.0.0.1:{other.server_port}')
+            for both in (False, True):
+                dropped.clear()
+                self.back.entered.clear()
+                self.back.release.clear()
+                other.RequestHandlerClass = Offline if both else Backend
+                with self.subTest(both=both), self.running(packed=both):
+                    first = self.client()
+                    first.request('GET', '/hold', headers={'Host': 'api.test'})
+                    self.assertTrue(self.back.entered.wait(2))
+                    queued = [self.client(), self.client()]
+                    for i, c in enumerate(queued):
+                        c.request('GET', f'/item/{i}', headers={'Host': 'api.test'})
+                        self.assertEqual(self.get('/local.txt', host='www.test')[1], b'local')
+                    self.assertEqual(self.get('/excess')[0].status, 503)
+                    self.back.release.set()
+                    with first.getresponse() as res:
+                        self.assertEqual(res.status, 502)
+                    for i, c in enumerate(queued):
+                        with c.getresponse() as res:
+                            if both:
+                                self.assertEqual(res.status, 502 if i == 0 else 503)
+                            else:
+                                self.assertEqual(res.status, 200)
+                                path, _, _, peer = json.loads(res.read())
+                                self.assertEqual((path, peer), (f'/item/{i}', other.server_port))
+                    self.assertEqual(dropped, ['/hold', '/item/0'] if both else ['/hold'])
+
     def test_failover(self):
         failed = port()
         self.group['endpoints'].insert(0, f'http://127.0.0.1:{failed}')

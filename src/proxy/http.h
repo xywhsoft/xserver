@@ -516,6 +516,10 @@ static int XS_PAcquire(XS_PTx* t, uint64 now)
 			if ( now-t->start>=g->waitMs ) return 503;
 			if ( l->waitHead!=t ) return 0;
 		}
+		/* A peer can enter cooldown while this request waits for DNS or
+		 * capacity. Revisit the choice before reusing or dialing a link. */
+		if ( t->peer && g->count>1 && xrtAtomic64Load(&t->peer->failedUntil,XMEMORY_ACQUIRE)>now )
+			t->peer=NULL;
 	}
 	if ( !t->peer ) {
 		for ( unsigned i=0;i<g->count;++i ) {
