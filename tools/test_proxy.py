@@ -374,16 +374,33 @@ class Proxy(unittest.TestCase):
             self.assertEqual(self.get('/local.txt', first, 'www.test')[1], b'local')
 
     def test_no_queue_cross_site(self):
+        closed = threading.Event()
+
+        class ClosingBackend(Backend):
+            def finish(self):
+                super().finish()
+                closed.set()
+
+        self.back.RequestHandlerClass = ClosingBackend
         self.group.update(max_connections=1, max_waiting=0, max_idle_per_worker=1)
         for workers in (1, 3):
             self.cfg['engine']['workers'] = workers
             with self.running():
-                for _ in range(4):
-                    for host in ('api.test', 'www.test'):
+                for i, host in enumerate(('api.test', 'www.test') * 4):
+                    # The backend can observe EOF before the owning worker
+                    # gets Close and refunds the slot. Only that transition
+                    # may reject a new request when queuing is disabled.
+                    deadline = time.monotonic() + 1
+                    while True:
                         with contextlib.closing(self.client()) as c:
                             res, body = self.get('/api/other', c, host)
-                            self.assertEqual(res.status, 200)
-                            self.assertEqual(json.loads(body)[2]['Host'], host)
+                        if res.status != 503 or not i or time.monotonic() >= deadline:
+                            break
+                        time.sleep(.01)
+                    self.assertEqual(res.status, 200)
+                    self.assertEqual(json.loads(body)[2]['Host'], host)
+                    self.assertTrue(closed.wait(1), 'full no-queue pool kept its final upstream idle')
+                    closed.clear()
 
     def test_keepalive_expiry_before_next_sweep(self):
         self.cfg['engine']['workers'] = 1
