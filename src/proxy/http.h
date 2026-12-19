@@ -599,6 +599,14 @@ static bool XS_PHeaderExpired(const XS_PTx* t, uint64 now)
 		now-t->lastUpload>=t->watch.lane->group->headerMs;
 }
 
+/* Downstream backpressure suspends upstream reads. Resume starts a
+ * fresh interval, and the final output drain has its own write deadline. */
+static bool XS_PReadExpired(const XS_PTx* t, uint64 now)
+{
+	return t->received && !t->responseDone && t->link && !t->link->paused &&
+		now>=t->lastRead && now-t->lastRead>=t->watch.lane->group->readMs;
+}
+
 static void XS_PTick(XS_PWatch* w, uint64 now)
 {
 	XS_PTx* t=(XS_PTx*)w;
@@ -630,7 +638,7 @@ static void XS_PTick(XS_PWatch* w, uint64 now)
 			t->error=504;
 		else if ( !t->sent && !t->received && now-t->lastUpload>=g->writeMs ) t->error=504;
 		else if ( XS_PHeaderExpired(t,now) ) t->error=504;
-		else if ( t->received && !t->link->paused && now-t->lastRead>=g->readMs ) t->error=504;
+		else if ( XS_PReadExpired(t,now) ) t->error=504;
 		else return;
 	}
 	XS_PDrive(t);
@@ -903,6 +911,9 @@ static void XS_PDrive(XS_PTx* t)
 	XS_PWire down=XS_PClient(r);
 	bool held=XS_PRef(down);
 	t->driving=true;
+	/* Either end can wake a tunnel. Check once per wake before new
+	 * input can refresh the idle clock, not between buffered fragments. */
+	if ( t->received && !t->error && !r->bClosed && XS_PReadExpired(t,XS_IdleNow()) ) t->error=504;
 	int rc=0;
 	do {
 		t->again=false;

@@ -713,6 +713,50 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
                     for _ in range(4):
                         self.assertEqual(self.get(path)[0].status, 504)
 
+    def test_response_idle_deadline(self):
+        class LateBody(Backend):
+            disable_nagle_algorithm = True
+
+            def do_GET(self):
+                if self.path != '/body':
+                    return super().do_GET()
+                self.wfile.write(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na')
+                self.server.release.wait(2)
+                self.wfile.write(b'b')
+
+        self.back.RequestHandlerClass = LateBody
+        self.group.update(read_idle_timeout=5, access_log=True)
+        with self.running():
+            c = self.client()
+            c.request('GET', '/body', headers={'Host': 'api.test'})
+            with c.getresponse() as res:
+                self.assertEqual(res.status, 200)
+                self.assertEqual(res.read(1), b'a')
+                time.sleep(.012)
+                self.back.release.set()
+                # The status was already sent. No tail or second response.
+                self.assertEqual(res.read(1), b'')
+            self.wait_log(b'status=504 phase=body')
+            self.assertEqual(self.get('/empty')[0].status, 204)
+
+    def test_tunnel_idle_deadline(self):
+        self.full.update(websocket=True)
+        self.group.update(read_idle_timeout=5, access_log=True)
+        with self.running(), connect(self.front) as s, s.makefile('rb') as f:
+            s.sendall(b'GET /ws HTTP/1.1\r\nHost: api.test\r\nConnection: Upgrade\r\n'
+                      b'Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n'
+                      b'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: demo\r\n\r\n')
+            self.assertIn(b'101 Switching', f.readline())
+            http.client.parse_headers(f)
+            self.assertEqual(f.read(4), b'\x81\x02hi')
+            time.sleep(.012)
+            # Either the sweep or this client frame can notice expiry first.
+            with contextlib.suppress(ConnectionError):
+                s.sendall(b'\x81\x82\x00\x00\x00\x00ok')
+                self.assertEqual(f.read(4), b'')
+            self.wait_log(b'status=504 phase=websocket')
+            self.assertEqual(self.get('/empty')[0].status, 204)
+
     def test_timeouts(self):
         self.group.update(max_connections=1, max_waiting=1, queue_timeout=100,
                           response_header_timeout=650)
