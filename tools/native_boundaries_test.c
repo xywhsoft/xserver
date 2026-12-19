@@ -42,6 +42,78 @@ static uint64 registryNow;
 #include "src/core/xs_pack.h"
 #include <assert.h>
 
+static size_t chunkCopied;
+
+static size_t chunk_peek(const xnetbuf* buf, size_t start, void* out, size_t n)
+{
+	chunkCopied += n;
+	return xrtNetBufPeek(buf, start, out, n);
+}
+
+#define xrtNetBufPeek chunk_peek
+#include "src/protocol/http_chunked.h"
+#undef xrtNetBufPeek
+
+/* Split the same request at every byte. The next request may already fill
+ * the receive buffer, but probing must neither consume it nor copy it all. */
+static void check_chunked_probe(void)
+{
+	static const char wire[] = "1;part=1\r\na\r\n2\r\nbc\r\n0\r\nX-T: end\r\n\r\n";
+	static const char next[16384] = "GET /next HTTP/1.1\r\nHost: localhost\r\nX-Pad: ";
+	size_t n = sizeof(wire) - 1;
+	xhttp1bodyplan plan = {0};
+	plan.Mode = XHTTP1_BODY_CHUNKED;
+	xhttpfield fields[8];
+	xhttp1body body;
+	xnetbuf buf;
+	for ( size_t split = 0; split <= n; ++split ) {
+		assert(xrtNetBufInit(&buf, NULL));
+		if ( split ) assert(xrtNetBufAppendBorrow(&buf, wire, split));
+		if ( split < n ) assert(xrtNetBufAppendBorrow(&buf, wire + split, n - split));
+		assert(xrtNetBufAppendBorrow(&buf, next, sizeof(next)));
+		size_t total = xrtNetBufSize(&buf);
+		assert(xrtHttp1BodyInit(&body, &plan, fields, 8, NULL));
+		chunkCopied = 0;
+		assert(XS_HttpProbeChunked(&buf, &body, total, total) == 1);
+		assert(chunkCopied <= 256);
+		assert(body.WireBytes == n && body.Received == 3 && body.TrailerCount == 1);
+		assert(xrtNetBufSize(&buf) == n + sizeof(next));
+
+		/* Resume a partial reader and enforce the wire limit at the last LF. */
+		assert(xrtHttp1BodyInit(&body, &plan, fields, 8, NULL));
+		if ( split < n ) assert(XS_HttpProbeChunked(&buf, &body, split, n) == 0);
+		assert(XS_HttpProbeChunked(&buf, &body, total, n) == 1 && body.WireBytes == n);
+		assert(xrtHttp1BodyInit(&body, &plan, fields, 8, NULL));
+		assert(XS_HttpProbeChunked(&buf, &body, total, n - 1) == 413);
+		xrtNetBufClear(&buf);
+	}
+
+	/* A body split into more spans than the table can hold. */
+	assert(xrtNetBufInit(&buf, NULL));
+	for ( size_t i = 0; i < n; ++i ) assert(xrtNetBufAppendBorrow(&buf, wire + i, 1));
+	assert(xrtNetBufAppendBorrow(&buf, next, sizeof(next)));
+	assert(xrtHttp1BodyInit(&body, &plan, fields, 8, NULL));
+	chunkCopied = 0;
+	assert(XS_HttpProbeChunked(&buf, &body, n + sizeof(next), SIZE_MAX) == 1);
+	assert(chunkCopied <= 256);
+	assert(body.WireBytes == n && body.Received == 3 && body.TrailerCount == 1);
+	xrtNetBufClear(&buf);
+
+	/* Many spans and a trailer larger than the short retry window. */
+	char large[1024];
+	memset(large, 'm', sizeof(large));
+	memcpy(large, "0\r\nX-Big: ", 10);
+	memcpy(large + sizeof(large) - 4, "\r\n\r\n", 4);
+	assert(xrtNetBufInit(&buf, NULL));
+	for ( size_t i = 0; i < sizeof(large); i += 32 )
+		assert(xrtNetBufAppendBorrow(&buf, large + i, 32));
+	assert(xrtHttp1BodyInit(&body, &plan, fields, 8, NULL));
+	assert(XS_HttpProbeChunked(&buf, &body, sizeof(large), sizeof(large)) == 1);
+	assert(body.WireBytes == sizeof(large) && body.TrailerCount == 1);
+	xrtNetBufClear(&buf);
+	puts("PASS chunked probe copy bounds, split trailers, resume and exact wire limits");
+}
+
 const char* xsAppPath(void) {
 #ifdef _WIN32
 	return "D:/xs-test";
@@ -791,6 +863,7 @@ int main(void)
 	assert(XS_U64Range(10, 0, 10));
 	assert(!XS_TextValid("a\0b", 3, 3));
 	assert(xrtMemDebugEnable(true));
+	check_chunked_probe();
 	check_proxy_sweep();
 	check_drain_deadlines();
 	check_closing_sweep();

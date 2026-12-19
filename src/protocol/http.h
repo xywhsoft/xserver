@@ -27,6 +27,7 @@
 #include "../runtime/vhost.h"
 #include "../script/script.h"
 #include "stream.h"
+#include "http_chunked.h"
 #include "../proxy/io.h"
 
 #define XS_HTTP_MAX_FIELDS	48
@@ -35,7 +36,6 @@
 #define XS_HTTP_SENDFILE_CHUNK		(512 * 1024)
 #define XS_HTTP_TLS_FILE_CHUNK		(64 * 1024)
 #define XS_HTTP_HEAD_RETAIN_LIMIT	(8 * 1024)
-#define XS_HTTP_BODY_WINDOW	16384
 
 typedef struct XS_HttpRuntime {
 	XS_PConfig proxy;
@@ -900,39 +900,6 @@ cleanup:
  * body 排空与 keep-alive 循环
  * ============================================================ */
 
-/* 探针只推进 Reader。限制读取窗口，未完成的 trailer 从原偏移重试。
- * 返回 1=完整，0=待续，其他值为应答状态。 */
-static int XS_HttpProbeChunked(XS_HttpRecord* r, xhttp1body* body, size_t avail, size_t limit)
-{
-	unsigned char chunk[XS_HTTP_BODY_WINDOW];
-	if ( avail > limit ) avail = limit;
-	if ( body->WireBytes > avail ) return 400;
-	while ( body->WireBytes < avail ) {
-		size_t start = (size_t)body->WireBytes, n = avail - start;
-		if ( n > sizeof(chunk) ) n = sizeof(chunk);
-		if ( xrtNetBufPeek(XS_HttpBuffer(r), start, chunk, n) != n ) return 500;
-		size_t pos = 0;
-		while ( pos < n ) {
-			xbytesview input = {chunk + pos, n - pos}, data;
-			xhttp1errorinfo err;
-			size_t used = 0;
-			xhttp1bodystatus status = xrtHttp1BodyRead(body, input, false, &used, &data, &err);
-			if ( used > input.Size ) return 400;
-			if ( status == XHTTP1_BODY_DONE ) return 1;
-			if ( status == XHTTP1_BODY_ERROR )
-				return err.Code == XHTTP1_ERROR_BODY_TOO_LARGE ? 413 : 400;
-			if ( status == XHTTP1_BODY_FIELDS ) return 400;
-			if ( !used ) {
-				if ( status != XHTTP1_BODY_MORE || input.Size == sizeof(chunk) ) return 400;
-				if ( start + n == avail ) return avail == limit ? 413 : 0;
-				break;	/* 本窗口在 trailer 中间结束，下一窗口补齐 */
-			}
-			pos += used;
-		}
-	}
-	return avail == limit ? 413 : 0;
-}
-
 static bool XS_HttpInitBody(XS_HttpRecord* r, const xhttp1bodylimits* limits)
 {
 	bool chunked = r->tPlan.Mode == XHTTP1_BODY_CHUNKED;
@@ -949,13 +916,14 @@ static int XS_HttpBodyReady(XS_HttpRecord* r, size_t* wire)
 		*wire = 0;
 		return 1;
 	}
-	size_t avail = XS_HttpAvail(r);
+	const xnetbuf* buf = XS_HttpBuffer(r);
+	size_t avail = buf ? xrtNetBufSize(buf) : 0;
 	int ready;
 	if ( r->tPlan.Mode == XHTTP1_BODY_FIXED ) {
 		*wire = (size_t)r->tPlan.Length;
 		ready = avail >= *wire;
 	} else {
-		ready = XS_HttpProbeChunked(r, &r->tBody, avail, r->pRuntime->iReceiveLimit);
+		ready = XS_HttpProbeChunked(buf, &r->tBody, avail, r->pRuntime->iReceiveLimit);
 		if ( ready > 1 ) return ready;
 		*wire = ready ? (size_t)r->tBody.WireBytes : avail;
 		if ( ready && !XS_HttpInitBody(r, &r->pRuntime->tBodyLimits) ) return 500;

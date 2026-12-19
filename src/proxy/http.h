@@ -748,12 +748,13 @@ static size_t XS_PUploadWindow(const XS_HttpRecord* r)
  * reader and all its bytes when the link becomes writable. */
 static int XS_PUploadEnd(XS_HttpRecord* r)
 {
-	size_t avail=XS_HttpAvail(r);
+	const xnetbuf* buf=XS_HttpBuffer(r);
+	size_t avail=buf ? xrtNetBufSize(buf) : 0;
 	if ( r->tPlan.Mode==XHTTP1_BODY_FIXED ) return avail<r->tPlan.Length ? 400 : 0;
 	xhttp1body probe;
 	xhttpfield trailers[XS_HTTP_MAX_TRAILERS];
 	if ( !xrtHttp1BodyInit(&probe,&r->tPlan,trailers,XS_HTTP_MAX_TRAILERS,&r->tBody.Limits) ) return 500;
-	int ready=XS_HttpProbeChunked(r,&probe,avail,SIZE_MAX);
+	int ready=XS_HttpProbeChunked(buf,&probe,avail,SIZE_MAX);
 	if ( !ready ) return 400;
 	return ready==1 ? 0 : ready;
 }
