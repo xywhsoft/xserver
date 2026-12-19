@@ -786,13 +786,7 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
             self.assertIn(b'\r\n\r\n' + SMALL_BODY + b'HTTP/1.1 200', packet)
             self.assertTrue(packet.endswith(b'local'))
 
-    def test_streaming_trailer_window(self):
-        class Receiving(Backend):
-            def do_POST(self):
-                self.server.entered.set()
-                super().do_POST()
-
-        self.back.RequestHandlerClass = Receiving
+    def small_upload_window(self):
         limit = 4096
         secure = port()
         while secure == self.front:
@@ -801,8 +795,58 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
         self.s['host_default'].update(tls_cert='tls/xtps_cert.pem', tls_key='tls/xtps_key.pem')
         self.s.update(tls=True, ip_tls='127.0.0.1', port_tls=secure, recv_limit=limit,
                       header_limit=limit, body_timeout=0, idle_timeout=0)
-        self.cfg['engine'].update(workers=1, http_body_limit=16384)
         self.full.update(stream_request=True, body_limit=65536)
+        return secure
+
+    def test_queued_upload_window(self):
+        secure = self.small_upload_window()
+        limit = self.s['recv_limit']
+        self.group.update(max_connections=1, max_waiting=1, queue_timeout=3000)
+        tls = ssl._create_unverified_context()
+        data = bytes(range(256)) * 32
+        prefix = b'POST /post HTTP/1.1\r\nHost: api.test\r\nExpect: 100-continue\r\n'
+        requests = [b'Content-Length: 8192\r\n\r\n' + data,
+                    b'Transfer-Encoding: chunked\r\n\r\n2000\r\n' + data + b'\r\n0\r\n\r\n']
+        for packed in (False, True):
+            for budget in (16384, limit):
+                self.cfg['engine'].update(workers=1, http_body_limit=budget)
+                with self.subTest(packed=packed, budget=budget), self.running(packed=packed):
+                    for wire in requests:
+                        self.back.entered.clear()
+                        self.back.release.clear()
+                        first = self.client()
+                        first.request('GET', '/wait', headers={'Host': 'api.test'})
+                        self.assertTrue(self.back.entered.wait(2))
+                        with connect(secure) as raw, tls.wrap_socket(raw, server_hostname='localhost') as s, \
+                                s.makefile('rb') as r:
+                            try:
+                                # One TLS record can carry more than the HTTP receive window.
+                                s.sendall(prefix + wire)
+                                self.assertIn(b'100 Continue', r.readline())
+                                self.assertEqual(r.readline(), b'\r\n')
+                                if budget == limit:
+                                    # Admission precedes queueing. No second body byte fits.
+                                    with connect(self.front) as extra, extra.makefile('rb') as reply:
+                                        extra.sendall(prefix + b'Content-Length: 1\r\n\r\n')
+                                        self.assertIn(b'503 ', reply.readline())
+                            finally:
+                                self.back.release.set()
+                                first.getresponse().read()
+                                first.close()
+                            self.assertIn(b'200 OK', r.readline())
+                            self.assertEqual(http.client.parse_headers(r)['Content-Length'], str(len(data)))
+                            self.assertEqual(r.read(len(data)), data)
+
+    def test_streaming_trailer_window(self):
+        class Receiving(Backend):
+            def do_POST(self):
+                self.server.entered.set()
+                super().do_POST()
+
+        self.back.RequestHandlerClass = Receiving
+        secure = self.small_upload_window()
+        limit = self.s['recv_limit']
+        self.cfg['engine'].update(workers=1, http_body_limit=16384)
         self.group.update(max_connections=1, max_waiting=1, write_idle_timeout=15000, access_log=True)
         prefix = (b'POST /post HTTP/1.1\r\nHost: api.test\r\nExpect: 100-continue\r\n'
                   b'Transfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n')

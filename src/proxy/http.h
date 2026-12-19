@@ -739,8 +739,13 @@ static int XS_PReadHead(XS_PTx* t)
  * window. Never consume or forward the prefix until the upstream is ready. */
 static size_t XS_PUploadWindow(const XS_HttpRecord* r)
 {
-	return r->tPlan.Mode==XHTTP1_BODY_FIXED && r->tPlan.Length<XS_PROXY_WINDOW ?
-		(size_t)r->tPlan.Length : XS_PROXY_WINDOW;
+	/* Reserve only the window PBody can forward. A TLS record may already
+	 * extend past it, leaving no room to request another complete record. */
+	size_t window=r->pRuntime->iReceiveLimit;
+	if ( window>XS_PROXY_WINDOW ) window=XS_PROXY_WINDOW;
+	if ( r->tPlan.Mode==XHTTP1_BODY_FIXED && r->tPlan.Length<window )
+		window=(size_t)r->tPlan.Length;
+	return window;
 }
 
 /* EOF while waiting for an upstream can make a streaming upload impossible.
