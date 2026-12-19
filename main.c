@@ -414,48 +414,35 @@ int main(int argc, char** argv)
 		return XS_MainExit(1, pOwnedArgv, iOwnedArgc);
 	}
 
-	/* 站点 VFS：无显式 config 时探测自身应用包（单文件发布模式） */
-	if ( sArgConfig == NULL && XS_VfsBootstrap() ) {
-		size_t iVfsSize = 0;
-		int iConfigEntry = XS_VfsLookup("xs.json");
-		const char* sVfsJson = iConfigEntry >= 0 && XS_VfsEntrySize(iConfigEntry) <= XS_CONFIG_BYTES_LIMIT ?
-			(const char*)XS_VfsEntryData(iConfigEntry, &iVfsSize) : NULL;
-
-		if ( sVfsJson != NULL ) {
-			XS_PrintVersion();
-			printf("[xs] app pack: %d entries\n", XS_VfsEntryCount());
-			if ( !XS_ConfigLoadMemory(sConfigPath,
-			                          sVfsJson, iVfsSize, &tApp) ) {
-				printf("[xs] config load failed (from app pack): %s\n",
-					tApp.ParseError);
-				XS_ConfigFree(&tApp);
-				return XS_MainExit(1, pOwnedArgv, iOwnedArgc);
-			}
-			printf("[xs] config loaded: app-pack:xs.json (%u servers)\n",
-				tApp.ServerCount);
-		}
-		else {
-			XS_PrintVersion();
-			printf("[xs] app pack xs.json missing, unreadable or over byte limit\n");
-			return XS_MainExit(1, pOwnedArgv, iOwnedArgc);
-		}
-	}
-	else {
+	/* 冷启动和重载共用磁盘优先规则。无效包或损坏的覆盖配置均显式报错。 */
+	bool bPacked = sArgConfig == NULL && XS_VfsBootstrap();
 	if ( sArgConfig == NULL && XS_VfsInvalid() ) {
 		printf("[xs] app pack invalid; refusing directory fallback\n");
 		return XS_MainExit(1, pOwnedArgv, iOwnedArgc);
 	}
-	/* 启动横幅：版本 + 本变体携带的扩展清单（与 --version 同一输出） */
 	XS_PrintVersion();
-
-	/* 配置装载（fail-fast，见设计 §5.4） */
-	if ( !XS_ConfigLoad(sConfigPath, &tApp) ) {
+	bool bFromVfs = false;
+	bool bLoaded;
+	if ( bPacked ) {
+		size_t iSize = 0;
+		printf("[xs] app pack: %d entries\n", XS_VfsEntryCount());
+		void* pJson = XS_AppReadAllLimit(sConfigPath, XS_CONFIG_BYTES_LIMIT, &iSize, &bFromVfs);
+		if ( !pJson ) {
+			printf("[xs] app pack xs.json missing, unreadable or over byte limit\n");
+			return XS_MainExit(1, pOwnedArgv, iOwnedArgc);
+		}
+		bLoaded = XS_ConfigLoadMemory(sConfigPath, pJson, iSize, &tApp);
+		XS_AppFree(pJson, bFromVfs);
+	} else {
+		bLoaded = XS_ConfigLoad(sConfigPath, &tApp);
+	}
+	if ( !bLoaded ) {
 		printf("[xs] config load failed: %s\n", tApp.ParseError);
 		XS_ConfigFree(&tApp);
 		return XS_MainExit(1, pOwnedArgv, iOwnedArgc);
 	}
-	printf("[xs] config loaded: %s (%u servers)\n", sConfigPath, tApp.ServerCount);
-	}
+	printf("[xs] config loaded: %s (%u servers)\n",
+		bFromVfs ? "app-pack:xs.json" : sConfigPath, tApp.ServerCount);
 	if ( tApp.ServerCount == 0 ) {
 		printf("[xs] warning: no services configured\n");
 	}

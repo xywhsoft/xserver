@@ -82,6 +82,8 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
 #endif
         snprintf(body, sizeof(body), "%s", PROBE_VERSION);
     }
+    else if (!strcmp(path, "/config"))
+        strcpy(body, xrtValueObjectGet(req->server->Custom, XRT_STR_LITERAL("override")) ? "disk" : "pack");
     else if (!strcmp(path, "/sources"))
         strcpy(body, CheckSources() ? "restored" : "failed");
     else if (!strcmp(path, "/submit/all")) id = xsReloadAllSubmit();
@@ -215,6 +217,34 @@ def check(exe: Path) -> None:
         subprocess.run([str(exe), "pack", str(site), "-o", str(packed)],
                        check=True, capture_output=True, encoding="utf-8")
         shutil.copymode(exe, packed)
+        # Verify cold-start selection separately from the VFS-only run below.
+        disk_config = run / "xs.json"
+        disk_config.write_text("{broken", encoding="utf-8")
+        invalid = subprocess.run([str(packed)], cwd=site, capture_output=True, timeout=10)
+        assert invalid.returncode == 1 and b"config load failed" in invalid.stdout
+        config["services"][0]["override"] = True
+        disk_config.write_text(json.dumps(config), encoding="utf-8")
+        with subprocess.Popen([str(packed)], cwd=site, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.STDOUT) as cold:
+            try:
+                deadline = time.monotonic() + 15
+                while True:
+                    try:
+                        assert get(port, "/config") == (200, "disk")
+                        break
+                    except OSError:
+                        assert cold.poll() is None and time.monotonic() < deadline
+                        time.sleep(0.05)
+                reload_site(port, "all")
+                assert get(port, "/config") == (200, "disk")
+                disk_config.unlink()
+                reload_site(port, "all")
+                assert get(port, "/config") == (200, "pack")
+            finally:
+                if cold.poll() is None:
+                    cold.kill()
+        del config["services"][0]["override"]
+        print("PASS packed cold start and reload honor the same config override", flush=True)
         with (root / "server.log").open("wb") as output:
             # Deliberately use a different CWD: snapshots must resolve at the app.
             process = subprocess.Popen([str(packed)], cwd=site, stdout=output,

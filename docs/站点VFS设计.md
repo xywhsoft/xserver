@@ -102,7 +102,7 @@
 首参数 = "pack"        → 工具模式：执行打包/列表/解包/strip，退出
 显式 config 参数       → 传统目录模式（包若存在也不启用——语义干净）
 无参数                 → 读自身末尾 24B：
-  ├─ 合法尾标 → 单文件模式：装载索引；xs.json 从包内读（XS_ConfigLoadMem）
+  ├─ 合法尾标 → 装载索引，启动与重载都先查 appPath/xs.json，缺失才读包内 xs.json
   └─ 无       → 现状不变（appPath/xs.json）
 ```
 
@@ -144,7 +144,7 @@
 | 触点 | 现状 | 改动 |
 |---|---|---|
 | 配置装载 | main.c XS_ConfigLoad(路径) | 新增 XS_ConfigLoadMem(内存,长度) |
-| TLS 证书 | src/core/tls.h:487 xrtFileReadAll | 包一层 XS_VfsReadAll（磁盘→VFS） |
+| TLS 证书 | src/core/tls.h:487 xrtFileReadAll | 使用 XS_AppReadAll（磁盘→VFS） |
 | 脚本 devfile | src/script/script.h:191 xrtFileReadAll | 同上——C 源码可进包，真·单文件 |
 
 ### 4.6 新模块
@@ -211,7 +211,7 @@ CLI 调试开关 `--no-vfs`：忽略包强制目录模式。
 | 期 | 内容 | 量 |
 |---|---|---|
 | **1 最小闭环** | 归档格式 + CRC + xs pack 四命令 + 探测/索引装载 + XS_ConfigLoadMem + HTTP 静态 VFS 兜底（demo-single 端到端） | ~2 天 |
-| **2 全触点** | TLS 证书/devfile/XS_VfsReadAll 统一出口 + 磁盘覆盖优先级贯通 + 横幅 + --no-vfs | ~1 天 |
+| **2 全触点** | TLS 证书/devfile/XS_AppReadAll 统一出口 + 磁盘覆盖优先级贯通 + 横幅 + --no-vfs | ~1 天 |
 | **3 收尾** | 单测/探针/e2e 全量 + QUICKSTART/官网文档 + make_release 可选打包产出 | ~1 天 |
 
 ## 10. 明确不做（防膨胀）
