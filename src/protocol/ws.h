@@ -29,7 +29,12 @@
 typedef struct XS_WsCache {
 	unsigned char*	data;
 	xatomic32	capacity;	/* 0 空闲槽，1..256 KiB 已发布，UINT32_MAX 正在取走 */
+	/* 分配起点未必对齐缓存行。让本槽 capacity 和下一槽 data 至少相隔一个跨度。 */
+	uint8		reserved[XRT_QUEUE_CACHE_SPAN - sizeof(xatomic32)];
 } XS_WsCache;
+
+_Static_assert(sizeof(XS_WsCache) - offsetof(XS_WsCache, capacity) >= XRT_QUEUE_CACHE_SPAN,
+	"WS worker cache slots must not share a cache line");
 
 typedef struct XS_WsRuntime {
 	XS_ServerInfo*		pServer;
@@ -88,7 +93,9 @@ static void XS_WsCacheInit(XS_WsRuntime* rt)
 	uint32 n = xrtNetEngineWorkerCount(rt->pServer->Engine);
 	if ( !n ) return;
 	uint64 limit = (rt->tMessageBudget.Limit - rt->iMessageLimit) / n;
-	if ( !limit ) return;
+	/* 缓存只接收放不进内联区的消息。 */
+	size_t inlineSize = sizeof(((XS_WsConn*)0)->message.bytes);
+	if ( limit <= inlineSize || rt->iMessageLimit <= inlineSize ) return;
 	rt->pCaches = xrtCalloc(n, sizeof(*rt->pCaches));
 	if ( !rt->pCaches ) return;
 	for ( uint32 i = 0; i < n; ++i ) xrtAtomic32Init(&rt->pCaches[i].capacity, 0);

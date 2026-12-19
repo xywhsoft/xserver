@@ -139,12 +139,17 @@ def bounded_growth(exe, packed):
 
 
 def completed_messages(exe, packed):
-    for process, service, message, count in [(0, 65536, 16384, 32), (0, 1024, 1024, 4), (1024, 8192, 1024, 4)]:
+    for process, service, message, count in [
+        (0, 65536, 16384, 32), (0, 1024, 1024, 4), (1024, 8192, 1024, 4),
+        (0, 1536, 1024, 4),  # Only 256 bytes per idle slot.
+        (0, 4096, 256, 4),   # All messages fit in the inline area.
+    ]:
         with ws_site(exe, packed, process=process, service=service, message=message) as port:
             with contextlib.ExitStack() as stack:
                 clients = [stack.enter_context(connect_ws(port)) for _ in range(count)]
                 for i, sock in enumerate(clients + clients[::-1]):
-                    payload = bytes([i])*257
+                    # Cross the inline threshold on both 32- and 64-bit hosts.
+                    payload = bytes([i])*min(message, 1024)
                     send_frame(sock, 2, payload)
                     assert receive_frame(sock) == (2, payload), (process, service, i)
                     # A pong orders the next client after the echo callback has returned.
@@ -154,12 +159,12 @@ def completed_messages(exe, packed):
                     # Several simultaneous partial messages share each worker.
                     # Returning one buffer must not overwrite a different prefix.
                     for i, sock in enumerate(clients[:8]):
-                        send_frame(sock, 2, bytes([i])*333, final=False)
+                        send_frame(sock, 2, bytes([i])*768, final=False)
                         send_frame(sock, 9, b'barrier')
                         assert receive_frame(sock) == (10, b'barrier')
                     for i in reversed(range(8)):
                         send_frame(clients[i], 0, b'end')
-                        assert receive_frame(clients[i]) == (2, bytes([i])*333+b'end')
+                        assert receive_frame(clients[i]) == (2, bytes([i])*768+b'end')
 
 
 def unhandled_messages(exe, packed):
