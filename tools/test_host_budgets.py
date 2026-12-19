@@ -13,6 +13,7 @@ import time
 
 from http_admission import admitted_http, assert_refused, reload_all
 from lifecycle_reload_test import ROOT, free_port
+from test_guard import Site
 
 
 WS_SOURCE = r'''
@@ -78,11 +79,43 @@ def upgrade_ws(sock):
     return sock
 
 
+@contextlib.contextmanager
+def ws_site(exe, packed, *, process, service, message):
+    with tempfile.TemporaryDirectory(prefix='xs-ws-budgets-') as raw:
+        site = Site(exe, Path(raw))
+        (site.site/'app.c').write_text(WS_SOURCE, encoding='utf-8')
+        site.data = {'engine': {'workers': 2, 'ws_memory_limit': process}, 'services': [
+            {'class': 'ws', 'name': 'ws', 'ip': '127.0.0.1', 'port': site.port,
+             'ws_message_limit': message, 'ws_memory_limit': service, 'devfile': 'app.c'}]}
+        with site.running(packed=packed, ready=False):
+            site.wait('[xs] running')
+            yield site.port
+        assert site.proc.returncode == 0, site.log()
+
+
+def rejected_fragment(exe, packed):
+    with ws_site(exe, packed, process=4096, service=8192, message=8192) as port:
+        with connect_ws(port) as first, connect_ws(port) as second:
+            send_frame(first, 2, b'a'*4096, final=False)
+            send_frame(first, 9, b'barrier')
+            assert receive_frame(first) == (10, b'barrier')
+            send_frame(first, 0, b'b')
+            opcode, data = receive_frame(first)
+            assert opcode == 8 and int.from_bytes(data[:2], 'big') == 1013
+            # Keep the first close handshake outstanding. The rejected
+            # fragment is no longer deliverable and must release its bytes.
+            send_frame(second, 2, b'c'*4096)
+            assert receive_frame(second) == (2, b'c'*4096)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--exe', type=Path, required=True)
     args = parser.parse_args()
     exe = args.exe.resolve()
+    for packed in (False, True):
+        rejected_fragment(exe, packed)
+    print('PASS rejected WS fragments release memory before close acknowledgement')
     with tempfile.TemporaryDirectory(prefix='xs-host-budgets-') as raw:
         site = Path(raw)
         (site/'http.c').write_bytes((ROOT/'release/script/http_main.c').read_bytes())

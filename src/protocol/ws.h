@@ -430,6 +430,14 @@ static void XS_WsOnMessageBegin(xwsstream* pStream, const xwsmessageinfo* pInfo,
 	XS_WsStreamCallbackLeave(pConn, pStream);
 }
 
+/* 消息已无法投递，先归还累积缓冲。对端可能迟迟不确认关闭。 */
+static void XS_WsRejectMessage(XS_WsConn* pConn, xwsstream* pStream, uint16 code, xstrview reason)
+{
+	pConn->bMessageFailed = true;
+	XS_WsMessageFree(pConn);
+	(void)xrtWsStreamClose(pStream, code, reason);
+}
+
 static void XS_WsOnMessageData(xwsstream* pStream, xbytesview Data, ptr pData)
 {
 	XS_WsConn* pConn = (XS_WsConn*)pData;
@@ -441,15 +449,13 @@ static void XS_WsOnMessageData(xwsstream* pStream, xbytesview Data, ptr pData)
 	XS_RegistryTouch(&pConn->tReg);
 	if ( pConn->bMessageFailed ) goto Done;
 	if ( Data.Size > SIZE_MAX - pConn->iMsgSize ) {
-		pConn->bMessageFailed = true;
-		(void)xrtWsStreamClose(pStream, 1009, XRT_STR_LITERAL("message too big"));
+		XS_WsRejectMessage(pConn, pStream, 1009, XRT_STR_LITERAL("message too big"));
 		goto Done;
 	}
 	iNeeded = pConn->iMsgSize + Data.Size;
 	if ( iLimit > 0 && ((uint64)pConn->iMsgSize > iLimit ||
 	     (uint64)Data.Size > iLimit - (uint64)pConn->iMsgSize) ) {
-		pConn->bMessageFailed = true;
-		(void)xrtWsStreamClose(pStream, 1009, XRT_STR_LITERAL("message too big"));
+		XS_WsRejectMessage(pConn, pStream, 1009, XRT_STR_LITERAL("message too big"));
 		goto Done;
 	}
 	if ( iNeeded > pConn->iMsgCap ) {
@@ -468,15 +474,13 @@ static void XS_WsOnMessageData(xwsstream* pStream, xbytesview Data, ptr pData)
 		if ( (uint64)iNewCap > iLimit ) iNewCap = (size_t)iLimit;
 		size_t iReservation = iNewCap - pConn->iMsgCap;
 		if ( !XS_WsReserve(pConn->pRuntime, iReservation) ) {
-			pConn->bMessageFailed = true;
-			(void)xrtWsStreamClose(pStream, 1013, XRT_STR_LITERAL("message memory budget"));
+			XS_WsRejectMessage(pConn, pStream, 1013, XRT_STR_LITERAL("message memory budget"));
 			goto Done;
 		}
 		pNew = (unsigned char*)xrtRealloc(pConn->pMsg, iNewCap);
 		if ( pNew == NULL ) {
 			XS_WsRelease(pConn->pRuntime, iReservation);
-			pConn->bMessageFailed = true;
-			(void)xrtWsStreamClose(pStream, 1011, XRT_STR_LITERAL("oom"));
+			XS_WsRejectMessage(pConn, pStream, 1011, XRT_STR_LITERAL("oom"));
 			goto Done;
 		}
 		pConn->pMsg = pNew;
