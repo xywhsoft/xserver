@@ -93,7 +93,7 @@ static void check_last_activity(void)
 			while ( !xrtAtomic32Load(&ready, XMEMORY_ACQUIRE) ) xrtSleep(0);
 			xrtAtomic32Store(&run_workers, 1, XMEMORY_RELEASE);
 		}
-		XS_GenerationRetire(gen, NULL, NULL, false, test_quiesce, test_finalize);
+		XS_GenerationRetire(gen, NULL, false, test_quiesce, test_finalize);
 		if ( i == 1 ) XS_GenerationConnectionRelease(gen);
 		if ( thread ) {
 			assert(xrtThreadWait(thread) == XWAIT_OK);
@@ -139,7 +139,7 @@ static void check_lifetimes(void)
 		while ( xrtAtomic32Load(&ready, XMEMORY_ACQUIRE) != 4 ) xrtSleep(1);
 		xrtAtomic32Store(&run_workers, 1, XMEMORY_RELEASE);
 		while ( xrtAtomic32Load(&admissions, XMEMORY_ACQUIRE) == 0 ) xrtSleep(0);
-		XS_GenerationRetire(generation, NULL, NULL, false, test_quiesce, test_finalize);
+		XS_GenerationRetire(generation, NULL, false, test_quiesce, test_finalize);
 		assert(!XS_GenerationConnectionAcquire(generation));
 		assert(xrtAtomic32Load(&quiesced, XMEMORY_ACQUIRE) == round);
 		XS_GenerationConnectionRelease(generation);
@@ -296,6 +296,30 @@ static void check_acme(void)
 	assert(xrtAtomic32Load(&grant_released, XMEMORY_ACQUIRE));
 	XS_AcmeDaemonStop();
 	puts("PASS ACME parse/clone allocation failures and shutdown during obtain");
+}
+
+/* A retained service must outlive all unrelated custom data in its parse. */
+static void check_config_ownership(void)
+{
+	const char* text =
+		"{\"services\":[{\"name\":\"keep\",\"enabled\":false,\"class\":\"http\","
+		"\"port\":8080,\"id\":11,\"host_default\":{\"id\":12},"
+		"\"hosts\":[{\"name\":\"h\",\"host\":\"h.local\",\"id\":13}]},"
+		"{\"name\":\"drop\",\"class\":\"http\",\"port\":8081}]}";
+	XS_App app;
+	int64 id;
+	assert(XS_ConfigLoadMemory("xs.json", text, strlen(text), &app));
+	assert(!xrtValueObjectGet(app.Root, XRT_STR_LITERAL("services")));
+	XS_ServerInfo* keep = app.Servers[0];
+	app.Servers[0] = NULL;
+	XS_ConfigFree(&app);
+	assert(!xrtValueObjectGet(keep->Custom, XRT_STR_LITERAL("hosts")));
+	assert(!xrtValueObjectGet(keep->Custom, XRT_STR_LITERAL("host_default")));
+	assert(xrtValueGetInt(xrtValueObjectGet(keep->Custom, XRT_STR_LITERAL("id")), &id) && id == 11);
+	assert(xrtValueGetInt(xrtValueObjectGet(keep->DefaultHost->Custom, XRT_STR_LITERAL("id")), &id) && id == 12);
+	assert(xrtValueGetInt(xrtValueObjectGet(keep->Hosts[0]->Custom, XRT_STR_LITERAL("id")), &id) && id == 13);
+	XS_ConfigServerFree(keep);
+	puts("PASS detached server and host configuration lifetime");
 }
 
 static int32 race_cache(ptr arg)
@@ -546,6 +570,7 @@ int main(void)
 	assert(!XS_TextValid("a\0b", 3, 3));
 	assert(xrtMemDebugEnable(true));
 	check_labels();
+	check_config_ownership();
 	check_acme();
 	check_config(valid_config, true, "");
 	check_config("{\"services\":[{\"class\":\"http\\u0000tcp\",\"name\":\"x\",\"port\":80}]}",

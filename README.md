@@ -19,7 +19,7 @@ xs 接受八种服务类型。每个服务可独立配置，在线重载先准�
 
 维护方向：现阶段冻结功能范围，以代码质量和隐藏缺陷修复为主。优先检查资源所有权、并发与重载生命周期、异常清理、输入边界以及跨平台行为；每个修复先保留复现用例，再补回归测试并独立提交。目录部署与打包部署都纳入基线验证。
 
-- 热重载：独立 controller、提交前 latest-wins ticket、reload-all 共享不可变配置 revision、候选 listener 先 bind 但不接入、host/server/all 均以完整 server generation 原子发布；旧代停止新接入后由终态引用自然排空，协议回调以连接记录和具体流的临时引用抵御同步 Close 重入，`ServiceUnit` 与最终析构交给专用 reaper，无泄漏、无宽限/超时强拆
+- 热重载：独立 controller、提交前 latest-wins ticket、reload-all 一次解析、逐服务持有配置、候选 listener 先 bind 但不接入、host/server/all 均以完整 server generation 原子发布；旧代停止新接入后由终态引用自然排空，协议回调以连接记录和具体流的临时引用抵御同步 Close 重入，`ServiceUnit` 与最终析构交给专用 reaper，无泄漏、无宽限/超时强拆
 - 可选库：`build.bat all`（全部可选库）/ `bash build.sh sqlite xtp xllm xsmtp ...`，参数可组合、可去重，邮件协议库自动携带 xmail 基础库；同一扩展清单控制原生编译、VFS 头文件和 TCC 符号导入
 - 测试：`test.bat` / `bash test.sh`（正式构建、动态端口冒烟、功能边界、generation 生命周期、明文/TLS reload 矩阵与失败清理）、`tools/func_test.py`（配置失败清理、监听半启动回滚、虚拟主机/静态根、header/chunked 边界、静态发送中断、嵌套 TCC 并发、ticket 环碰撞）、`tools/lifecycle_reload_test.py`（旧 keep-alive、初始化发布屏障、拓扑 lease 与 Root 换代）、`tools/reload_matrix_test.py`（HTTP(S)/TCP(S)/UDP/WS(S) 同端点换代及跨服务 lease 回收）、`tools/pressure_test.py`、`tools/drill.py`；全部使用动态端口和临时配置，压力/演练进程会等待回收，重载破坏样本只操作临时脚本副本。
 

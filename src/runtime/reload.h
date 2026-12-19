@@ -811,27 +811,23 @@ static void XS_ReloadDiscardCandidateScripts(XS_ServerInfo* pServer)
 
 static void XS_ReloadDiscardCandidate(XS_ServerInfo* pServer)
 {
-	XS_ConfigRevision* pOwner;
-
 	if ( pServer == NULL ) return;
 	if ( pServer->Generation == NULL ) {
-		pOwner = (XS_ConfigRevision*)pServer->ConfigOwner;
-		if ( pOwner != NULL ) XS_ConfigRevisionRelease(pOwner);
+		XS_ConfigServerFree(pServer);
 		return;
 	}
 	XS_ReloadDiscardCandidateScripts(pServer);
 	if ( pServer->Runtime != NULL ) {
 		XS_ServerDriverStop(pServer);
 	}
-	(void)XS_GcRetireServer(pServer, false);
+	(void)XS_GcRetireServer(pServer, true);
 }
 
 static bool XS_ReloadServerNow(XS_App* pApp, const char* sName)
 {
 	XS_ServerInfo* pOld = NULL;
 	XS_ServerInfo* pNew;
-	XS_App tFresh;
-	XS_ConfigRevision* pRevision;
+	XS_App tFresh = {0};
 	xvalue* pOldRoot = NULL;
 	char sErr[256];
 	uint32 i;
@@ -849,11 +845,9 @@ static bool XS_ReloadServerNow(XS_App* pApp, const char* sName)
 	if ( !XS_ReloadLoadConfig(&tFresh) ) {
 		printf("[xs] server reload: config re-parse failed: %s\n", tFresh.ParseError);
 		XS_ReloadSetError(tFresh.ParseError);
-		XS_ConfigFree(&tFresh);
 		goto Done;
 	}
 	if ( !XS_ReloadEngineConfigCompatible(pApp, &tFresh) ) {
-		XS_ConfigFree(&tFresh);
 		goto Done;
 	}
 	for ( i = 0; i < tFresh.ServerCount; i++ ) {
@@ -862,7 +856,6 @@ static bool XS_ReloadServerNow(XS_App* pApp, const char* sName)
 	if ( i >= tFresh.ServerCount ) {
 		printf("[xs] server reload: '%s' no longer exists (use reload-all to remove)\n", sName);
 		XS_ReloadSetError("server no longer exists; use reload-all");
-		XS_ConfigFree(&tFresh);
 		goto Done;
 	}
 	pNew = tFresh.Servers[i];
@@ -872,13 +865,11 @@ static bool XS_ReloadServerNow(XS_App* pApp, const char* sName)
 		printf("[xs] host reload: '%s/%s' no longer exists in desired config\n",
 			sName, g_XS_ReloadCurrent->sHostName);
 		XS_ReloadSetError("target host no longer exists in desired config");
-		XS_ConfigFree(&tFresh);
 		goto Done;
 	}
 	if ( strcmp(pNew->Class, "custom") == 0 ) {
 		printf("[xs] server reload '%s' rejected: target custom generation has no lease boundary\n", sName);
 		XS_ReloadSetError("custom server has no online terminal lease boundary");
-		XS_ConfigFree(&tFresh);
 		goto Done;
 	}
 	bHandoff = XS_ServerCanHandoffEndpoint(pOld, pNew);
@@ -888,26 +879,12 @@ static bool XS_ReloadServerNow(XS_App* pApp, const char* sName)
 		printf("[xs] server reload '%s' rejected: same endpoint changed an immutable listener "
 			"field (class/tls/ip_tls/port_tls/backlog/recv_limit); restart or change endpoint\n", sName);
 		XS_ReloadSetError("same endpoint changed immutable listener field");
-		XS_ConfigFree(&tFresh);
 		goto Done;
 	}
 
-	pRevision = XS_ConfigRevisionTake(&tFresh);
-	if ( pRevision == NULL ) {
-		XS_ReloadSetError("out of memory while owning config snapshot");
-		XS_ConfigFree(&tFresh);
-		goto Done;
-	}
-	pRevision->App.Engine = pApp->Engine;
-	pNew = pRevision->App.Servers[i];
-	if ( !XS_ConfigRevisionRetain(pRevision) ) {
-		XS_ConfigRevisionRelease(pRevision);
-		XS_ReloadSetError("cannot retain config revision");
-		goto Done;
-	}
+	/* 转交候选所有权。未选中的配置随 tFresh 释放。 */
+	tFresh.Servers[i] = NULL;
 	pNew->Engine = pApp->Engine;
-	pNew->ConfigOwner = pRevision;
-	XS_ConfigRevisionRelease(pRevision); /* 构建引用转交给候选 generation */
 	sErr[0] = '\0';
 	if ( !XS_ServerPrepare(pNew, !bHandoff, false, sErr, sizeof(sErr)) ) {
 		printf("[xs] server reload '%s': candidate failed: %s; old generation unchanged\n",
@@ -941,8 +918,7 @@ static bool XS_ReloadServerNow(XS_App* pApp, const char* sName)
 				XS_ServerDriverActivate(pNew)) ) {
 				if ( !bHandoff ) XS_ServerDriverDeactivate(pOld);
 				pApp->Servers[i] = pNew;
-				pOldRoot = XS_TopologyRootReplaceLocked(pApp,
-					((XS_ConfigRevision*)pNew->ConfigOwner)->App.Root);
+				pOldRoot = XS_TopologyRootReplaceLocked(pApp, tFresh.Root);
 				XS_ServerPublish(pNew);
 				bTopologyChanged = true;
 			}
@@ -961,12 +937,13 @@ static bool XS_ReloadServerNow(XS_App* pApp, const char* sName)
 	}
 	XS_ServerDriverStop(pOld);
 	XS_GuardPublish(pApp);
-	(void)XS_GcRetireServer(pOld, pOld->ConfigOwner == NULL);
+	(void)XS_GcRetireServer(pOld, true);
 	printf("[xs] server reload '%s': candidate active%s; old generation draining\n",
 		sName, bHandoff ? " on retained listener" : "");
 	bOk = true;
 
 Done:
+	XS_ConfigFree(&tFresh);
 	xsServerRelease(pOld);
 	return bOk;
 }
@@ -980,31 +957,11 @@ typedef struct XS_ReloadPlanItem {
 	bool		bActivated;
 } XS_ReloadPlanItem;
 
-/* 一个 reload-all revision 只解析一次；每个非复用候选持有同一 revision
- * 的独立引用，最后一个 generation 终态后再整体释放配置树。 */
-static XS_ServerInfo* XS_ReloadAttachConfiguredServer(
-	XS_App* pApp,
-	XS_ConfigRevision* pRevision,
-	uint32 iIndex)
-{
-	XS_ServerInfo* pServer;
-
-	if ( pApp == NULL || pRevision == NULL ||
-	     iIndex >= pRevision->App.ServerCount ||
-	     !XS_ConfigRevisionRetain(pRevision) ) return NULL;
-	pServer = pRevision->App.Servers[iIndex];
-	pServer->Engine = pApp->Engine;
-	pServer->ConfigOwner = pRevision;
-	return pServer;
-}
-
 /* reload-all 是一份不可变配置 revision 的整批事务：所有候选先完成，任何失败
  * 都不改拓扑；最后在一个 topology 写锁内完成全部 listener handoff 和数组换槽。 */
 static bool XS_ReloadAllAtomicNow(XS_App* pApp)
 {
-	XS_App tDesired;
-	XS_ConfigRevision* pRevision = NULL;
-	XS_App* pDesired = NULL;
+	XS_App tDesired = {0};
 	XS_ServerInfo** pCurrent = NULL;
 	XS_ServerInfo** pNextTopology = NULL;
 	XS_ServerInfo** pOldTopology = NULL;
@@ -1022,7 +979,6 @@ static bool XS_ReloadAllAtomicNow(XS_App* pApp)
 	bool bCommit = false;
 	char sErr[256];
 
-	memset(&tDesired, 0, sizeof(tDesired));
 	if ( !XS_ReloadLoadConfig(&tDesired) ) {
 		printf("[xs] reload all: config snapshot parse failed: %s\n", tDesired.ParseError);
 		XS_ReloadSetError(tDesired.ParseError);
@@ -1031,14 +987,7 @@ static bool XS_ReloadAllAtomicNow(XS_App* pApp)
 	if ( !XS_ReloadEngineConfigCompatible(pApp, &tDesired) ) {
 		goto Done;
 	}
-	pRevision = XS_ConfigRevisionTake(&tDesired);
-	if ( pRevision == NULL ) {
-		XS_ReloadSetError("out of memory while owning config revision");
-		goto Done;
-	}
-	pDesired = &pRevision->App;
-	pDesired->Engine = pApp->Engine;
-	iDesired = pDesired->ServerCount;
+	iDesired = tDesired.ServerCount;
 	if ( !XS_TopologyServerSnapshot(&pCurrent, &iCurrent) ) {
 		XS_ReloadSetError("cannot snapshot current topology");
 		goto Done;
@@ -1055,7 +1004,7 @@ static bool XS_ReloadAllAtomicNow(XS_App* pApp)
 	}
 
 	for ( i = 0; i < iDesired; i++ ) {
-		XS_ServerInfo* pWanted = pDesired->Servers[i];
+		XS_ServerInfo* pWanted = tDesired.Servers[i];
 		XS_NameIndex key = { pWanted->Name, 0 };
 		XS_NameIndex* match = pNames ? bsearch(&key, pNames, iCurrent, sizeof(key), XS_NameCompare) : NULL;
 		uint32 iOld = match ? match->index : iCurrent;
@@ -1108,11 +1057,9 @@ static bool XS_ReloadAllAtomicNow(XS_App* pApp)
 	}
 	for ( i = 0; i < iDesired; i++ ) {
 		if ( pPlan[i].bReuse ) continue;
-		XS_ServerInfo* pNew = XS_ReloadAttachConfiguredServer(pApp, pRevision, i);
-		if ( pNew == NULL ) {
-			XS_ReloadSetError("cannot retain configured server revision");
-			goto Done;
-		}
+		XS_ServerInfo* pNew = tDesired.Servers[i];
+		tDesired.Servers[i] = NULL;
+		pNew->Engine = pApp->Engine;
 		pPlan[i].pNew = pNextTopology[i] = pNew;
 		sErr[0] = 0;
 		if ( !XS_ServerPrepare(pNew, !pPlan[i].bHandoff, false, sErr, sizeof(sErr)) ) {
@@ -1190,7 +1137,7 @@ static bool XS_ReloadAllAtomicNow(XS_App* pApp)
 		pApp->Servers = pNextTopology;
 		pApp->ServerCount = iDesired;
 		pNextTopology = NULL;
-		pOldRoot = XS_TopologyRootReplaceLocked(pApp, pDesired->Root);
+		pOldRoot = XS_TopologyRootReplaceLocked(pApp, tDesired.Root);
 		for ( i = 0; i < iDesired; i++ ) {
 			if ( !pPlan[i].bReuse ) XS_ServerPublish(pPlan[i].pNew);
 		}
@@ -1216,7 +1163,7 @@ static bool XS_ReloadAllAtomicNow(XS_App* pApp)
 	for ( i = 0; i < iCurrent; i++ ) {
 		if ( pOldAction[i] != XS_OLD_REUSE ) {
 			XS_ServerDriverStop(pCurrent[i]);
-			(void)XS_GcRetireServer(pCurrent[i], pCurrent[i]->ConfigOwner == NULL);
+			(void)XS_GcRetireServer(pCurrent[i], true);
 		}
 	}
 	printf("[xs] reload all: revision %llu active (%u servers); old generations draining\n",
@@ -1240,7 +1187,6 @@ Done:
 	xrtFree(pOldAction);
 	xrtFree(pPlan);
 	XS_ConfigFree(&tDesired);
-	XS_ConfigRevisionRelease(pRevision); /* 撤销本次 reconcile 的构建引用 */
 	return bOk;
 }
 

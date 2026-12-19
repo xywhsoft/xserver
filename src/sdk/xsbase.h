@@ -128,7 +128,7 @@ typedef struct XS_ServerInfo {
 	xvalue*				Custom;		/* 配置文件中非预设字段的全部内容 */
 	/* 以下为尾部追加字段（ABI 纪律：只增不改） */
 	void*				Generation;	/* 服务代生命周期拥有者（不透明） */
-	void*				ConfigOwner;	/* 动态配置快照所有者（不透明） */
+	void*				ConfigOwner;	/* 保留字段，保持 SDK 布局 */
 	uint16			PortBound;	/* 实际监听端口：绑定成功后回填（固定端口=Port；
 						 * port:0 自动分配=OS 分配值，同时回写 Port，
 						 * 端点标识与脚本视图天然一致；0=尚未绑定） */

@@ -58,7 +58,6 @@ struct XS_ServerGeneration {
 	XS_ServerInfo*		pServer;
 	XS_VHostTable		tVHosts;	/* 脚本初始化前校验，发布后只读 */
 	void*			pDriverRuntime;
-	void*			pConfigOwner;
 	bool			bFreeServer;
 	XS_GenerationQuiesceProc	procQuiesce;
 	XS_GenerationFinalizeProc	procFinalize;
@@ -468,7 +467,6 @@ static uint32 XS_GenerationConnectionCount(const XS_ServerGeneration* pGeneratio
 static void XS_GenerationRetire(
 	XS_ServerGeneration* pGeneration,
 	void* pDriverRuntime,
-	void* pConfigOwner,
 	bool bFreeServer,
 	XS_GenerationQuiesceProc procQuiesce,
 	XS_GenerationFinalizeProc procFinalize)
@@ -488,7 +486,6 @@ static void XS_GenerationRetire(
 	}
 	pGeneration->iRetiredAt = XS_IdleNow();
 	pGeneration->pDriverRuntime = pDriverRuntime;
-	pGeneration->pConfigOwner = pConfigOwner;
 	pGeneration->bFreeServer = bFreeServer;
 	pGeneration->procQuiesce = procQuiesce;
 	pGeneration->procFinalize = procFinalize;

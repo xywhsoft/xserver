@@ -36,7 +36,6 @@ static void XS_GenerationFinalize(XS_ServerGeneration* pGeneration)
 {
 	XS_ServerInfo* pServer = pGeneration->pServer;
 	void* pDriverRuntime = pGeneration->pDriverRuntime;
-	void* pConfigOwner = pGeneration->pConfigOwner;
 	bool bFreeServer = pGeneration->bFreeServer;
 	uint32 i;
 
@@ -69,10 +68,7 @@ static void XS_GenerationFinalize(XS_ServerGeneration* pGeneration)
 	XS_VHostTableUnit(&pGeneration->tVHosts);
 	xrtFree(pGeneration);
 
-	/* 动态 generation 共享不可变配置 revision；最后一个终态者释放整棵树。 */
-	if ( pConfigOwner != NULL ) {
-		XS_ConfigRevisionRelease((XS_ConfigRevision*)pConfigOwner);
-	} else if ( bFreeServer ) {
+	if ( bFreeServer ) {
 		XS_ConfigServerFree(pServer);
 	}
 }
@@ -85,7 +81,7 @@ static bool XS_GcRetireServer(XS_ServerInfo* pServer, bool bFreeServer)
 		return false;
 	}
 	pGeneration = (XS_ServerGeneration*)pServer->Generation;
-	XS_GenerationRetire(pGeneration, pServer->Runtime, pServer->ConfigOwner,
+	XS_GenerationRetire(pGeneration, pServer->Runtime,
 		bFreeServer, XS_GenerationQuiesce, XS_GenerationFinalize);
 	return true;
 }

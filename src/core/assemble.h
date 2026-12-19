@@ -60,8 +60,6 @@ static void XS_ShutdownServers(XS_App* pApp)
 		XS_ServerInfo* pServer = pApp->Servers[i];
 
 		if ( pServer == NULL || strcmp(pServer->Class, "custom") == 0 ) continue;
-		/* 动态配置快照将由 reaper finalizer 释放，先清根 App 的借用槽位。 */
-		if ( pServer->ConfigOwner != NULL ) pApp->Servers[i] = NULL;
 		(void)XS_GcRetireServer(pServer, false);
 	}
 	/* 退役后最后一个脚本活动先触发 ServiceUnit，使脚本可释放其公开 lease；
@@ -79,7 +77,6 @@ static void XS_ShutdownAfterEngine(XS_App* pApp)
 		XS_ServerInfo* pServer = pApp->Servers[i];
 
 		if ( pServer == NULL || strcmp(pServer->Class, "custom") != 0 ) continue;
-		if ( pServer->ConfigOwner != NULL ) pApp->Servers[i] = NULL;
 		(void)XS_GcRetireServer(pServer, false);
 	}
 	tcc_vfs_clear_dynamic();

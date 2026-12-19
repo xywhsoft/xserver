@@ -8,9 +8,7 @@
  * 规则：
  *   - 预设字段弹出进结构体（严格类型，不符即失败并指名字段）
  *   - 对象剩余部分整体留作 Custom（同一 xvalue，零深拷贝）
- *   - 结构键（services / host_default / hosts）以 xrtValueObjectTake 移交，
- *     子树由 XS_App.Taken 持有 —— 注意 xrtValueObjectRemove 会销毁子树，
- *     只能用于已拷贝完的标量键
+ *   - 每个 server、host 持有自身 Custom 引用，解析完从父对象移除结构键
  *   - Backlog/RecvLimit 为 0 表示装配时用 xrt 默认值
  */
 
@@ -57,17 +55,8 @@ typedef struct XS_App {
 	uint32			ServerCount;
 	XS_ServerInfo**		Servers;
 	xnetengine*		Engine;			/* 引擎装配后由 engine.h 回填 */
-	uint32			TakenCount;		/* 持有的独立 xvalue 子树（services/hosts/...） */
-	xvalue**			Taken;
 	struct XS_AcmeConfig*	Acme;			/* 根级 acme 节（acme.h 解析） */
 } XS_App;
-
-/* 一次 reload 解析得到的不可变配置 revision。reload-all 的多个新
- * generation 共享同一棵配置树；最后一个 generation 终态后才整体释放。 */
-typedef struct XS_ConfigRevision {
-	volatile int32		iReferences;
-	XS_App			App;
-} XS_ConfigRevision;
 
 /* Configuration depends on the SDK path contract, not engine.h's private TU. */
 
@@ -263,23 +252,6 @@ static bool XS_ConfigTakeString(xvalue* pObj, const char* sKey, const char** pOu
 
 #include "acme.h"		/* 根级 acme 节解析 + 自动续签守护（XS_USE_XACME 门控） */
 
-/* 追踪一棵 Take 得到 / 新建的子树，卸载时统一释放 */
-static bool XS_ConfigTrack(XS_App* pApp, xvalue* pValue)
-{
-	xvalue** pNew;
-
-	if ( pApp->TakenCount == UINT32_MAX ) return false;
-	pNew = (xvalue**)xrtRealloc(pApp->Taken,
-		sizeof(xvalue*) * ((size_t)pApp->TakenCount + 1u));
-
-	if ( pNew == NULL ) {
-		return false;
-	}
-	pApp->Taken = pNew;
-	pApp->Taken[pApp->TakenCount++] = pValue;
-	return true;
-}
-
 /* ============================================================
  * 内部：host / server 解析
  * ============================================================ */
@@ -303,6 +275,7 @@ static void XS_ConfigHostFree(XS_HostInfo* pHost)
 		xrtMutexDestroy((xmutex*)pHost->RuntimeLock);
 		pHost->RuntimeLock = NULL;
 	}
+	xrtValueRelease(pHost->Custom);
 	xrtFree(pHost);
 }
 
@@ -312,7 +285,11 @@ static bool XS_ConfigParseHost(xvalue* pObj, XS_HostInfo* pHost, XS_ServerInfo* 
 	pHost->Enabled = true;
 	pHost->Server = pServer;
 	pHost->State = XS_RUN_STARTING;
-	pHost->Custom = pObj;
+	pHost->Custom = xrtValueRetain(pObj);
+	if ( !pHost->Custom ) {
+		snprintf(sErr, iErrCap, "cannot retain configuration");
+		return false;
+	}
 	pHost->RuntimeLock = xrtMutexCreate();
 	if ( pHost->RuntimeLock == NULL ) {
 		snprintf(sErr, iErrCap, "out of memory");
@@ -360,6 +337,7 @@ static void XS_ConfigServerFree(XS_ServerInfo* pServer)
 		}
 	}
 	xrtFree(pServer->Hosts);
+	xrtValueRelease(pServer->Custom);
 	xrtFree(pServer);
 }
 
@@ -406,7 +384,7 @@ static bool XS_UniqueNames(XS_ServerInfo** servers, XS_HostInfo** hosts,
 	return true;
 }
 
-static bool XS_ConfigParseServer(XS_App* pApp, xvalue* pObj, XS_ServerInfo* pServer, char* sErr, size_t iErrCap)
+static bool XS_ConfigParseServer(xvalue* pObj, XS_ServerInfo* pServer, char* sErr, size_t iErrCap)
 {
 	xvalue* pHostDefault;
 	xvalue* pHosts;
@@ -417,7 +395,11 @@ static bool XS_ConfigParseServer(XS_App* pApp, xvalue* pObj, XS_ServerInfo* pSer
 
 	pServer->Enabled = true;
 	pServer->State = XS_RUN_STARTING;
-	pServer->Custom = pObj;
+	pServer->Custom = xrtValueRetain(pObj);
+	if ( !pServer->Custom ) {
+		snprintf(sErr, iErrCap, "cannot retain configuration");
+		return false;
+	}
 	pServer->DefaultHost = (XS_HostInfo*)xrtCalloc(1, sizeof(XS_HostInfo));
 	if ( pServer->DefaultHost == NULL ) {
 		snprintf(sErr, iErrCap, "out of memory");
@@ -527,19 +509,15 @@ static bool XS_ConfigParseServer(XS_App* pApp, xvalue* pObj, XS_ServerInfo* pSer
 		}
 	}
 
-	/* DefaultHost：恒存在。host_default 以 Take 移交后覆盖服务级缺省。 */
-	pHostDefault = xrtValueObjectTake(pObj, XRT_STR_LITERAL("host_default"));
+	/* DefaultHost：恒存在。host_default 覆盖服务级缺省。 */
+	pHostDefault = xrtValueObjectGet(pObj, XRT_STR_LITERAL("host_default"));
 	if ( pHostDefault != NULL ) {
-		if ( !XS_ConfigTrack(pApp, pHostDefault) ) {
-			xrtValueRelease(pHostDefault);
-			snprintf(sErr, iErrCap, "out of memory");
-			return false;
-		}
 		if ( xrtValueType(pHostDefault) != XVALUE_OBJECT ) {
 			snprintf(sErr, iErrCap, "field 'host_default' expect object");
 			return false;
 		}
 		if ( !XS_ConfigParseHost(pHostDefault, pServer->DefaultHost, pServer, sErr, iErrCap) ) return false;
+		(void)xrtValueObjectRemove(pObj, XRT_STR_LITERAL("host_default"));
 	} else {
 		/* 合成 DefaultHost：基础字段在此补齐（XS_ConfigParseHost 未经过） */
 		pServer->DefaultHost->Enabled = true;
@@ -548,12 +526,6 @@ static bool XS_ConfigParseServer(XS_App* pApp, xvalue* pObj, XS_ServerInfo* pSer
 		pServer->DefaultHost->Custom = xrtValueObject();	/* 空 Custom，恒为对象 */
 		pServer->DefaultHost->RuntimeLock = xrtMutexCreate();
 		if ( pServer->DefaultHost->Custom == NULL ) {
-			snprintf(sErr, iErrCap, "out of memory");
-			return false;
-		}
-		if ( !XS_ConfigTrack(pApp, pServer->DefaultHost->Custom) ) {
-			xrtValueRelease(pServer->DefaultHost->Custom);
-			pServer->DefaultHost->Custom = NULL;
 			snprintf(sErr, iErrCap, "out of memory");
 			return false;
 		}
@@ -574,14 +546,9 @@ static bool XS_ConfigParseServer(XS_App* pApp, xvalue* pObj, XS_ServerInfo* pSer
 		return false;
 	}
 
-	/* hosts[]：以 Take 移交后逐个解析 */
-	pHosts = xrtValueObjectTake(pObj, XRT_STR_LITERAL("hosts"));
+	/* hosts[]：各站点保留自身对象，移除数组后独立存活 */
+	pHosts = xrtValueObjectGet(pObj, XRT_STR_LITERAL("hosts"));
 	if ( pHosts != NULL ) {
-		if ( !XS_ConfigTrack(pApp, pHosts) ) {
-			xrtValueRelease(pHosts);
-			snprintf(sErr, iErrCap, "out of memory");
-			return false;
-		}
 		if ( xrtValueType(pHosts) != XVALUE_ARRAY ) {
 			snprintf(sErr, iErrCap, "field 'hosts' expect array");
 			return false;
@@ -623,6 +590,7 @@ static bool XS_ConfigParseServer(XS_App* pApp, xvalue* pObj, XS_ServerInfo* pSer
 				}
 			}
 		}
+		(void)xrtValueObjectRemove(pObj, XRT_STR_LITERAL("hosts"));
 	}
 	/* host name 是 reload/API 键，必须在 server generation 内唯一。 */
 	for ( i = 0; i < pServer->HostCount; i++ ) {
@@ -732,18 +700,9 @@ static bool XS_ConfigBuild(const char* sSource, xvalue* pRoot, XS_App* pApp)
 		return false;
 	}
 
-	/* services：以 Take 移交（各 server 的 Custom 指向其中对象） */
-	pServices = xrtValueObjectTake(pRoot, XRT_STR_LITERAL("services"));
-	if ( pServices == NULL ) {
-		snprintf(pApp->ParseError, sizeof(pApp->ParseError), "field 'services' expect array");
-		return false;
-	}
-	if ( !XS_ConfigTrack(pApp, pServices) ) {
-		xrtValueRelease(pServices);
-		snprintf(pApp->ParseError, sizeof(pApp->ParseError), "out of memory");
-		return false;
-	}
-	if ( xrtValueType(pServices) != XVALUE_ARRAY ) {
+	/* services：各 server 的 Custom 独立于根配置存活 */
+	pServices = xrtValueObjectGet(pRoot, XRT_STR_LITERAL("services"));
+	if ( !pServices || xrtValueType(pServices) != XVALUE_ARRAY ) {
 		snprintf(pApp->ParseError, sizeof(pApp->ParseError), "field 'services' expect array");
 		return false;
 	}
@@ -768,7 +727,7 @@ static bool XS_ConfigBuild(const char* sSource, xvalue* pRoot, XS_App* pApp)
 			}
 			pApp->Servers[i] = (XS_ServerInfo*)xrtCalloc(1, sizeof(XS_ServerInfo));
 			if ( pApp->Servers[i] == NULL ||
-			     !XS_ConfigParseServer(pApp, pServerObj, pApp->Servers[i], pApp->ParseError, sizeof(pApp->ParseError)) ) {
+			     !XS_ConfigParseServer(pServerObj, pApp->Servers[i], pApp->ParseError, sizeof(pApp->ParseError)) ) {
 				if ( pApp->ParseError[0] == '\0' ) {
 					snprintf(pApp->ParseError, sizeof(pApp->ParseError), "out of memory");
 				}
@@ -776,6 +735,7 @@ static bool XS_ConfigBuild(const char* sSource, xvalue* pRoot, XS_App* pApp)
 			}
 		}
 	}
+	(void)xrtValueObjectRemove(pRoot, XRT_STR_LITERAL("services"));
 	if ( !XS_UniqueNames(pApp->Servers, NULL, pApp->ServerCount,
 		pApp->ParseError, sizeof(pApp->ParseError)) ) return false;
 	/* 文件系统路径按配置文件所在目录归一化为绝对路径：配置目录自包含
@@ -823,8 +783,7 @@ static bool XS_ConfigBuild(const char* sSource, xvalue* pRoot, XS_App* pApp)
 	return true;
 }
 
-/* reload coordinator 先冻结文件字节，并让一个 intent 只解析出一个共享的
- * ConfigRevision，避免同一次 reconcile 内不同 server 观察到不同的 xs.json。 */
+/* 一次重载只解析一次冻结的文件内容，所有候选看到同一份配置。 */
 static bool XS_ConfigLoadMemory(
 	const char* sSource,
 	const void* pData,
@@ -867,22 +826,10 @@ static void XS_ConfigFree(XS_App* pApp)
 	if ( pApp == NULL ) {
 		return;
 	}
-	if ( pApp->Servers != NULL ) {
-		for ( i = 0; i < pApp->ServerCount; i++ ) {
-			XS_ServerInfo* pServer = pApp->Servers[i];
-
-			/* 动态重载后的 server 由其配置快照拥有；根 XS_App 只借用槽位。 */
-			if ( pServer != NULL &&
-			     (pServer->ConfigOwner == NULL || pServer->ConfigOwner == (void*)pApp) ) {
-				XS_ConfigServerFree(pServer);
-			}
-		}
+	for ( i = 0; i < pApp->ServerCount; i++ ) {
+		XS_ConfigServerFree(pApp->Servers[i]);
 	}
 	xrtFree(pApp->Servers);
-	for ( i = 0; i < pApp->TakenCount; i++ ) {
-		xrtValueRelease(pApp->Taken[i]);
-	}
-	xrtFree(pApp->Taken);
 	if ( pApp->Acme != NULL ) {
 		XS_AcmeConfigFree(pApp->Acme);
 		xrtFree(pApp->Acme);
@@ -894,43 +841,6 @@ static void XS_ConfigFree(XS_App* pApp)
 		xrtValueRelease(pApp->Root);
 	}
 	memset(pApp, 0, sizeof(XS_App));
-}
-
-/* 把局部解析结果转成引用计数 revision。成功后 pFresh 被清空。 */
-static XS_ConfigRevision* XS_ConfigRevisionTake(XS_App* pFresh)
-{
-	XS_ConfigRevision* pRevision;
-
-	if ( pFresh == NULL ) return NULL;
-	pRevision = (XS_ConfigRevision*)xrtCalloc(1, sizeof(XS_ConfigRevision));
-	if ( pRevision == NULL ) return NULL;
-	pRevision->iReferences = 1;
-	pRevision->App = *pFresh;
-	memset(pFresh, 0, sizeof(*pFresh));
-	return pRevision;
-}
-
-static bool XS_ConfigRevisionRetain(XS_ConfigRevision* pRevision)
-{
-	return pRevision != NULL && xrtRefRetain(&pRevision->iReferences) > 0;
-}
-
-static void XS_ConfigRevisionRelease(XS_ConfigRevision* pRevision)
-{
-	uint32 i;
-
-	if ( pRevision == NULL || xrtRefRelease(&pRevision->iReferences) != 0 ) return;
-	/* 根 XS_App 会跳过从动态 revision 借入的 server；revision 自己终态时
-	 * 则把本 revision 的对象临时标成本 App 所有，再复用统一释放器。 */
-	for ( i = 0; i < pRevision->App.ServerCount; i++ ) {
-		XS_ServerInfo* pServer = pRevision->App.Servers[i];
-
-		if ( pServer != NULL && pServer->ConfigOwner == pRevision ) {
-			pServer->ConfigOwner = &pRevision->App;
-		}
-	}
-	XS_ConfigFree(&pRevision->App);
-	xrtFree(pRevision);
 }
 
 static void XS_ConfigDump(const XS_App* pApp)
