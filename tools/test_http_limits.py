@@ -189,6 +189,39 @@ def body_budget(port, secure, cfg, config):
     print("PASS HTTP/TLS body budget, split trailer, pipelining, disconnect and cross-generation recovery")
 
 
+def retire_deadlines(exe, packed):
+    # Keep both clients open after close_notify. The retiring generation
+    # must still enforce the earlier HTTP deadlines and release its body.
+    from test_guard import Site
+    with tempfile.TemporaryDirectory(prefix="xs-retire-http-") as raw:
+        site = Site(exe, Path(raw))
+        shutil.copyfile(ROOT/"release/script/http_main.c", site.site/"app.c")
+        shutil.copytree(ROOT/"release/tls", site.site/"tls")
+        secure = free_port()
+        while secure == site.port:
+            secure = free_port()
+        site.service.update(tls=True, ip_tls="127.0.0.1", port_tls=secure,
+                            idle_timeout=0, retire_timeout=200, header_timeout=900, body_timeout=900)
+        site.service["host_default"].update(tls_cert="tls/xtps_cert.pem", tls_key="tls/xtps_key.pem")
+        site.data = {"engine": {"workers": 2, "http_body_limit": LIMIT}, "services": [site.service]}
+        with site.running(packed=packed, ready=False):
+            site.wait("[xs] running")
+            with connect(secure, True) as head, connect(secure, True) as body:
+                start = time.monotonic()
+                for sock, prefix in ((head, REQUEST[:-2]), (body, fixed(LIMIT) + b"x")):
+                    sock.sendall(REQUEST + prefix)
+                    with sock.makefile("rb") as reader:
+                        response(reader, 200, BODY)
+                assert reload_all(site.port)["status"] == "succeeded"
+                site.wait("generation finalized: server 'http' (connections=0)", timeout=3)
+                assert time.monotonic() - start >= .8
+                with admitted_http(site.port) as client:
+                    client.request("POST", "/echo", b"y" * LIMIT)
+                    reply = client.getresponse()
+                    assert reply.status == 200 and reply.read() == b"y" * LIMIT
+        assert site.proc.returncode == 0, site.log()[-1000:]
+
+
 def http10_persistence(port, tls):
     head = b"HEAD /file.bin HTTP/1.0\r\n"
     with connect(port, tls) as sock, sock.makefile("rb") as reader:
@@ -266,6 +299,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
     args = parser.parse_args()
+    for packed in (False, True):
+        retire_deadlines(args.exe.resolve(), packed)
+    print("PASS retiring TLS streams retain HTTP header and body deadlines")
     port, secure = free_port(), free_port()
     while secure == port:
         secure = free_port()

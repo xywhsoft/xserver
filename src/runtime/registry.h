@@ -184,27 +184,34 @@ typedef enum { XS_SWEEP_IDLE, XS_SWEEP_CLOSE, XS_SWEEP_ABORT } XS_SweepMode;
 
 static XS_SweepMode XS_RegistryDue(XS_ConnRegistry* p, XS_ConnRecord* r, uint64 now)
 {
-	XS_ServerGeneration* gen=r->pGeneration;
-	if ( gen && xrtAtomic32Load(&gen->tRetired,XMEMORY_ACQUIRE)==2 ) {
-		uint64 age=now>=gen->iRetiredAt ? now-gen->iRetiredAt : 0;
-		if ( p->iRetireMs && age>=p->iRetireMs )
-			return age-p->iRetireMs>=XS_STREAM_DRAIN_MS ? XS_SWEEP_ABORT : XS_SWEEP_CLOSE;
+	/* 正常关闭仍可能等待发送或 TLS 应答。继续检查其他期限，
+	 * 避免退役时给已经排空中的连接重新计算宽限期。 */
+	XS_SweepMode due = XS_SWEEP_IDLE;
+	XS_ServerGeneration* gen = r->pGeneration;
+	if ( gen && xrtAtomic32Load(&gen->tRetired, XMEMORY_ACQUIRE) == 2 ) {
+		uint64 age = now >= gen->iRetiredAt ? now - gen->iRetiredAt : 0;
+		if ( p->iRetireMs && age >= p->iRetireMs ) {
+			if ( age - p->iRetireMs >= XS_STREAM_DRAIN_MS ) return XS_SWEEP_ABORT;
+			due = XS_SWEEP_CLOSE;
+		}
 		/* 只有反代响应完成后才与下一个请求争用。普通连接不写入状态，
 		 * 读到空闲后仍须确认 Worker 没有先取走这个请求边界。 */
 		uint32 phase = xrtAtomic32Load(&r->tProxyIdle, XMEMORY_ACQUIRE);
 		if ( (phase == 1 && xrtAtomic32CompareExchange(&r->tProxyIdle, &phase, 2,
-		     XMEMORY_ACQ_REL, XMEMORY_ACQUIRE)) || phase == 2 )
-			return age>=XS_STREAM_DRAIN_MS ? XS_SWEEP_ABORT : XS_SWEEP_CLOSE;
+		     XMEMORY_ACQ_REL, XMEMORY_ACQUIRE)) || phase == 2 ) {
+			if ( age >= XS_STREAM_DRAIN_MS ) return XS_SWEEP_ABORT;
+			due = XS_SWEEP_CLOSE;
+		}
 	}
-	if ( xrtAtomic32Load(&r->tApplicationIdle, XMEMORY_ACQUIRE) ) return XS_SWEEP_IDLE;
+	if ( xrtAtomic32Load(&r->tApplicationIdle, XMEMORY_ACQUIRE) ) return due;
 	if ( p->procExpired && p->procExpired(r, now) ) return XS_SWEEP_ABORT;
-	if ( !p->iIdleMs ) return XS_SWEEP_IDLE;
+	if ( !p->iIdleMs ) return due;
 	uint64 last = xrtAtomic64Load(&r->tLastActive, XMEMORY_RELAXED);
 	if ( !last ) {
 		(void)xrtAtomic64CompareExchange(&r->tLastActive, &last, now, XMEMORY_RELAXED, XMEMORY_RELAXED);
-		return XS_SWEEP_IDLE;
+		return due;
 	}
-	if ( now <= last || now - last <= p->iIdleMs ) return XS_SWEEP_IDLE;
+	if ( now <= last || now - last <= p->iIdleMs ) return due;
 	return now - last - p->iIdleMs >= XS_STREAM_DRAIN_MS ? XS_SWEEP_ABORT : XS_SWEEP_CLOSE;
 }
 

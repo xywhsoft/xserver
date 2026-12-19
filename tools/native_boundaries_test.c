@@ -624,6 +624,35 @@ static void check_proxy_sweep(void)
 	puts("PASS retired proxy sweep claims idle connections once and skips busy connections");
 }
 
+static void check_drain_deadlines(void)
+{
+	XS_ServerGeneration gen = {0};
+	XS_ConnRegistry reg = {0};
+	XS_ConnRecord conn = {0};
+	conn.pGeneration = &gen;
+	gen.iRetiredAt = 200;
+	xrtAtomic32Init(&gen.tRetired, 2);
+	xrtAtomic32Init(&conn.tApplicationIdle, 0);
+	xrtAtomic32Init(&conn.tProxyIdle, 0);
+	xrtAtomic64Init(&conn.tLastActive, 100);
+	reg.iIdleMs = 40;
+	reg.iRetireMs = 1000;
+	/* A later retirement must not restart an existing idle grace period. */
+	assert(XS_RegistryDue(&reg, &conn, 139 + XS_STREAM_DRAIN_MS) == XS_SWEEP_CLOSE);
+	assert(XS_RegistryDue(&reg, &conn, 140 + XS_STREAM_DRAIN_MS) == XS_SWEEP_ABORT);
+	/* Application-owned streams ignore idle, but not retirement. */
+	xrtAtomic32Store(&conn.tApplicationIdle, 1, XMEMORY_RELEASE);
+	assert(XS_RegistryDue(&reg, &conn, 1199) == XS_SWEEP_IDLE);
+	assert(XS_RegistryDue(&reg, &conn, 1200) == XS_SWEEP_CLOSE);
+	assert(XS_RegistryDue(&reg, &conn, 1200 + XS_STREAM_DRAIN_MS) == XS_SWEEP_ABORT);
+	/* Proxy drain starts at retirement, before retire_timeout expires. */
+	xrtAtomic32Store(&conn.tApplicationIdle, 0, XMEMORY_RELEASE);
+	xrtAtomic32Store(&conn.tProxyIdle, 2, XMEMORY_RELEASE);
+	reg.iIdleMs = 0;
+	assert(XS_RegistryDue(&reg, &conn, 200 + XS_STREAM_DRAIN_MS) == XS_SWEEP_ABORT);
+	puts("PASS retirement preserves earlier idle and proxy drain deadlines");
+}
+
 static unsigned sweepVisits, sweepCloses;
 
 static bool count_expiry(XS_ConnRecord* record, uint64 now)
@@ -710,6 +739,7 @@ int main(void)
 	assert(!XS_TextValid("a\0b", 3, 3));
 	assert(xrtMemDebugEnable(true));
 	check_proxy_sweep();
+	check_drain_deadlines();
 	check_retire_schedule(0);
 	check_retire_schedule(120000);
 	puts("PASS retirement sweep activates after stop and closes all batches at the deadline");
