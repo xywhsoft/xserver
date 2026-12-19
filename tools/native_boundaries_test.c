@@ -61,6 +61,7 @@ static void check_head_probe(void)
 	xhttpfield fields[4];
 	xhttp1errorinfo err;
 	xnetbuf buf;
+	xnetspan span;
 	xrtHttp1LimitsInit(&limits);
 	for ( size_t split = 0; split <= n; ++split ) {
 		assert(xrtNetBufInit(&buf, NULL));
@@ -69,26 +70,40 @@ static void check_head_probe(void)
 		assert(xrtNetBufAppendBorrow(&buf, next, sizeof(next) - 1));
 		xrtHttp1HeadInit(&head, fields, 4);
 		headPullup = 0;
-		assert(XS_HttpParseHead(&buf, NULL, xrtNetBufSize(&buf), 0, &head, &limits, &err) == XHTTP1_READY);
+		assert(XS_HttpParseHead(&buf, NULL, xrtNetBufSize(&buf), 0, &head, &limits, &err, &span) == XHTTP1_READY);
 		assert(headPullup == (split && split < n ? n : 0));
+		assert(span.Size >= n && !memcmp(span.Data, wire, n));
 		assert(head.Bytes == n && head.FieldCount == 2 && head.Target.Size == 5);
 		assert(!memcmp(head.Target.Data, "/text", 5));
 		assert(xrtNetBufConsume(&buf, n) == n && xrtNetBufSize(&buf) == sizeof(next) - 1);
 		xrtHttp1HeadInit(&head, fields, 4);
-		assert(XS_HttpParseHead(&buf, NULL, xrtNetBufSize(&buf), 0, &head, &limits, &err) == XHTTP1_READY);
+		assert(XS_HttpParseHead(&buf, NULL, xrtNetBufSize(&buf), 0, &head, &limits, &err, &span) == XHTTP1_READY);
 		assert(head.Target.Size == 5 && !memcmp(head.Target.Data, "/next", 5));
+		assert(span.Size >= head.Bytes && !memcmp(span.Data, next, head.Bytes));
 		xrtNetBufClear(&buf);
 	}
 
+	/* With a following request the total can exceed MaxHead. The xrt
+	 * fallback pulls up this split head, replacing the old front block. */
+	limits.MaxHead = n;
+	assert(xrtNetBufInit(&buf, NULL));
+	assert(xrtNetBufAppend(&buf, wire, 1));
+	assert(xrtNetBufAppendBorrow(&buf, wire + 1, n - 1));
+	assert(xrtNetBufAppendBorrow(&buf, next, sizeof(next) - 1));
+	xrtHttp1HeadInit(&head, fields, 4);
+	assert(XS_HttpParseHead(&buf, NULL, xrtNetBufSize(&buf), 0, &head, &limits, &err, &span) == XHTTP1_READY);
+	assert(span.Size >= n && !memcmp(span.Data, wire, n));
+	assert(head.Method.Data == (const char*)span.Data);
+	xrtNetBufClear(&buf);
+
 	/* Only newly arrived line endings can complete a retained multi-block head. */
 	assert(xrtNetBufInit(&buf, NULL));
-	limits.MaxHead = n;
 	headPullup = 0;
 	for ( size_t i = 0; i < n; ++i ) {
 		assert(xrtNetBufAppendBorrow(&buf, wire + i, 1));
 		xrtHttp1HeadInit(&head, fields, 4);
 		headFindFrom = 0;
-		xhttp1status status = XS_HttpParseHead(&buf, NULL, i + 1, i, &head, &limits, &err);
+		xhttp1status status = XS_HttpParseHead(&buf, NULL, i + 1, i, &head, &limits, &err, &span);
 		assert(status == (i + 1 == n ? XHTTP1_READY : XHTTP1_MORE));
 		if ( i >= 3 ) assert(headFindFrom == i);
 		assert(headPullup == (i + 1 == n ? n : 0));

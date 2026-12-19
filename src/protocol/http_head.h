@@ -27,26 +27,29 @@ static size_t XS_HttpHeadEnd(const xnetbuf* buf, xnetspan first, size_t avail, s
 }
 
 /* 单块直接解析。跨块时仅合并当前请求头，由 xrt 验证所有字段和限额。
- * 未收齐时不消费输入，TLS 由 XS_HttpWantMore 继续读取。 */
+ * READY 时首块可借用到 PinHead。未收齐时不消费输入，TLS 由
+ * XS_HttpWantMore 继续读取。 */
 static xhttp1status XS_HttpParseHead(const xnetbuf* buf, xtlsstream* tls, size_t avail,
-	size_t checked, xhttp1head* head, const xhttp1limits* limits, xhttp1errorinfo* err)
+	size_t checked, xhttp1head* head, const xhttp1limits* limits, xhttp1errorinfo* err, xnetspan* span)
 {
-	xnetspan span;
-	if ( !xrtNetBufFront(buf, &span) ) return XHTTP1_ERROR;
-	if ( span.Size != avail ) {
+	if ( !xrtNetBufFront(buf, span) ) return XHTTP1_ERROR;
+	if ( span->Size != avail ) {
 		/* 后续正文或流水线也可能使总长度超限，交给 xrt 按头部边界裁决。 */
 		if ( limits->MaxHead < 4 || avail > limits->MaxHead ) {
-			if ( tls ) return xrtHttp1RequestParseTls(tls, head, limits, err);
-			return xrtHttp1RequestParseBuffer((xnetbuf*)buf, head, limits, err);
+			xhttp1status status = tls ? xrtHttp1RequestParseTls(tls, head, limits, err) :
+				xrtHttp1RequestParseBuffer((xnetbuf*)buf, head, limits, err);
+			/* xrt 可能已替换首块，不能再借用解析前的地址。 */
+			if ( status == XHTTP1_READY && !xrtNetBufFront(buf, span) ) *span = (xnetspan){0};
+			return status;
 		}
-		size_t n = XS_HttpHeadEnd(buf, span, avail, checked);
+		size_t n = XS_HttpHeadEnd(buf, *span, avail, checked);
 		if ( !n ) return XHTTP1_MORE;
-		if ( n > span.Size ) {
-			bool ok = tls ? xrtTlsStreamPullup(tls, n, &span) : xrtNetBufPullup((xnetbuf*)buf, n, &span);
+		if ( n > span->Size ) {
+			bool ok = tls ? xrtTlsStreamPullup(tls, n, span) : xrtNetBufPullup((xnetbuf*)buf, n, span);
 			if ( !ok ) return XHTTP1_ERROR;
 		}
 	}
-	return xrtHttp1RequestParse((xbytesview){span.Data, span.Size}, head, limits, err);
+	return xrtHttp1RequestParse((xbytesview){span->Data, span->Size}, head, limits, err);
 }
 
 #endif

@@ -213,16 +213,14 @@ static bool XS_HttpPinView(xstrview* v, const unsigned char* src, const char* ds
 	return true;
 }
 
-static bool XS_HttpPinHead(XS_HttpRecord* pRec, xhttp1errorinfo* pErr)
+static bool XS_HttpPinHead(XS_HttpRecord* pRec, xnetspan span, xhttp1errorinfo* pErr)
 {
 	xhttp1head* h = &pRec->tHead;
 	size_t iBytes = h->Bytes, count = h->FieldCount;
-	const xnetbuf* pBuf = XS_HttpBuffer(pRec);
-	xnetspan span;
 
 	/* 仅分块请求在实际头字段与原始字节之间预留 trailer 表。
 	 * 这三段随同一块对齐的内存跨回调存活，复制时只读取已解析的字段。 */
-	if ( !pBuf || !iBytes || count > XS_HTTP_MAX_FIELDS ) return false;
+	if ( !iBytes || count > XS_HTTP_MAX_FIELDS ) return false;
 	size_t trailers = (h->Flags & XHTTP1_CHUNKED) ? XS_HTTP_MAX_TRAILERS : 0;
 	size_t table = (count + trailers) * sizeof(xhttpfield);
 	if ( iBytes > SIZE_MAX - table ) return false;
@@ -234,7 +232,7 @@ static bool XS_HttpPinHead(XS_HttpRecord* pRec, xhttp1errorinfo* pErr)
 	}
 	unsigned char* data = pRec->pHeadData + table;
 	xhttpfield* saved = (xhttpfield*)pRec->pHeadData;
-	if ( xrtNetBufFront(pBuf, &span) && span.Size >= iBytes ) {
+	if ( span.Size >= iBytes ) {
 		const char* dst = (const char*)data;
 		memcpy(data, span.Data, iBytes);
 		memcpy(saved, h->Fields, count * sizeof(*saved));
@@ -248,7 +246,7 @@ static bool XS_HttpPinHead(XS_HttpRecord* pRec, xhttp1errorinfo* pErr)
 				XS_HttpPinView(&saved[i].Value, span.Data, dst, iBytes);
 		}
 		if ( ok ) return true;
-	} else if ( xrtNetBufPeek(pBuf, 0, data, iBytes) != iBytes ) return false;
+	} else if ( xrtNetBufPeek(XS_HttpBuffer(pRec), 0, data, iBytes) != iBytes ) return false;
 	xrtHttp1HeadInit(h, saved, count);
 	return xrtHttp1RequestParse((xbytesview){data, iBytes}, h, &pRec->pRuntime->tLimits, pErr) ==
 		XHTTP1_READY;
@@ -1240,7 +1238,7 @@ static bool XS_HttpYield(XS_HttpRecord* r)
 #include "../proxy/http.h"
 
 /* 返回值与 XS_HttpBodyReady 相同。临时字段表只在解析和固定头部时使用。 */
-static int XS_HttpBegin(XS_HttpRecord* r, size_t avail)
+static int XS_HttpBegin(XS_HttpRecord* r, const xnetbuf* buf, size_t avail)
 {
 	XS_HttpRuntime* rt = r->pRuntime;
 	xhttpfield fields[XS_HTTP_MAX_FIELDS];
@@ -1249,10 +1247,11 @@ static int XS_HttpBegin(XS_HttpRecord* r, size_t avail)
 	r->iSite = 0;
 	r->tReg.pHost = r->pHost = rt->pDefaultHost;
 	xrtHttp1HeadInit(&r->tHead, fields, XS_HTTP_MAX_FIELDS);
-	xhttp1status status = XS_HttpParseHead(XS_HttpBuffer(r), r->tReg.pTls, avail,
-		r->iHeadChecked, &r->tHead, &rt->tLimits, &err);
+	xnetspan span;
+	xhttp1status status = XS_HttpParseHead(buf, r->tReg.pTls, avail,
+		r->iHeadChecked, &r->tHead, &rt->tLimits, &err, &span);
 	r->iHeadChecked = status == XHTTP1_MORE ? avail : 0;
-	if ( status != XHTTP1_READY || !XS_HttpPinHead(r, &err) ) {
+	if ( status != XHTTP1_READY || !XS_HttpPinHead(r, span, &err) ) {
 		r->tHead.Fields = NULL;
 		r->tHead.FieldCount = r->tHead.FieldCapacity = 0;
 		/* 解析时已填满请求头上限，继续等待也不可能形成合法请求。 */
@@ -1303,7 +1302,8 @@ static void XS_HttpProcess(XS_HttpRecord* pRec)
 		size_t wire = 0;
 		int status = 1;
 		if ( pRec->iPhase == XS_HTTP_HEAD ) {
-			size_t avail = XS_HttpAvail(pRec);
+			const xnetbuf* buf = XS_HttpBuffer(pRec);
+			size_t avail = buf ? xrtNetBufSize(buf) : 0;
 			if ( !avail ) return;
 			if ( xrtAtomic32Load(&pRec->tReg.tProxyIdle,XMEMORY_ACQUIRE) ) {
 				uint32 phase=xrtAtomic32Exchange(&pRec->tReg.tProxyIdle,0,XMEMORY_ACQ_REL);
@@ -1317,7 +1317,7 @@ static void XS_HttpProcess(XS_HttpRecord* pRec)
 				requests = 0;
 			}
 			++requests;
-			status = XS_HttpBegin(pRec, avail);
+			status = XS_HttpBegin(pRec, buf, avail);
 			if ( status == 1 ) {
 				pRec->iPhase = XS_HTTP_BODY;
 				if ( deadline ) xrtAtomic64Store(&pRec->tReadDeadline, 0, XMEMORY_RELEASE);
