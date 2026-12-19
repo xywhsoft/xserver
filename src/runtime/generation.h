@@ -1,6 +1,7 @@
 #ifndef XS_RUNTIME_GENERATION_H
 #define XS_RUNTIME_GENERATION_H
 
+#include <stdio.h>
 #include <string.h>
 
 /*
@@ -15,6 +16,7 @@
 
 #include "../sdk/xsbase.h"
 #include "../core/limits.h"
+#include "../core/checked.h"
 #include "vhost.h"
 
 typedef enum XS_GenerationPublishState {
@@ -462,6 +464,33 @@ static uint32 XS_GenerationConnectionCount(const XS_ServerGeneration* pGeneratio
 {
 	return pGeneration != NULL ?
 		xrtAtomic32Load(&pGeneration->tConnections, XMEMORY_ACQUIRE) : 0;
+}
+
+/* 反代日志绕过 stdio 直接写 stderr。两路输出合并时，无缓冲 printf
+ * 可能在一条记录中间插入其他线程的输出。先组成完整行，再一次交给 stdout。 */
+static void XS_GenerationLog(const XS_ServerGeneration* gen, bool finalized)
+{
+	const char* name = gen->pServer && gen->pServer->Name ? gen->pServer->Name : "?";
+	char local[512], *line = local;
+	size_t capacity = sizeof(local), need;
+
+	/* 为固定文本、计数和结尾预留空间。内存不足时仍保留代号与终态。 */
+	if ( !XS_SizeAdd(strlen(name), 128, &need) ) name = "?";
+	else if ( need > capacity ) {
+		char* large = xrtMalloc(need);
+		if ( large ) {
+			line = large;
+			capacity = need;
+		} else name = "?";
+	}
+	unsigned long long cookie = (unsigned long long)gen->iCookie;
+	int n = finalized ?
+		snprintf(line, capacity, "[xs] generation finalized: server '%s' (connections=%u) cookie=%llu\n",
+			name, XS_GenerationConnectionCount(gen), cookie) :
+		snprintf(line, capacity, "[xs] generation quiesced: server '%s' cookie=%llu activities=0\n",
+			name, cookie);
+	if ( n > 0 && (size_t)n < capacity ) (void)fwrite(line, 1, (size_t)n, stdout);
+	if ( line != local ) xrtFree(line);
 }
 
 static void XS_GenerationRetire(

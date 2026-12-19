@@ -6,7 +6,11 @@
 #define XACME_MODULE_ALL
 #include "src/core/config.h"
 #include "src/core/appnode.h"
+/* Capture generation records before the CRT can split them across writes. */
+static size_t generation_write(const void*, size_t, size_t, FILE*);
+#define fwrite generation_write
 #include "src/runtime/generation.h"
+#undef fwrite
 
 /* Count sweep attempts and optionally let the next HTTP request win the race. */
 static unsigned registryCas;
@@ -41,6 +45,49 @@ static uint64 registryNow;
 #define XS_PACK_IMPLEMENTATION
 #include "src/core/xs_pack.h"
 #include <assert.h>
+
+static unsigned generationWrites;
+static char generationLine[2048];
+
+static size_t generation_write(const void* data, size_t size, size_t n, FILE* file)
+{
+	assert(file == stdout && size == 1 && n && n < sizeof(generationLine));
+	assert(((const char*)data)[n - 1] == '\n');
+	memcpy(generationLine, data, n);
+	generationLine[n] = 0;
+	++generationWrites;
+	return n;
+}
+
+static void check_generation_log(void)
+{
+	XS_ServerInfo server = {0};
+	XS_ServerGeneration gen = {0};
+	gen.pServer = &server;
+	gen.iCookie = 12345678901ULL;
+	server.Name = "edge";
+	XS_GenerationLog(&gen, false);
+	assert(generationWrites == 1 && !strcmp(generationLine,
+		"[xs] generation quiesced: server 'edge' cookie=12345678901 activities=0\n"));
+
+	char name[1025];
+	memset(name, 's', sizeof(name) - 1);
+	name[sizeof(name) - 1] = 0;
+	server.Name = name;
+	xrtAtomic32Store(&gen.tConnections, 17, XMEMORY_RELAXED);
+	XS_GenerationLog(&gen, true);
+	assert(generationWrites == 2 && strstr(generationLine, name));
+	assert(strstr(generationLine, "' (connections=17) cookie=12345678901\n"));
+
+	assert(xrtMemDebugFailAfter(0));
+	XS_GenerationLog(&gen, true);
+	assert(xrtMemDebugFailTriggered());
+	xrtMemDebugFailClear();
+	xrtClearError();
+	assert(generationWrites == 3 && !strcmp(generationLine,
+		"[xs] generation finalized: server '?' (connections=17) cookie=12345678901\n"));
+	puts("PASS one write per generation record, long names and allocation failure");
+}
 
 static size_t headPullup, headFindFrom;
 #define xrtNetBufPullup(buf, n, span) (headPullup += (n), xrtNetBufPullup(buf, n, span))
@@ -934,6 +981,7 @@ int main(void)
 	assert(XS_U64Range(10, 0, 10));
 	assert(!XS_TextValid("a\0b", 3, 3));
 	assert(xrtMemDebugEnable(true));
+	check_generation_log();
 	check_head_probe();
 	check_chunked_probe();
 	check_proxy_sweep();
