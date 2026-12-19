@@ -6,6 +6,7 @@
 #define XACME_MODULE_ALL
 #include "src/core/config.h"
 #include "src/core/appnode.h"
+#include "src/proxy/backend.h"
 /* Capture generation records before the CRT can split them across writes. */
 static size_t generation_write(const void*, size_t, size_t, FILE*);
 #define fwrite generation_write
@@ -790,6 +791,27 @@ static void check_lzma_entry_read(void)
 	puts("PASS whole-entry marked/unmarked LZMA, cache CRC, three allocation failures and short reads without leaks");
 }
 
+/* The ticket can wrap at any point in a full scan of a non-power-of-two group. */
+static void check_proxy_rotation(void)
+{
+	XS_PBackend peers[64] = {0};
+	for ( unsigned i=0;i<64;++i ) xrtAtomic64Init(&peers[i].failedUntil,101);
+	for ( unsigned n=2;n<=64;++n ) {
+		unsigned next=UINT32_MAX;
+		assert(!XS_PNextPeer(peers,n,&next,100));
+		for ( unsigned start=0;start<n;++start ) {
+			/* Only the last candidate is eligible, precisely at expiry. */
+			next=UINT32_MAX-start;
+			unsigned first=next%n, last=(first+n-1)%n;
+			xrtAtomic64Store(&peers[last].failedUntil,100,XMEMORY_RELAXED);
+			assert(XS_PNextPeer(peers,n,&next,100)==&peers[last]);
+			assert(next==first);
+			xrtAtomic64Store(&peers[last].failedUntil,101,XMEMORY_RELAXED);
+		}
+	}
+	puts("PASS proxy peer rotation covers all 2..64 peers across ticket wrap and cooldown expiry");
+}
+
 /* A retired connection without a completed proxy response stays read-only. */
 static void check_proxy_sweep(void)
 {
@@ -1038,6 +1060,7 @@ int main(void)
 	check_generation_log();
 	check_head_probe();
 	check_chunked_probe();
+	check_proxy_rotation();
 	check_proxy_sweep();
 	check_write_drain();
 	check_drain_deadlines();

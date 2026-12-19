@@ -1,6 +1,8 @@
 #ifndef XS_PROXY_CONFIG_H
 #define XS_PROXY_CONFIG_H
 
+#include "backend.h"
+
 /* All borrowed strings belong to this generation's immutable configuration.
  * Same-name generations share admission counters and wake notifications. */
 #define XS_PROXY_WINDOW 16384u
@@ -70,18 +72,6 @@ static void XS_PUnshare(XS_PQuota* q)
 }
 
 typedef struct XS_PLane XS_PLane;
-typedef struct XS_PBackend {
-	xnetaddr addr;
-	xstrview url, host;
-	bool tls;
-	xatomic64 failedUntil;
-	str dns;
-	uint16 port;
-	xnetresolveop* operation;
-	xmutex* lock;
-	uint64 refresh, expire;
-} XS_PBackend;
-
 typedef struct XS_PGroup {
 	char name[96];
 	XS_ServerGeneration* gen;

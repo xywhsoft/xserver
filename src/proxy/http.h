@@ -522,13 +522,7 @@ static int XS_PAcquire(XS_PTx* t, uint64 now)
 			t->peer=NULL;
 	}
 	if ( !t->peer ) {
-		for ( unsigned i=0;i<g->count;++i ) {
-			XS_PBackend* e=&g->peers[t->next++%g->count];
-			if ( xrtAtomic64Load(&e->failedUntil,XMEMORY_ACQUIRE)<=now ) {
-				t->peer=e;
-				break;
-			}
-		}
+		t->peer=XS_PNextPeer(g->peers,g->count,&t->next,now);
 		if ( !t->peer ) return 503;
 	}
 	xnetaddr target;
@@ -982,7 +976,10 @@ static int XS_PStart(XS_HttpRecord* r, size_t bufferedBody)
 	XS_PTx* t=xrtCalloc(1,sizeof(*t));
 	if ( !t ) return 503;
 	t->client=r;
-	t->next=xrtAtomic32FetchAdd(&r->route->group->cursor,1,XMEMORY_RELAXED);
+	XS_PGroup* g=r->route->group;
+	/* A single peer never enters cooldown and needs no shared ticket. */
+	if ( g->count==1 ) t->peer=g->peers;
+	else t->next=xrtAtomic32FetchAdd(&g->cursor,1,XMEMORY_RELAXED);
 	t->created=t->start=XS_IdleNow();
 	t->requestDone=r->tPlan.Mode==XHTTP1_BODY_NONE || xrtHttp1BodyDone(&r->tBody);
 	t->watchBytes=r->route->stream && !t->requestDone ? XS_PUploadWindow(r) : bufferedBody;
@@ -991,7 +988,7 @@ static int XS_PStart(XS_HttpRecord* r, size_t bufferedBody)
 	xrtStrBufInit(&t->response.bytes);
 	unsigned i=xrtNetWorkerIndex(xrtNetStreamWorker(XS_HttpTransport(&r->tReg)));
 	bool valid=XS_PRequestHead(r,&t->request.bytes);
-	if ( !valid || !XS_PWatchStart(&r->route->group->lanes[i],&t->watch,XS_PTick) ) {
+	if ( !valid || !XS_PWatchStart(&g->lanes[i],&t->watch,XS_PTick) ) {
 		xrtStrBufFree(&t->request.bytes);
 		xrtStrBufFree(&t->response.bytes);
 		xrtFree(t);
