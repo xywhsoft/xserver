@@ -714,19 +714,30 @@ class Proxy(unittest.TestCase):
             self.assertEqual(json.loads(res.read())[0], '/live')
 
     def test_buffered_waiting_reset(self):
-        # Confirm that a complete upload has entered the only queue slot
-        # before disconnecting. No upstream slot is freed during these probes.
+        data = b'x' * 32768
+        self.exercise_upload_waiting_reset(65536, [
+            (b'Content-Length: 32768', data),
+            (b'Transfer-Encoding: chunked', b'8000\r\n' + data + b'\r\n0\r\nX-T: end\r\n\r\n')])
+
+    def test_stream_waiting_reset(self):
+        self.full.update(stream_request=True)
+        self.exercise_upload_waiting_reset(16384, [
+            (b'Content-Length: 32768', b''),
+            (b'Content-Length: 32768', b'partial'),
+            (b'Transfer-Encoding: chunked', b'8000\r\npartial'),
+            (b'Content-Length: 8', b'complete')])
+
+    def exercise_upload_waiting_reset(self, budget, cases):
+        # Confirm the only queue slot is taken before disconnecting.
+        # Neither the upstream nor the body budget can be borrowed twice.
         tls_port = port()
         while tls_port == self.front:
             tls_port = port()
         self.s.update(tls=True, ip_tls='127.0.0.1', port_tls=tls_port)
         tls = Path(__file__).resolve().parents[1]/'release'/'tls'
         self.s['host_default'].update(tls_cert=str(tls/'xtps_cert.pem'), tls_key=str(tls/'xtps_key.pem'))
-        self.cfg['engine'].update(workers=1, http_body_limit=65536)
+        self.cfg['engine'].update(workers=1, http_body_limit=budget)
         self.group.update(max_connections=1, max_waiting=1, queue_timeout=2400, access_log=True)
-        data = b'x' * 32768
-        cases = [(b'Content-Length: 32768', data),
-                 (b'Transfer-Encoding: chunked', b'8000\r\n' + data + b'\r\n0\r\nX-T: end\r\n\r\n')]
         with self.running():
             first = self.client()
             first.request('GET', '/wait', headers={'Host': 'api.test'})
@@ -752,9 +763,26 @@ class Proxy(unittest.TestCase):
                         if time.monotonic() >= deadline:
                             self.fail(f'queue not refunded after reset {secure=} {framing=}')
                         time.sleep(.01)
-            self.back.release.set()
-            first.getresponse().read()
-            self.assertEqual(self.get('/post', method='POST', body=data * 2)[1], data * 2)
+            data = bytes(range(256)) * 256
+            if self.full.get('stream_request'):
+                # Wait for the server to acknowledge the head before probing
+                # the queue. The rest of this live upload exceeds one window.
+                with connect(self.front) as live, live.makefile('rb') as r:
+                    live.sendall(b'POST /post HTTP/1.1\r\nHost: api.test\r\nExpect: 100-continue\r\n'
+                                 b'Content-Length: 65536\r\n\r\n' + data)
+                    self.assertIn(b'100 Continue', r.readline())
+                    self.assertEqual(r.readline(), b'\r\n')
+                    live.shutdown(socket.SHUT_WR)
+                    self.assertEqual(self.get('/excess')[0].status, 503)
+                    self.back.release.set()
+                    first.getresponse().read()
+                    self.assertIn(b'200 OK', r.readline())
+                    self.assertEqual(http.client.parse_headers(r)['Content-Length'], str(len(data)))
+                    self.assertEqual(r.read(len(data)), data)
+            else:
+                self.back.release.set()
+                first.getresponse().read()
+                self.assertEqual(self.get('/post', method='POST', body=data)[1], data)
 
     def test_client_reset(self):
         self.group.update(max_connections=1, queue_timeout=1000)

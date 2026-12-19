@@ -1322,8 +1322,7 @@ static int XS_HttpBegin(XS_HttpRecord* r)
 	if ( !XS_HttpInitBody(r, &limits) ) return 400;
 	if ( r->route && r->tPlan.Mode!=XHTTP1_BODY_NONE ) {
 		if ( r->route->stream && g_XS_HttpBodies.Limit ) {
-			size_t window=r->tPlan.Mode==XHTTP1_BODY_FIXED && r->tPlan.Length<XS_PROXY_WINDOW ?
-				(size_t)r->tPlan.Length : XS_PROXY_WINDOW;
+			size_t window=XS_PUploadWindow(r);
 			if ( window && !XS_ByteBudgetReserve(&g_XS_HttpBodies,window) ) return 503;
 			r->iBodyReserved=window;
 		}

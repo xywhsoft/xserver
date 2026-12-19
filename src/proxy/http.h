@@ -35,7 +35,7 @@ struct XS_PTx {
 	xhttp1bodyplan plan;
 	xhttp1body reader;
 	uint64 start, lastRead, lastUpload, lastWrite;
-	size_t queuedDown, queuedUp, bufferedBody;
+	size_t queuedDown, queuedUp, watchBytes;
 	int error;
 	bool waiting, driving, again, sent, received, committed;
 	bool tunnel, requestDone, responseDone, closeClient, closeBackend;
@@ -524,15 +524,22 @@ static int XS_PReadHead(XS_PTx* t)
 	return XS_PConsume(p->wire,h.Bytes) ? 1 : -1;
 }
 
-/* Keep a read outstanding to detect a reset while queued, connecting or
- * awaiting a response. A validated body is not a pipelined request. Keep
- * its exact wire prefix for upload, pausing only when more bytes follow.
+/* Queued streaming uploads can watch for a reset within their body
+ * window. Never consume or forward the prefix until the upstream is ready. */
+static size_t XS_PUploadWindow(const XS_HttpRecord* r)
+{
+	return r->tPlan.Mode==XHTTP1_BODY_FIXED && r->tPlan.Length<XS_PROXY_WINDOW ?
+		(size_t)r->tPlan.Length : XS_PROXY_WINDOW;
+}
+
+/* For a validated body the allowance is its exact wire length. Stop
+ * extending the buffer once extra bytes arrive, including pipelined data.
  * End-of-input alone is a half-close and does not cancel the transaction. */
-static bool XS_PWatchClient(XS_HttpRecord* r, size_t bufferedBody)
+static bool XS_PWatchClient(XS_HttpRecord* r, size_t watchBytes)
 {
 	if ( r->bEnd ) return true;
-	if ( XS_HttpAvail(r)>bufferedBody ) XS_HttpPause(r);
-	else if ( bufferedBody && r->tReg.pTls ) return XS_PReadMore(XS_PClient(r));
+	if ( XS_HttpAvail(r)>watchBytes ) XS_HttpPause(r);
+	else if ( watchBytes && r->tReg.pTls ) return XS_PReadMore(XS_PClient(r));
 	else if ( r->bPaused ) {
 		r->bPaused=false;
 		return xrtNetStreamResume(r->tReg.pTcp);
@@ -548,10 +555,7 @@ static int XS_PStep(XS_PTx* t)
 	XS_PLink* p=t->link;
 	XS_PWire down=XS_PClient(r);
 	if ( p && p->closed ) return 502;
-	if ( !p || !p->connected ) {
-		if ( (t->requestDone || t->bufferedBody) && !XS_PWatchClient(r,t->bufferedBody) ) return 400;
-		return 0;
-	}
+	if ( !p || !p->connected ) return XS_PWatchClient(r,t->watchBytes) ? 0 : 400;
 	int rc;
 	if ( !t->sent && !t->received ) {
 		if ( XS_PHas(&t->request) ) {
@@ -738,8 +742,8 @@ static int XS_PStart(XS_HttpRecord* r, size_t bufferedBody)
 	t->client=r;
 	t->next=xrtAtomic32FetchAdd(&r->route->group->cursor,1,XMEMORY_RELAXED);
 	t->created=t->start=XS_IdleNow();
-	t->bufferedBody=bufferedBody;
 	t->requestDone=r->tPlan.Mode==XHTTP1_BODY_NONE || xrtHttp1BodyDone(&r->tBody);
+	t->watchBytes=r->route->stream && !t->requestDone ? XS_PUploadWindow(r) : bufferedBody;
 	t->closeClient=(r->tHead.Flags&XHTTP1_CONNECTION_CLOSE)!=0;
 	xrtStrBufInit(&t->request.bytes);
 	xrtStrBufInit(&t->response.bytes);
@@ -754,7 +758,6 @@ static int XS_PStart(XS_HttpRecord* r, size_t bufferedBody)
 	++t->watch.lane->active;
 	r->iPhase=XS_HTTP_PROXY;
 	r->proxy=t;
-	if ( !t->requestDone && !bufferedBody ) XS_HttpPause(r);
 	XS_PDrive(t);
 	return 0;
 }
