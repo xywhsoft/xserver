@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import socket
 import struct
@@ -33,11 +34,15 @@ def exact(sock, size):
     return data
 
 
-def send_frame(sock, opcode, payload=b'', final=True):
+def encoded_frame(opcode, payload, final=True):
     mask = b'test'
     head = bytes([(0x80 if final else 0) | opcode])
     head += bytes([0x80 | len(payload)]) if len(payload) < 126 else b'\xfe'+struct.pack('!H', len(payload))
-    sock.sendall(head+mask+bytes(byte ^ mask[i % 4] for i, byte in enumerate(payload)))
+    return head+mask+bytes(byte ^ mask[i % 4] for i, byte in enumerate(payload))
+
+
+def send_frame(sock, opcode, payload=b'', final=True):
+    sock.sendall(encoded_frame(opcode, payload, final))
 
 
 def receive_frame(sock):
@@ -224,11 +229,31 @@ def small_fragments(exe, packed):
                 assert receive_frame(c) == (2, b'x'*n+b'y'*(8192-n))
 
 
+def single_frame_growth(exe, packed):
+    # Split TCP delivery of a single frame. No message can finish until
+    # its last byte arrives, so all these allocations must coexist.
+    for process, service, count, size in [(0, 4096, 4, 1024), (18000, 32768, 3, 6000)]:
+        with ws_site(exe, packed, process=process, service=service, message=service) as port:
+            with contextlib.ExitStack() as stack:
+                peers = [stack.enter_context(connect_ws(port)) for _ in range(count)]
+                payloads = [bytes([i])*size for i in range(count)]
+                frames = [encoded_frame(2, data) for data in payloads]
+                for peer, frame in zip(peers, frames):
+                    peer.sendall(frame[:-1])
+                assert not select.select(peers, [], [], .05)[0], 'premature WS response'
+                for peer, frame, data in zip(peers, frames, payloads):
+                    peer.sendall(frame[-1:])
+                    assert receive_frame(peer) == (2, data)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--exe', type=Path, required=True)
     args = parser.parse_args()
     exe = args.exe.resolve()
+    for packed in (False, True):
+        single_frame_growth(exe, packed)
+    print('PASS split single-frame messages fit their combined memory budget')
     for packed in (False, True):
         small_fragments(exe, packed)
     print('PASS small WS fragments share the full budget and survive buffer growth')

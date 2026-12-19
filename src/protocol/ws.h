@@ -52,13 +52,17 @@ typedef struct XS_WsConn {
 	XS_ConnRecord		tReg;	/* 首成员，供注册表关闭回调使用 */
 	XS_WsRuntime*		pRuntime;
 	xwsstream*		pWs;
-	/* 握手期请求头 */
-	xhttp1head		tHead;
 	/* 升级后请求头不再使用，原字段表存放短消息，不增加每连接常驻空间。 */
 	union {
-		xhttpfield	fields[XS_WS_MAX_FIELDS];
-		unsigned char	bytes[XS_WS_MAX_FIELDS * sizeof(xhttpfield)];
-	} storage;
+		struct {
+			xhttp1head	head;
+			xhttpfield	fields[XS_WS_MAX_FIELDS];
+		} handshake;
+		struct {
+			size_t		limit;
+			unsigned char	bytes[XS_WS_MAX_FIELDS * sizeof(xhttpfield)];
+		} message;
+	};
 	/* 消息累积器 */
 	XS_WsCache*		pCache;
 	unsigned char*		pMsg;
@@ -116,7 +120,7 @@ static void XS_WsRelease(XS_WsRuntime* pRuntime, size_t iBytes)
 static void XS_WsMessageFree(XS_WsConn* pConn)
 {
 	if ( !pConn->iMsgCap ) return;
-	if ( pConn->pMsg != pConn->storage.bytes ) xrtFree(pConn->pMsg);
+	if ( pConn->pMsg != pConn->message.bytes ) xrtFree(pConn->pMsg);
 	XS_WsRelease(pConn->pRuntime, pConn->iMsgCap);
 	pConn->pMsg = NULL;
 	pConn->iMsgCap = 0;
@@ -129,7 +133,7 @@ static void XS_WsReturnMessage(XS_WsConn* pConn)
 	XS_WsCache* cache = pConn->pCache;
 	pConn->iMsgSize = 0;
 	if ( !pConn->iMsgCap ) return;
-	if ( pConn->pMsg == pConn->storage.bytes || !cache || cache->data ||
+	if ( pConn->pMsg == pConn->message.bytes || !cache || cache->data ||
 	     pConn->iMsgCap > pConn->pRuntime->iCacheLimit ) {
 		XS_WsMessageFree(pConn);
 		return;
@@ -209,7 +213,7 @@ static void XS_WsReject(XS_WsConn* pConn, uint16 iStatus)
 	char arrHead[512];
 	xhttpfield arrFields[1];
 	size_t iSize = 0;
-	xhttpversion eVersion = pConn->tHead.Version == XHTTP_VERSION_1_0 ?
+	xhttpversion eVersion = pConn->handshake.head.Version == XHTTP_VERSION_1_0 ?
 		XHTTP_VERSION_1_0 : XHTTP_VERSION_1_1;
 
 	arrFields[0].Name = XRT_STR_LITERAL("Content-Length");
@@ -236,10 +240,10 @@ static size_t XS_WsHandshakeAvailable(XS_WsConn* pConn)
 static bool XS_WsConsumeHandshake(XS_WsConn* pConn)
 {
 	if ( pConn->tReg.pTls != NULL ) {
-		return xrtTlsStreamConsume(pConn->tReg.pTls, pConn->tHead.Bytes);
+		return xrtTlsStreamConsume(pConn->tReg.pTls, pConn->handshake.head.Bytes);
 	}
-	return xrtNetStreamConsume(pConn->tReg.pTcp, pConn->tHead.Bytes) ==
-		pConn->tHead.Bytes;
+	return xrtNetStreamConsume(pConn->tReg.pTcp, pConn->handshake.head.Bytes) ==
+		pConn->handshake.head.Bytes;
 }
 
 static const xwsstreamevents g_XS_WsStreamEvents;	/* 前向声明（定义在事件段） */
@@ -265,11 +269,11 @@ static bool XS_WsUpgrade(XS_WsConn* pConn)
 	if ( pRuntime->sProtocol != NULL ) {
 		tSrvCfg.Protocols = xrtStrView(pRuntime->sProtocol);
 	}
-	if ( !xrtWsUpgradeRequestCheck(&pConn->tHead, &tSrvCfg, &tUpgrade) ) {
+	if ( !xrtWsUpgradeRequestCheck(&pConn->handshake.head, &tSrvCfg, &tUpgrade) ) {
 		XS_WsReject(pConn, 400);
 		return false;
 	}
-	eRoute = XS_VHostRouteHead(&pRuntime->pGeneration->tVHosts, &pConn->tHead, true, &pHost, NULL, NULL);
+	eRoute = XS_VHostRouteHead(&pRuntime->pGeneration->tVHosts, &pConn->handshake.head, true, &pHost, NULL, NULL);
 	if ( eRoute != XS_VHOST_FOUND ) {
 		XS_WsReject(pConn, eRoute == XS_VHOST_BAD_REQUEST ? 400 : 404);
 		return false;
@@ -367,7 +371,7 @@ static void XS_WsOnRead(xnetstream* pStream, xnetbuf* pBuffer, ptr pData)
 		goto Done;		/* 已移交 WS 层，不该再收到 */
 	}
 	switch ( xrtHttp1RequestParseBuffer((xnetbuf*)xrtNetStreamBuffer(pConn->tReg.pTcp),
-		&pConn->tHead, &pConn->pRuntime->tLimits, &tErr) ) {
+		&pConn->handshake.head, &pConn->pRuntime->tLimits, &tErr) ) {
 	case XHTTP1_MORE:
 		if ( XS_WsHandshakeAvailable(pConn) >= pConn->pRuntime->iReceiveLimit ) {
 			XS_WsReject(pConn, 431);
@@ -423,7 +427,7 @@ static void XS_WsTlsOnRead(xtlsstream* pStream, const xnetbuf* pBuffer, ptr pDat
 	if ( pConn->bHandshakeDone || pConn->bUpgradeStarted ) {
 		goto Done;
 	}
-	switch ( xrtHttp1RequestParseTls(pConn->tReg.pTls, &pConn->tHead, &pConn->pRuntime->tLimits, &tErr) ) {
+	switch ( xrtHttp1RequestParseTls(pConn->tReg.pTls, &pConn->handshake.head, &pConn->pRuntime->tLimits, &tErr) ) {
 	case XHTTP1_MORE:
 		if ( XS_WsHandshakeAvailable(pConn) >= pConn->pRuntime->iReceiveLimit ) {
 			XS_WsReject(pConn, 431);
@@ -479,6 +483,12 @@ static void XS_WsOnMessageBegin(xwsstream* pStream, const xwsmessageinfo* pInfo,
 	XS_RegistryTouch(&pConn->tReg);
 	pConn->iMsgSize = 0;
 	pConn->iMsgOpcode = pInfo->Opcode;
+	/* 单帧且没有扩展变换时，线路长度就是最终长度。这里只限制扩容，
+	 * 收到实际数据才申请。多帧或压缩消息仍按服务上限逐段累积。 */
+	pConn->message.limit = (size_t)pConn->pRuntime->iMessageLimit;
+	if ( (pInfo->Flags & (XWS_MESSAGE_END | XWS_MESSAGE_EXTENDED | XWS_MESSAGE_COMPRESSED)) == XWS_MESSAGE_END &&
+	     pInfo->PayloadSize < pConn->message.limit )
+		pConn->message.limit = (size_t)pInfo->PayloadSize;
 	/* 脚本在升级时固定。未导出对应回调时只由 xrt 解析并校验消息。 */
 	XS_ScriptRuntime* script = pConn->tReg.pScript;
 	pConn->bSkipMessage = !script ||
@@ -500,8 +510,8 @@ static void XS_WsRejectMessage(XS_WsConn* pConn, xwsstream* pStream, uint16 code
 static bool XS_WsGrowMessage(XS_WsConn* c, xwsstream* stream, size_t needed)
 {
 	XS_WsRuntime* rt = c->pRuntime;
-	unsigned char* local = c->storage.bytes;
-	if ( needed <= sizeof(c->storage.bytes) ) {
+	unsigned char* local = c->message.bytes;
+	if ( needed <= sizeof(c->message.bytes) ) {
 		size_t extra = needed - c->iMsgCap;
 		if ( !XS_WsReserve(rt, extra, extra) ) {
 			XS_WsRejectMessage(c, stream, 1013, XRT_STR_LITERAL("message memory budget"));
@@ -534,7 +544,7 @@ static bool XS_WsGrowMessage(XS_WsConn* c, xwsstream* stream, size_t needed)
 		}
 		cap *= 2u;
 	}
-	if ( cap > rt->iMessageLimit ) cap = (size_t)rt->iMessageLimit;
+	if ( cap > c->message.limit ) cap = c->message.limit;
 	size_t extra = XS_WsReserve(rt, needed - c->iMsgCap, cap - c->iMsgCap);
 	if ( !extra ) {
 		XS_WsRejectMessage(c, stream, 1013, XRT_STR_LITERAL("message memory budget"));
@@ -561,8 +571,7 @@ static void XS_WsOnMessageData(xwsstream* pStream, xbytesview Data, ptr pData)
 	if ( !XS_WsStreamCallbackEnter(pConn, pStream) ) return;
 	XS_RegistryTouch(&pConn->tReg);
 	if ( pConn->bSkipMessage || !Data.Size ) goto Done;
-	/* 启动时已验证消息上限能由 size_t 表示。 */
-	uint64 limit = pConn->pRuntime->iMessageLimit;
+	size_t limit = pConn->message.limit;
 	if ( pConn->iMsgSize > limit || Data.Size > limit - pConn->iMsgSize ) {
 		XS_WsRejectMessage(pConn, pStream, 1009, XRT_STR_LITERAL("message too big"));
 		goto Done;
@@ -684,7 +693,7 @@ static bool XS_WsAccept(XS_ListenerSlot* pSlot, xnetstream* pTcp, xtlsstream* pT
 	if ( !r ) return false;
 	XS_WsRuntime* pRuntime = runtime;
 	r->pRuntime = pRuntime;
-	xrtHttp1HeadInit(&r->tHead, r->storage.fields, XS_WS_MAX_FIELDS);
+	xrtHttp1HeadInit(&r->handshake.head, r->handshake.fields, XS_WS_MAX_FIELDS);
 	if ( !XS_StreamBind(&pRuntime->tRegistry, &r->tReg, &g_XS_WsTlsTransportEvents) ) {
 		XS_WsConnRelease(r);
 		return false;
