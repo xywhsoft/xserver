@@ -237,38 +237,89 @@ def cache_pressure(exe, packed):
             assert receive_frame(second) == (2, b'b'*256)
 
 
-def remote_cache_pressure(exe, packed):
+def repeated_growth(exe, packed):
+    # Sample two small control messages around a batch after warming all
+    # levels. Each engine runs in its own test process with a single worker.
+    source = r'''
+#include <xsbase.h>
+void WsOpen(XS_HostInfo* host, xwsstream* ws) {
+    (void)host; (void)ws;
+    xrtMemStatsEnable(true);
+}
+void WsBinary(XS_HostInfo* host, xwsstream* ws, xbytesview data) {
+    (void)host;
+    xmemstats stats;
+    if (data.Size == 1) {
+        xrtMemStatsGet(&stats);
+        data.Data = (const uint8*)&stats.ReallocBytes;
+        data.Size = sizeof(stats.ReallocBytes);
+    }
+    (void)xrtWsStreamSend(ws, XWS_OPCODE_BINARY, data);
+}
+'''
+    with ws_site(exe, packed, process=0, service=65536, message=32768,
+                 workers=1, source=source) as port:
+        with connect_ws(port) as c:
+            def sample():
+                send_frame(c, 2, b'?')
+                code, data = receive_frame(c)
+                assert code == 2
+                return struct.unpack('=Q', data)[0]
+
+            def split(i):
+                payload = bytes([i])*1024 + bytes([i+1])*7168
+                c.sendall(encoded_frame(2, payload[:1024], False)
+                          + encoded_frame(0, payload[1024:]))
+                assert receive_frame(c) == (2, payload)
+
+            for i in range(8):
+                split(i)
+            before = sample()
+            for i in range(8, 40):
+                split(i)
+            used = sample() - before
+            # Allow incidental runtime activity but not repeated message growth.
+            assert before > 0 and used < 8192, (before, used)
+
+
+def remote_cache_pressure(exe, packed, size, count, warm):
     source = WS_SOURCE + r'''
 void WsOpen(XS_HostInfo* host, xwsstream* ws) {
     (void)host;
     xrtWsStreamText(ws, xrtStrView(xrtNetWorkerIndex(xrtWsStreamWorker(ws)) ? "1" : "0"));
 }
 '''
-    with ws_site(exe, packed, process=0, service=4096, message=2048, source=source) as port:
+    with ws_site(exe, packed, process=0, service=size*count, message=size, source=source) as port:
         with contextlib.ExitStack() as stack:
             lanes = [[], []]
-            for _ in range(16):
+            for _ in range(4*count+8):
                 c = stack.enter_context(connect_ws(port))
                 op, tag = receive_frame(c)
                 assert op == 1 and tag in (b'0', b'1')
                 lanes[int(tag)].append(c)
-                if all(lanes) and max(map(len, lanes)) >= 2:
+                if all(lanes) and max(map(len, lanes)) >= count:
                     break
             idle, busy = sorted(lanes, key=len)
-            assert idle and len(busy) >= 2, list(map(len, lanes))
-            # Leave a charged 1 KiB buffer on the worker with no new traffic.
-            send_frame(idle[0], 2, b'w'*1024)
-            assert receive_frame(idle[0]) == (2, b'w'*1024)
+            assert idle and len(busy) >= count, list(map(len, lanes))
+            # Leave charged buffers on the worker with no new traffic.
+            for n in warm:
+                send_frame(idle[0], 2, b'w'*n)
+                assert receive_frame(idle[0]) == (2, b'w'*n)
             send_frame(idle[0], 9, b'ready')
             assert receive_frame(idle[0]) == (10, b'ready')
-            for i, c in enumerate(busy[:2]):
-                send_frame(c, 2, bytes([i])*2048, final=False)
+            for i, c in enumerate(busy[:count]):
+                send_frame(c, 2, bytes([i])*size, final=False)
                 send_frame(c, 9, b'held')
                 reply = receive_frame(c)
                 assert reply == (10, b'held'), (i, reply)
-            for i, c in enumerate(busy[:2]):
+            with connect_ws(port) as excess:
+                assert receive_frame(excess)[0] == 1
+                send_frame(excess, 2, b'x')
+                op, data = receive_frame(excess)
+                assert op == 8 and int.from_bytes(data[:2], 'big') == 1013
+            for i, c in enumerate(busy[:count]):
                 send_frame(c, 0)
-                assert receive_frame(c) == (2, bytes([i])*2048)
+                assert receive_frame(c) == (2, bytes([i])*size)
             send_frame(idle[0], 2, b'r'*1024)
             assert receive_frame(idle[0]) == (2, b'r'*1024)
 
@@ -401,8 +452,12 @@ def main():
         cache_pressure(exe, packed)
     print('PASS WS frees idle worker storage before rejecting active messages')
     for packed in (False, True):
-        remote_cache_pressure(exe, packed)
+        remote_cache_pressure(exe, packed, 2048, 2, (1024,))
+        remote_cache_pressure(exe, packed, 8192, 5, (1024, 2048, 4096, 8192))
     print('PASS WS reclaims idle buffers from other workers under pressure')
+    for packed in (False, True):
+        repeated_growth(exe, packed)
+    print('PASS WS reuses buffers across successive growth steps')
     for packed in (False, True):
         small_fragments(exe, packed)
     print('PASS small WS fragments share the full budget and survive buffer growth')
