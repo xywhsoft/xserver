@@ -27,6 +27,7 @@
 #include "../runtime/vhost.h"
 #include "../script/script.h"
 #include "stream.h"
+#include "http_head.h"
 #include "http_chunked.h"
 #include "../proxy/io.h"
 
@@ -72,6 +73,7 @@ typedef struct XS_HttpRecord {
 	XS_HttpRuntime*		pRuntime;
 	XS_HostInfo*		pHost;		/* 当前请求归属 */
 	uint32			iSite;
+	enum { XS_HTTP_HEAD, XS_HTTP_BODY, XS_HTTP_FILE, XS_HTTP_CLOSING, XS_HTTP_PROXY } iPhase;
 	xstrview		tPath;
 	xhttp1head		tHead;
 	xhttp1body		tBody;		/* 探测 chunked 边界后重置，交给回调 */
@@ -79,7 +81,7 @@ typedef struct XS_HttpRecord {
 	size_t			iBodyReserved;
 	unsigned char*		pHeadData;	/* pin 住 Head 借用的原始字节，覆盖 body 等待期 */
 	size_t			iHeadCapacity;
-	enum { XS_HTTP_HEAD, XS_HTTP_BODY, XS_HTTP_FILE, XS_HTTP_CLOSING, XS_HTTP_PROXY } iPhase;
+	size_t			iHeadChecked;	/* 尚未收齐的请求头已检查字节数 */
 	XS_PRoute* route;
 	struct XS_PTx* proxy;
 	xatomic64		tReadDeadline;	/* worker 写，扫描线程只读 */
@@ -185,22 +187,6 @@ static size_t XS_HttpAvail(XS_HttpRecord* pRec)
 {
 	const xnetbuf* pBuf = XS_HttpBuffer(pRec);
 	return pBuf ? xrtNetBufSize(pBuf) : 0;
-}
-
-static xhttp1status XS_HttpParseHead(XS_HttpRecord* pRec, size_t avail, xhttp1errorinfo* pErr)
-{
-	/* 连续输入可直接借用到 PinHead。仅有跨块输入时才需逐行定位和合并。 */
-	const xnetbuf* buf = XS_HttpBuffer(pRec);
-	xnetspan span;
-	if ( xrtNetBufFront(buf, &span) && span.Size == avail ) {
-		return xrtHttp1RequestParse((xbytesview){span.Data, span.Size},
-			&pRec->tHead, &pRec->pRuntime->tLimits, pErr);
-	}
-	if ( pRec->tReg.pTls != NULL ) {
-		return xrtHttp1RequestParseTls(pRec->tReg.pTls, &pRec->tHead, &pRec->pRuntime->tLimits, pErr);
-	}
-	return xrtHttp1RequestParseBuffer((xnetbuf*)buf,
-		&pRec->tHead, &pRec->pRuntime->tLimits, pErr);
 }
 
 static uint16 XS_HttpHeadErrorStatus(xhttp1error iError)
@@ -1263,7 +1249,9 @@ static int XS_HttpBegin(XS_HttpRecord* r, size_t avail)
 	r->iSite = 0;
 	r->tReg.pHost = r->pHost = rt->pDefaultHost;
 	xrtHttp1HeadInit(&r->tHead, fields, XS_HTTP_MAX_FIELDS);
-	xhttp1status status = XS_HttpParseHead(r, avail, &err);
+	xhttp1status status = XS_HttpParseHead(XS_HttpBuffer(r), r->tReg.pTls, avail,
+		r->iHeadChecked, &r->tHead, &rt->tLimits, &err);
+	r->iHeadChecked = status == XHTTP1_MORE ? avail : 0;
 	if ( status != XHTTP1_READY || !XS_HttpPinHead(r, &err) ) {
 		r->tHead.Fields = NULL;
 		r->tHead.FieldCount = r->tHead.FieldCapacity = 0;

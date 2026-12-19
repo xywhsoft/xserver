@@ -42,6 +42,62 @@ static uint64 registryNow;
 #include "src/core/xs_pack.h"
 #include <assert.h>
 
+static size_t headPullup, headFindFrom;
+#define xrtNetBufPullup(buf, n, span) (headPullup += (n), xrtNetBufPullup(buf, n, span))
+#define xrtNetBufFind(buf, byte, off) (headFindFrom = (off), xrtNetBufFind(buf, byte, off))
+#include "src/protocol/http_head.h"
+#undef xrtNetBufFind
+#undef xrtNetBufPullup
+
+/* Force separate blocks independent of TCP coalescing. Every split must
+ * produce the same borrowed head, leaving the following request intact. */
+static void check_head_probe(void)
+{
+	static const char wire[] = "GET /text HTTP/1.1\r\nHost: localhost\r\nX-Pad: abcdefghijklmnop\r\n\r\n";
+	static const char next[] = "GET /next HTTP/1.1\r\nHost: localhost\r\n\r\n";
+	size_t n = sizeof(wire) - 1;
+	xhttp1limits limits;
+	xhttp1head head;
+	xhttpfield fields[4];
+	xhttp1errorinfo err;
+	xnetbuf buf;
+	xrtHttp1LimitsInit(&limits);
+	for ( size_t split = 0; split <= n; ++split ) {
+		assert(xrtNetBufInit(&buf, NULL));
+		if ( split ) assert(xrtNetBufAppendBorrow(&buf, wire, split));
+		if ( split < n ) assert(xrtNetBufAppendBorrow(&buf, wire + split, n - split));
+		assert(xrtNetBufAppendBorrow(&buf, next, sizeof(next) - 1));
+		xrtHttp1HeadInit(&head, fields, 4);
+		headPullup = 0;
+		assert(XS_HttpParseHead(&buf, NULL, xrtNetBufSize(&buf), 0, &head, &limits, &err) == XHTTP1_READY);
+		assert(headPullup == (split && split < n ? n : 0));
+		assert(head.Bytes == n && head.FieldCount == 2 && head.Target.Size == 5);
+		assert(!memcmp(head.Target.Data, "/text", 5));
+		assert(xrtNetBufConsume(&buf, n) == n && xrtNetBufSize(&buf) == sizeof(next) - 1);
+		xrtHttp1HeadInit(&head, fields, 4);
+		assert(XS_HttpParseHead(&buf, NULL, xrtNetBufSize(&buf), 0, &head, &limits, &err) == XHTTP1_READY);
+		assert(head.Target.Size == 5 && !memcmp(head.Target.Data, "/next", 5));
+		xrtNetBufClear(&buf);
+	}
+
+	/* Only newly arrived line endings can complete a retained multi-block head. */
+	assert(xrtNetBufInit(&buf, NULL));
+	limits.MaxHead = n;
+	headPullup = 0;
+	for ( size_t i = 0; i < n; ++i ) {
+		assert(xrtNetBufAppendBorrow(&buf, wire + i, 1));
+		xrtHttp1HeadInit(&head, fields, 4);
+		headFindFrom = 0;
+		xhttp1status status = XS_HttpParseHead(&buf, NULL, i + 1, i, &head, &limits, &err);
+		assert(status == (i + 1 == n ? XHTTP1_READY : XHTTP1_MORE));
+		if ( i >= 3 ) assert(headFindFrom == i);
+		assert(headPullup == (i + 1 == n ? n : 0));
+	}
+	assert(head.Bytes == n && head.FieldCount == 2);
+	xrtNetBufClear(&buf);
+	puts("PASS contiguous and fragmented request heads, incremental resume and pipeline isolation");
+}
+
 static size_t chunkCopied;
 
 static size_t chunk_peek(const xnetbuf* buf, size_t start, void* out, size_t n)
@@ -863,6 +919,7 @@ int main(void)
 	assert(XS_U64Range(10, 0, 10));
 	assert(!XS_TextValid("a\0b", 3, 3));
 	assert(xrtMemDebugEnable(true));
+	check_head_probe();
 	check_chunked_probe();
 	check_proxy_sweep();
 	check_drain_deadlines();
