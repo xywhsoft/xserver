@@ -1663,8 +1663,19 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
                 self.close_connection = True
                 self.wfile.write(b'HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n'
                                  b'Upgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n')
-                while not self.server.release.wait(.035):
+                # Prove one-way traffic stays alive without a pending upload.
+                for _ in range(10):
+                    if self.server.release.wait(.035):
+                        return
                     self.wfile.write(b'\x81\x01x')
+
+                # Read just the first masked header, then stop consuming the
+                # upload. Send a distinct batch so the client cannot count
+                # earlier heartbeats or race three sleeps against the timeout.
+                if self.rfile.read(8) != b'\x82\xfe\x40\x00' + bytes(4):
+                    return
+                while not self.server.release.wait(.035):
+                    self.wfile.write(b'\x81\x01y' * 3)
 
         self.back.RequestHandlerClass = Heartbeat
         self.back.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
@@ -1682,7 +1693,7 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
 
             frames = (b'\x82\xfe\x40\x00' + i.to_bytes(4, 'big') + b'x' * 16384 for i in range(1024))
             with self.stalled_upload(s, frames):
-                self.assertEqual(f.read(9), b'\x81\x01x' * 3)
+                self.assertEqual(f.read(9), b'\x81\x01y' * 3)
                 self.wait_log(b'status=504 phase=websocket')
                 self.assertEqual(self.get('/ok')[0].status, 200)
 
