@@ -585,7 +585,12 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
         return order
 
     def test_queue_workers(self):
-        self.exercise_queue_workers()
+        # Replacing the only upstream must not start a new OS thread on every
+        # handoff. Keep two handlers so an extra upstream would still be seen.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            self.back.process_request = lambda sock, addr: pool.submit(
+                self.back.process_request_thread, sock, addr)
+            self.exercise_queue_workers()
 
     def test_queue_tls_reuse(self):
         class SlowHandshake(Backend):
