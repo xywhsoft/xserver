@@ -319,14 +319,6 @@ static void XS_WsReject(XS_WsConn* pConn, uint16 iStatus)
 	}
 }
 
-static size_t XS_WsHandshakeAvailable(XS_WsConn* pConn)
-{
-	const xnetbuf* pBuffer = pConn->tReg.pTls != NULL ?
-		xrtTlsStreamBuffer(pConn->tReg.pTls) : xrtNetStreamBuffer(pConn->tReg.pTcp);
-
-	return pBuffer != NULL ? xrtNetBufSize(pBuffer) : 0;
-}
-
 static bool XS_WsConsumeHandshake(XS_WsConn* pConn)
 {
 	if ( pConn->tReg.pTls != NULL ) {
@@ -449,37 +441,37 @@ static bool XS_WsUpgrade(XS_WsConn* pConn)
  * 传输事件（握手期）
  * ============================================================ */
 
-static void XS_WsOnRead(xnetstream* pStream, xnetbuf* pBuffer, ptr pData)
+static void XS_WsHandshakeRead(XS_WsConn* pConn, const xnetbuf* pBuffer)
 {
-	XS_WsConn* pConn = (XS_WsConn*)pData;
-	xhttp1errorinfo tErr;
+	XS_WsRuntime* rt = pConn->pRuntime;
+	xhttp1errorinfo err = {0};
 
-	(void)pBuffer;
-	if ( !XS_WsNetCallbackEnter(pConn, pStream) ) return;
 	XS_RegistryTouch(&pConn->tReg);
-	if ( pConn->bHandshakeDone || pConn->bUpgradeStarted ) {
-		goto Done;		/* 已移交 WS 层，不该再收到 */
+	if ( pConn->bHandshakeDone || pConn->bUpgradeStarted ) return;
+
+	size_t avail = xrtNetBufSize(pBuffer);
+	xhttp1status status = pConn->tReg.pTls ?
+		xrtHttp1RequestParseTls(pConn->tReg.pTls, &pConn->handshake.head, &rt->tLimits, &err) :
+		xrtHttp1RequestParseBuffer((xnetbuf*)pBuffer, &pConn->handshake.head, &rt->tLimits, &err);
+	if ( status == XHTTP1_MORE ) {
+		/* 接收缓冲和 HTTP 请求头任一达到上限，都不能再等下一字节。 */
+		if ( avail >= rt->iReceiveLimit || avail >= rt->tLimits.MaxHead ) XS_WsReject(pConn, 431);
+		return;
 	}
-	switch ( xrtHttp1RequestParseBuffer((xnetbuf*)xrtNetStreamBuffer(pConn->tReg.pTcp),
-		&pConn->handshake.head, &pConn->pRuntime->tLimits, &tErr) ) {
-	case XHTTP1_MORE:
-		if ( XS_WsHandshakeAvailable(pConn) >= pConn->pRuntime->iReceiveLimit ) {
-			XS_WsReject(pConn, 431);
-		}
-		goto Done;
-	case XHTTP1_ERROR:
-		XS_WsReject(pConn,
-			(tErr.Code == XHTTP1_ERROR_HEAD_TOO_LARGE ||
-			 tErr.Code == XHTTP1_ERROR_START_LINE_TOO_LARGE ||
-			 tErr.Code == XHTTP1_ERROR_FIELD_LINE_TOO_LARGE ||
-			 tErr.Code == XHTTP1_ERROR_TOO_MANY_FIELDS) ? 431 : 400);
-		goto Done;
-	default:
-		break;
+	if ( status != XHTTP1_READY ) {
+		XS_WsReject(pConn, status == XHTTP1_FIELDS ? 431 : XS_HttpHeadErrorStatus(err.Code));
+		return;
 	}
 	pConn->bUpgradeStarted = true;
 	(void)XS_WsUpgrade(pConn);
-Done:
+}
+
+static void XS_WsOnRead(xnetstream* pStream, xnetbuf* pBuffer, ptr pData)
+{
+	XS_WsConn* pConn = (XS_WsConn*)pData;
+
+	if ( !XS_WsNetCallbackEnter(pConn, pStream) ) return;
+	XS_WsHandshakeRead(pConn, pBuffer);
 	XS_WsNetCallbackLeave(pConn, pStream);
 }
 
@@ -509,33 +501,9 @@ static const xnetstreamevents g_XS_WsTransportEvents = {
 static void XS_WsTlsOnRead(xtlsstream* pStream, const xnetbuf* pBuffer, ptr pData)
 {
 	XS_WsConn* pConn = (XS_WsConn*)pData;
-	xhttp1errorinfo tErr;
 
-	(void)pBuffer;
 	if ( !XS_WsTlsCallbackEnter(pConn, pStream) ) return;
-	XS_RegistryTouch(&pConn->tReg);
-	if ( pConn->bHandshakeDone || pConn->bUpgradeStarted ) {
-		goto Done;
-	}
-	switch ( xrtHttp1RequestParseTls(pConn->tReg.pTls, &pConn->handshake.head, &pConn->pRuntime->tLimits, &tErr) ) {
-	case XHTTP1_MORE:
-		if ( XS_WsHandshakeAvailable(pConn) >= pConn->pRuntime->iReceiveLimit ) {
-			XS_WsReject(pConn, 431);
-		}
-		goto Done;
-	case XHTTP1_ERROR:
-		XS_WsReject(pConn,
-			(tErr.Code == XHTTP1_ERROR_HEAD_TOO_LARGE ||
-			 tErr.Code == XHTTP1_ERROR_START_LINE_TOO_LARGE ||
-			 tErr.Code == XHTTP1_ERROR_FIELD_LINE_TOO_LARGE ||
-			 tErr.Code == XHTTP1_ERROR_TOO_MANY_FIELDS) ? 431 : 400);
-		goto Done;
-	default:
-		break;
-	}
-	pConn->bUpgradeStarted = true;
-	(void)XS_WsUpgrade(pConn);
-Done:
+	XS_WsHandshakeRead(pConn, pBuffer);
 	XS_WsTlsCallbackLeave(pConn, pStream);
 }
 

@@ -5,8 +5,10 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import signal
 import socket
+import ssl
 import struct
 import subprocess
 import tempfile
@@ -72,16 +74,55 @@ def connect_ws(port):
             raise
 
 
-def upgrade_ws(sock):
-    sock.sendall(b'GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n'
-                 b'Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n'
-                 b'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n')
+UPGRADE = (b'GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n'
+           b'Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n'
+           b'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n')
+
+
+def upgrade_ws(sock, padding=b'', frame=b''):
+    sock.sendall(UPGRADE + padding + b'\r\n' + frame)
     head = b''
     while not head.endswith(b'\r\n\r\n'):
         head += exact(sock, 1)
         assert len(head) < 8192
     assert head.startswith(b'HTTP/1.1 101 '), head
     return sock
+
+
+def handshake_limit(exe, packed):
+    # Reach the parser's 64 KiB limit before the default receive buffer fills.
+    # Keep individual lines below 8 KiB and the field count below 16.
+    limit = 65536
+    padding = (b'X-Pad: ' + b'a' * 7900 + b'\r\n') * 8 + b'X-End: '
+    padding += b'b' * (limit - len(UPGRADE) - len(padding) - 4)
+    with tempfile.TemporaryDirectory(prefix='xs-ws-head-') as raw:
+        site = Site(exe, Path(raw))
+        (site.site/'app.c').write_text(WS_SOURCE, encoding='utf-8')
+        shutil.copytree(ROOT/'release/tls', site.site/'tls')
+        secure = free_port()
+        while secure == site.port:
+            secure = free_port()
+        site.service['class'] = 'ws'
+        site.service.update(tls=True, ip_tls='127.0.0.1', port_tls=secure, idle_timeout=0)
+        site.service['host_default'].update(tls_cert='tls/xtps_cert.pem', tls_key='tls/xtps_key.pem')
+        site.data = {'engine': {'workers': 2}, 'services': [site.service]}
+        with site.running(packed=packed, ready=False):
+            site.wait('[xs] running')
+            def connect(endpoint):
+                sock = socket.create_connection(('127.0.0.1', endpoint), timeout=3)
+                if endpoint == secure:
+                    return ssl._create_unverified_context().wrap_socket(sock, server_hostname='localhost')
+                return sock
+
+            for endpoint in (site.port, secure):
+                with connect(endpoint) as sock:
+                    upgrade_ws(sock, padding + b'\r\n', encoded_frame(2, b'ok'))
+                    assert receive_frame(sock) == (2, b'ok')
+                with connect(endpoint) as sock, sock.makefile('rb') as reader:
+                    sock.sendall(UPGRADE + padding + b'bbbb')
+                    line = reader.readline()
+                    assert line.startswith(b'HTTP/1.1 431 '), line
+        assert site.proc.returncode == 0, site.log()
 
 
 @contextlib.contextmanager
@@ -444,6 +485,9 @@ def main():
     parser.add_argument('--exe', type=Path, required=True)
     args = parser.parse_args()
     exe = args.exe.resolve()
+    for packed in (False, True):
+        handshake_limit(exe, packed)
+    print('PASS WS/WSS handshake head boundary and pipelined first frame')
     for packed in (False, True):
         single_frame_growth(exe, packed)
     print('PASS split single-frame messages fit their combined memory budget')
