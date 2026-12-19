@@ -20,7 +20,8 @@ def main():
         exe = Path(raw) / ('probe.exe' if os.name == 'nt' else 'probe')
         flags = ['-std=gnu11', '-O0', '-g', '-ffunction-sections', '-fdata-sections',
                  '-Wl,--gc-sections', '-I', str(ROOT), '-I', str(ROOT/'lib'),
-                 '-I', str(ROOT/'tcc')]
+                 '-I', str(ROOT/'tcc'), '-I', str(ROOT/'lib/xacme/include'),
+                 '-I', str(ROOT/'lib/xrtshim')]
         if args.sanitize:
             flags += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all',
                       '-fno-omit-frame-pointer']

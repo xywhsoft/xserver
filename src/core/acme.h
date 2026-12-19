@@ -12,7 +12,7 @@
  *
  * 生命周期：daemon 启动时深拷贝配置，此后不回读（v1 重启生效，
  * reload 换代不影响）；线程自建 Workers=1 网络引擎与宿主引擎零耦合；
- * 停机先于服务排空调用（限时 join）。凭据（账户私钥/阿里 Key）走
+ * 停机时先等待线程退出，再排空服务。凭据（账户私钥/阿里 Key）走
  * 独立文件，xs.json 只留路径引用。
  */
 
@@ -112,7 +112,7 @@ static char* XS_AcmeDupN(const char* sText, size_t iSize)
 
 static char* XS_AcmeDup(const char* sText)
 {
-	if ( sText == NULL || sText[0] == '\0' ) return NULL;
+	if ( sText == NULL ) return NULL;
 	return xrtStrDup(sText);
 }
 
@@ -126,6 +126,8 @@ static bool XS_AcmeConfigClone(const XS_AcmeConfig* pSrc, XS_AcmeConfig* pDst)
 	pDst->sAccountKeyFile = XS_AcmeDup(pSrc->sAccountKeyFile);
 	pDst->sEmail = XS_AcmeDup(pSrc->sEmail);
 	pDst->sDnsKeyFile = XS_AcmeDup(pSrc->sDnsKeyFile);
+	if ( (pSrc->sAccountKeyFile && !pDst->sAccountKeyFile) ||
+	     (pSrc->sEmail && !pDst->sEmail) || !pDst->sDnsKeyFile ) goto Fail;
 	pDst->iRenewalDays = pSrc->iRenewalDays;
 	pDst->iCheckIntervalHours = pSrc->iCheckIntervalHours;
 	pDst->iCheckHour = pSrc->iCheckHour;
@@ -143,7 +145,10 @@ static bool XS_AcmeConfigClone(const XS_AcmeConfig* pSrc, XS_AcmeConfig* pDst)
 			pD->sCaFile = XS_AcmeDup(pS->sCaFile);
 			pD->sEabKidFile = XS_AcmeDup(pS->sEabKidFile);
 			pD->sEabHmacFile = XS_AcmeDup(pS->sEabHmacFile);
-			if ( pD->sUrl == NULL ) goto Fail;
+			if ( !pD->sUrl || (pS->sName && !pD->sName) ||
+			     (pS->sCaFile && !pD->sCaFile) ||
+			     (pS->sEabKidFile && !pD->sEabKidFile) ||
+			     (pS->sEabHmacFile && !pD->sEabHmacFile) ) goto Fail;
 		}
 	}
 	if ( pSrc->iGroupCount > 0 ) {
@@ -157,10 +162,10 @@ static bool XS_AcmeConfigClone(const XS_AcmeConfig* pSrc, XS_AcmeConfig* pDst)
 
 			pD->sName = XS_AcmeDup(pS->sName);
 			pD->sOutDir = XS_AcmeDup(pS->sOutDir);
-			pD->iDomainCount = pS->iDomainCount;
 			pD->sDomains = (char**)xrtCalloc(pS->iDomainCount, sizeof(char*));
 			if ( pD->sName == NULL || pD->sOutDir == NULL || pD->sDomains == NULL )
 				goto Fail;
+			pD->iDomainCount = pS->iDomainCount;
 			for ( j = 0; j < pS->iDomainCount; j++ ) {
 				pD->sDomains[j] = XS_AcmeDup(pS->sDomains[j]);
 				if ( pD->sDomains[j] == NULL ) goto Fail;
@@ -277,6 +282,7 @@ static bool XS_AcmeParseGroup(xvalue* pObj, XS_AcmeGroup* pGroup,
 	memset(pGroup, 0, sizeof(*pGroup));
 	if ( !XS_ConfigTakeString(pObj, "name", &sTmp, sErr, iErrCap) ) return false;
 	if ( sTmp == NULL || sTmp[0] == '\0' ) {
+		xrtFree((void*)sTmp);
 		snprintf(sErr, iErrCap, "acme certs[].name required");
 		return false;
 	}
@@ -284,6 +290,7 @@ static bool XS_AcmeParseGroup(xvalue* pObj, XS_AcmeGroup* pGroup,
 	sTmp = NULL;	/* TakeString 会释放 *pOut 旧值，防悬挂 */
 	if ( !XS_ConfigTakeString(pObj, "out_dir", &sTmp, sErr, iErrCap) ) return false;
 	if ( sTmp == NULL || sTmp[0] == '\0' ) {
+		xrtFree((void*)sTmp);
 		snprintf(sErr, iErrCap, "acme certs[%s].out_dir required", pGroup->sName);
 		return false;
 	}
@@ -296,12 +303,12 @@ static bool XS_AcmeParseGroup(xvalue* pObj, XS_AcmeGroup* pGroup,
 			pGroup->sName);
 		return false;
 	}
-	pGroup->iDomainCount = xrtValueCount(pDomains);
-	pGroup->sDomains = (char**)xrtCalloc(pGroup->iDomainCount, sizeof(char*));
+	pGroup->sDomains = (char**)xrtCalloc(xrtValueCount(pDomains), sizeof(char*));
 	if ( pGroup->sDomains == NULL ) {
 		snprintf(sErr, iErrCap, "out of memory (acme domains)");
 		return false;
 	}
+	pGroup->iDomainCount = xrtValueCount(pDomains);
 	for ( i = 0; i < pGroup->iDomainCount; i++ ) {
 		xvalue* pItem = xrtValueArrayGet(pDomains, i);
 		xstrview tView;
@@ -332,6 +339,7 @@ static bool XS_AcmeParseCa(xvalue* pObj, XS_AcmeCa* pCa,
 	pCa->sName = (char*)sTmp; sTmp = NULL;
 	if ( !XS_ConfigTakeString(pObj, "url", &sTmp, sErr, iErrCap) ) return false;
 	if ( sTmp == NULL || sTmp[0] == '\0' ) {
+		xrtFree((void*)sTmp);
 		snprintf(sErr, iErrCap, "acme.directories[].url required");
 		return false;
 	}
@@ -443,13 +451,13 @@ static bool XS_AcmeRootParse(xvalue* pRoot, XS_AcmeConfig** ppConfig,
 			snprintf(sErr, iErrCap, "acme.directories expect non-empty array");
 			goto Fail;
 		}
-		pConfig->iCaCount = xrtValueCount(pDirs);
-		pConfig->pCas = (XS_AcmeCa*)xrtCalloc(pConfig->iCaCount,
+		pConfig->pCas = (XS_AcmeCa*)xrtCalloc(xrtValueCount(pDirs),
 			sizeof(XS_AcmeCa));
 		if ( pConfig->pCas == NULL ) {
 			snprintf(sErr, iErrCap, "out of memory (acme directories)");
 			goto Fail;
 		}
+		pConfig->iCaCount = xrtValueCount(pDirs);
 		for ( i = 0; i < pConfig->iCaCount; i++ ) {
 			xvalue* pItem = xrtValueArrayGet(pDirs, i);
 
@@ -467,12 +475,13 @@ static bool XS_AcmeRootParse(xvalue* pRoot, XS_AcmeConfig** ppConfig,
 			goto Fail;
 		}
 		pConfig->iCaCount = 1;
-		pConfig->pCas[0].sUrl = xrtStrDup(sLegacyUrl);
-		pConfig->pCas[0].sCaFile = xrtStrDup(sLegacyCa);
-		if ( pConfig->pCas[0].sUrl == NULL ) {
-			snprintf(sErr, iErrCap, "out of memory (acme url)");
+		if ( !*sLegacyUrl ) {
+			snprintf(sErr, iErrCap, "acme.directory must not be empty");
 			goto Fail;
 		}
+		pConfig->pCas[0].sUrl = (char*)sLegacyUrl;
+		pConfig->pCas[0].sCaFile = (char*)sLegacyCa;
+		sLegacyUrl = sLegacyCa = NULL;
 	} else {
 		snprintf(sErr, iErrCap, "acme.directories required "
 			"(e.g. [{\"url\":\"https://acme-v02.api.letsencrypt.org/directory\"}])");
@@ -500,13 +509,13 @@ static bool XS_AcmeRootParse(xvalue* pRoot, XS_AcmeConfig** ppConfig,
 		snprintf(sErr, iErrCap, "acme.certs expect non-empty array");
 		goto Fail;
 	}
-	pConfig->iGroupCount = xrtValueCount(pCerts);
-	pConfig->pGroups = (XS_AcmeGroup*)xrtCalloc(pConfig->iGroupCount,
+	pConfig->pGroups = (XS_AcmeGroup*)xrtCalloc(xrtValueCount(pCerts),
 		sizeof(XS_AcmeGroup));
 	if ( pConfig->pGroups == NULL ) {
 		snprintf(sErr, iErrCap, "out of memory (acme certs)");
 		goto Fail;
 	}
+	pConfig->iGroupCount = xrtValueCount(pCerts);
 	for ( i = 0; i < pConfig->iGroupCount; i++ ) {
 		xvalue* pItem = xrtValueArrayGet(pCerts, i);
 
@@ -519,11 +528,15 @@ static bool XS_AcmeRootParse(xvalue* pRoot, XS_AcmeConfig** ppConfig,
 	if ( !pConfig->bEnabled ) {
 		printf("[xs] acme: config present but disabled, daemon not started\n");
 	}
+	xrtFree((void*)sLegacyCa);
 	*ppConfig = pConfig;
 	return true;
 
 Fail:
+	xrtFree((void*)sLegacyUrl);
+	xrtFree((void*)sLegacyCa);
 	XS_AcmeConfigFree(pConfig);
+	xrtFree(pConfig);
 	return false;
 }
 
@@ -552,6 +565,7 @@ typedef struct XS_AcmeDaemon {
 	xmutex*			pLock;
 	xcond*			pWake;
 	bool			bStop;
+	bool			bEngineStarted;
 	bool			bStarted;
 } XS_AcmeDaemon;
 
@@ -559,7 +573,7 @@ static XS_AcmeDaemon g_XS_Acme;
 
 /* ---------------- 反向索引：out_dir → 引用它的 server 名 ---------------- */
 
-static void XS_AcmeBuildIndex(XS_AcmeDaemon* pDaemon, XS_App* pApp)
+static bool XS_AcmeBuildIndex(XS_AcmeDaemon* pDaemon, XS_App* pApp)
 {
 	char arrDir[1024];
 	uint32 iSrv, iHost;
@@ -568,11 +582,11 @@ static void XS_AcmeBuildIndex(XS_AcmeDaemon* pDaemon, XS_App* pApp)
 	for ( iSrv = 0; iSrv < pApp->ServerCount; iSrv++ ) {
 		XS_ServerInfo* pServer = pApp->Servers[iSrv];
 
-		if ( pServer == NULL || !pServer->TLS ) continue;
+		if ( pServer == NULL || !pServer->Enabled || !pServer->TLS ) continue;
 		for ( iHost = 0; iHost <= pServer->HostCount; iHost++ ) {
 			const XS_HostInfo* pHost = iHost == 0 ? pServer->DefaultHost
 			                                      : pServer->Hosts[iHost - 1];
-			if ( pHost == NULL || pHost->TlsCert == NULL ) continue;
+			if ( pHost == NULL || !pHost->Enabled || pHost->TlsCert == NULL ) continue;
 			XS_AcmeDirOf(pHost->TlsCert, arrDir, sizeof(arrDir));
 			if ( arrDir[0] == '\0' ) continue;
 			for ( iG = 0; iG < pDaemon->tConfig.iGroupCount; iG++ ) {
@@ -580,19 +594,21 @@ static void XS_AcmeBuildIndex(XS_AcmeDaemon* pDaemon, XS_App* pApp)
 				char** sGrow;
 
 				if ( !XS_AcmePathEqual(arrDir, pGroup->sOutDir) ) continue;
+				/* 同一服务的站点连续遍历，同组证书只需刷新一次。 */
+				if ( pGroup->iServerCount &&
+				     !strcmp(pGroup->sServers[pGroup->iServerCount-1], pServer->Name) ) break;
 				sGrow = (char**)xrtRealloc(pGroup->sServers,
 					(pGroup->iServerCount + 1) * sizeof(char*));
-				if ( sGrow == NULL ) break;
+				if ( sGrow == NULL ) return false;
 				pGroup->sServers = sGrow;
-				pGroup->sServers[pGroup->iServerCount] =
-					xrtStrDup(pServer->Name != NULL ? pServer->Name : "?");
-				if ( pGroup->sServers[pGroup->iServerCount] != NULL ) {
-					pGroup->iServerCount++;
-				}
-				break;	/* 一个 host 只计入一次 */
+				pGroup->sServers[pGroup->iServerCount] = xrtStrDup(pServer->Name);
+				if ( !pGroup->sServers[pGroup->iServerCount] ) return false;
+				pGroup->iServerCount++;
+				break;
 			}
 		}
 	}
+	return true;
 }
 
 /* ---------------- 证书落盘：fullchain 拆叶/链，tmp+原子替换 ---------------- */
@@ -644,6 +660,15 @@ static bool XS_AcmeWriteGrant(const XS_AcmeGroup* pGroup,
 
 /* ---------------- 续签周期 ---------------- */
 
+static bool XS_AcmeStopping(XS_AcmeDaemon* pDaemon)
+{
+	bool bStop;
+	xrtMutexLock(pDaemon->pLock);
+	bStop = pDaemon->bStop;
+	xrtMutexUnlock(pDaemon->pLock);
+	return bStop;
+}
+
 static void XS_AcmeRunGroup(XS_AcmeDaemon* pDaemon, XS_AcmeGroup* pGroup)
 {
 	xstrview* tDomains;
@@ -679,14 +704,10 @@ static void XS_AcmeRunGroup(XS_AcmeDaemon* pDaemon, XS_AcmeGroup* pGroup)
 		bool bRenewed = false;
 		bool bOK;
 
-		/* CA 之间也响应停机 */
-		xrtMutexLock(pDaemon->pLock);
-		if ( pDaemon->bStop ) {
-			xrtMutexUnlock(pDaemon->pLock);
+		if ( XS_AcmeStopping(pDaemon) ) {
 			xrtFree(tDomains);
 			return;
 		}
-		xrtMutexUnlock(pDaemon->pLock);
 
 		/* 每次 CA 尝试全新 provider（RecordId 状态不跨 CA） */
 		xrtAcmeDnsAliConfigInit(&tAli);
@@ -717,6 +738,11 @@ static void XS_AcmeRunGroup(XS_AcmeDaemon* pDaemon, XS_AcmeGroup* pGroup)
 		bOK = xrtAcmeObtain(&tObtain, tDomains, pGroup->iDomainCount,
 			&tProvider, &tGrant, &bRenewed);
 		xrtAcmeDnsAliProviderUnit(&tProvider);
+		if ( XS_AcmeStopping(pDaemon) ) {
+			if ( bOK ) xrtAcmeGrantUnit(&tGrant);
+			xrtFree(tDomains);
+			return;
+		}
 
 		if ( !bOK ) {
 			pError = xrtGetError();
@@ -747,6 +773,7 @@ static void XS_AcmeRunGroup(XS_AcmeDaemon* pDaemon, XS_AcmeGroup* pGroup)
 		printf("[xs] acme '%s': renewed via %s, refreshing %u server(s)\n",
 			pGroup->sName, pCa->sName, (unsigned)pGroup->iServerCount);
 		for ( i = 0; i < pGroup->iServerCount; i++ ) {
+			if ( XS_AcmeStopping(pDaemon) ) return;
 			if ( xsTlsRefresh(pGroup->sServers[i], sErr, sizeof(sErr)) ) {
 				printf("[xs] acme '%s': tls refresh '%s' ok\n",
 					pGroup->sName, pGroup->sServers[i]);
@@ -767,12 +794,7 @@ static void XS_AcmeRunCycle(XS_AcmeDaemon* pDaemon)
 	size_t i;
 
 	for ( i = 0; i < pDaemon->tConfig.iGroupCount; i++ ) {
-		xrtMutexLock(pDaemon->pLock);
-		if ( pDaemon->bStop ) {
-			xrtMutexUnlock(pDaemon->pLock);
-			return;
-		}
-		xrtMutexUnlock(pDaemon->pLock);
+		if ( XS_AcmeStopping(pDaemon) ) return;
 		XS_AcmeRunGroup(pDaemon, &pDaemon->tConfig.pGroups[i]);
 	}
 }
@@ -834,7 +856,6 @@ static int32 XS_AcmeThreadProc(ptr pData)
 		XS_AcmeRunCycle(pDaemon);
 		tNext = XS_AcmeNextWake(pDaemon);
 	}
-	printf("[xs] acme: daemon stopped\n");
 	return 0;
 }
 
@@ -844,13 +865,12 @@ static void XS_AcmeDaemonCleanup(XS_AcmeDaemon* pDaemon)
 {
 	size_t i;
 
-	if ( pDaemon->pThread != NULL ) { /* 未 join 的异常路径：不触达 */ }
 	if ( pDaemon->pWake != NULL ) xrtCondDestroy(pDaemon->pWake);
 	if ( pDaemon->pLock != NULL ) xrtMutexDestroy(pDaemon->pLock);
-	pDaemon->pWake = NULL;
-	pDaemon->pLock = NULL;
+	if ( pDaemon->bEngineStarted ) {
+		while ( !xrtNetEngineStop(pDaemon->pEngine) ) xrtSleep(100);
+	}
 	if ( pDaemon->pEngine != NULL ) xrtNetEngineDestroy(pDaemon->pEngine);
-	pDaemon->pEngine = NULL;
 	xrtFree(pDaemon->sAccountKeyPem);
 	xrtFree(pDaemon->sAliKeyId);
 	xrtFree(pDaemon->sAliKeySecret);
@@ -863,9 +883,8 @@ static void XS_AcmeDaemonCleanup(XS_AcmeDaemon* pDaemon)
 		xrtFree(pDaemon->pCas[i].sEabHmac);
 	}
 	xrtFree(pDaemon->pCas);
-	pDaemon->pCas = NULL;
-	pDaemon->iCaCount = 0;
 	XS_AcmeConfigFree(&pDaemon->tConfig);
+	memset(pDaemon, 0, sizeof(*pDaemon));
 }
 
 /* 装配成功后调用：快照配置、构建索引、起线程。 */
@@ -894,6 +913,10 @@ static bool XS_AcmeDaemonStart(XS_App* pApp, XS_AcmeConfig* pConfig,
 		sAbs = XS_AcmeResolve(pDaemon->tConfig.sDnsKeyFile, sAppPath);
 		xrtFree(pDaemon->tConfig.sDnsKeyFile);
 		pDaemon->tConfig.sDnsKeyFile = sAbs;
+		if ( !sAbs || (pConfig->sAccountKeyFile && !pDaemon->tConfig.sAccountKeyFile) ) {
+			snprintf(sErr, iErrCap, "acme: resolve account or DNS key path failed");
+			goto Fail;
+		}
 		for ( i = 0; i < pDaemon->tConfig.iGroupCount; i++ ) {
 			XS_AcmeGroup* pGroup = &pDaemon->tConfig.pGroups[i];
 
@@ -917,17 +940,23 @@ static bool XS_AcmeDaemonStart(XS_App* pApp, XS_AcmeConfig* pConfig,
 			sAbs = XS_AcmeResolve(pCa->sEabHmacFile, sAppPath);
 			xrtFree(pCa->sEabHmacFile);
 			pCa->sEabHmacFile = sAbs;
+			const XS_AcmeCa* pSource = &pConfig->pCas[i];
+			if ( (pSource->sCaFile && !pCa->sCaFile) ||
+			     (pSource->sEabKidFile && (!pCa->sEabKidFile || !pCa->sEabHmacFile)) ) {
+				snprintf(sErr, iErrCap, "acme: resolve CA or EAB path failed");
+				goto Fail;
+			}
 		}
 	}
 	/* 运行期 CA 链：展示名解析 + 信任锚/EAB 文件读入（fail-fast） */
 	{
-		pDaemon->iCaCount = pDaemon->tConfig.iCaCount;
-		pDaemon->pCas = (XS_AcmeCaRt*)xrtCalloc(pDaemon->iCaCount,
+		pDaemon->pCas = (XS_AcmeCaRt*)xrtCalloc(pDaemon->tConfig.iCaCount,
 			sizeof(XS_AcmeCaRt));
 		if ( pDaemon->pCas == NULL ) {
 			snprintf(sErr, iErrCap, "acme: out of memory (ca chain)");
 			goto Fail;
 		}
+		pDaemon->iCaCount = pDaemon->tConfig.iCaCount;
 		for ( i = 0; i < pDaemon->iCaCount; i++ ) {
 			XS_AcmeCa* pCfg = &pDaemon->tConfig.pCas[i];
 			XS_AcmeCaRt* pRt = &pDaemon->pCas[i];
@@ -1034,13 +1063,17 @@ static bool XS_AcmeDaemonStart(XS_App* pApp, XS_AcmeConfig* pConfig,
 		snprintf(sErr, iErrCap, "acme engine create/start failed");
 		goto Fail;
 	}
+	pDaemon->bEngineStarted = true;
 	pDaemon->pLock = xrtMutexCreate();
 	pDaemon->pWake = xrtCondCreate();
 	if ( pDaemon->pLock == NULL || pDaemon->pWake == NULL ) {
 		snprintf(sErr, iErrCap, "acme sync primitives create failed");
 		goto Fail;
 	}
-	XS_AcmeBuildIndex(pDaemon, pApp);
+	if ( !XS_AcmeBuildIndex(pDaemon, pApp) ) {
+		snprintf(sErr, iErrCap, "acme: out of memory (server index)");
+		goto Fail;
+	}
 	for ( i = 0; i < pDaemon->tConfig.iGroupCount; i++ ) {
 		XS_AcmeGroup* pGroup = &pDaemon->tConfig.pGroups[i];
 
@@ -1080,7 +1113,7 @@ Fail:
 	return false;
 }
 
-/* 停机：条件变量立即唤醒，限时 join（组内当前步骤跑完即让出）。 */
+/* 停机：条件变量立即唤醒，等待正在执行的同步签发返回，再拆除私有引擎和快照。 */
 static void XS_AcmeDaemonStop(void)
 {
 	XS_AcmeDaemon* pDaemon = &g_XS_Acme;
@@ -1090,10 +1123,13 @@ static void XS_AcmeDaemonStop(void)
 	pDaemon->bStop = true;
 	xrtCondSignal(pDaemon->pWake);
 	xrtMutexUnlock(pDaemon->pLock);
-	if ( pDaemon->pThread != NULL ) {
-		xrtThreadWaitFor(pDaemon->pThread, 15000);	/* 15s */
+	while ( xrtThreadWait(pDaemon->pThread) != XWAIT_OK ) {
+		fprintf(stderr, "[xs] acme: waiting for worker termination failed, retrying\n");
+		xrtSleep(1000);
 	}
-	printf("[xs] acme: daemon stop requested\n");
+	xrtThreadDestroy(pDaemon->pThread);
+	XS_AcmeDaemonCleanup(pDaemon);
+	printf("[xs] acme: daemon stopped\n");
 }
 
 #else /* !XS_USE_XACME */

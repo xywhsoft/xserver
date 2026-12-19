@@ -2,6 +2,8 @@
 #define XRT_MODULE_ALL
 #define XRT_IMPLEMENTATION
 #include "lib/xrt.h"
+#define XS_USE_XACME
+#define XACME_MODULE_ALL
 #include "src/core/config.h"
 #include "src/runtime/generation.h"
 #include "src/runtime/byte_budget.h"
@@ -174,6 +176,126 @@ static void check_config(const char* text, bool expected, const char* message)
 		assert(strstr(paths, ";;") == NULL);
 	}
 	XS_ConfigFree(&app);
+}
+
+/* Offline ACME fixtures. Hold an in-flight obtain until shutdown is requested. */
+static xatomic32 obtaining, grant_released;
+void xrtAcmeDnsAliConfigInit(xacmednaliconfig* c) { memset(c, 0, sizeof(*c)); }
+void xrtAcmeObtainConfigInit(xacmeobtainconfig* c) { memset(c, 0, sizeof(*c)); }
+bool xrtAcmeDnsAli(const xacmednaliconfig* c, xnetengine* e, xacmednsprovider* p)
+{
+	(void)c; (void)e; (void)p;
+	return true;
+}
+void xrtAcmeDnsAliProviderUnit(xacmednsprovider* p) { (void)p; }
+bool xrtAcmeObtain(const xacmeobtainconfig* c, const xstrview* domains, size_t count,
+	const xacmednsprovider* provider, xacmeissuegrant* grant, bool* renewed)
+{
+	(void)c; (void)domains; (void)provider; (void)grant;
+	assert(count == 2);
+	xrtAtomic32Store(&obtaining, 1, XMEMORY_RELEASE);
+	while ( !XS_AcmeStopping(&g_XS_Acme) ) xrtSleep(1);
+	xrtSleep(20);
+	*renewed = true;
+	return true;
+}
+void xrtAcmeGrantUnit(xacmeissuegrant* grant)
+{
+	(void)grant;
+	xrtAtomic32Store(&grant_released, 1, XMEMORY_RELEASE);
+}
+bool xsTlsRefresh(const char* name, char* error, size_t cap)
+{
+	(void)name; (void)error; (void)cap;
+	assert(!"must not refresh after stop");
+	return false;
+}
+
+static int32 run_obtain(ptr data)
+{
+	XS_AcmeRunGroup(&g_XS_Acme, data);
+	return 0;
+}
+
+static void check_acme(void)
+{
+	const char* configs[] = {
+		"{\"services\":[],\"acme\":{\"enabled\":true,\"dns_key_file\":\"dns\","
+		"\"directory\":\"https://example.invalid\",\"ca_file\":\"test.pem\","
+		"\"certs\":[{\"name\":\"cert\",\"out_dir\":\".\",\"domains\":[\"a\",\"b\"]}]}}",
+		"{\"services\":[],\"acme\":{\"enabled\":true,\"dns_key_file\":\"dns\","
+		"\"email\":\"a\",\"account_key_file\":\"k\",\"directories\":[{\"url\":\"u\","
+		"\"name\":\"n\",\"ca_file\":\"f\",\"eab_kid_file\":\"a\",\"eab_hmac_file\":\"b\"}],"
+		"\"certs\":[{\"name\":\"cert\",\"out_dir\":\".\",\"domains\":[\"a\",\"b\"]}]}}"
+	};
+	xmemdebugsnapshot before, after;
+	xrtClearError();
+	xrtMemDebugSnapshot(&before);
+	check_config("{\"services\":[],\"acme\":{\"enabled\":\"bad\"}}", false, "enabled");
+	check_config("{\"services\":[],\"acme\":{\"directories\":[{\"url\":\"\"}]}}", false, "url");
+	for ( size_t k = 0; k < 2; ++k ) {
+		bool complete = false;
+		for ( unsigned i = 0; i < 512 && !complete; ++i ) {
+			XS_App app = {0};
+			XS_AcmeConfig clone = {0};
+			xrtClearError();
+			assert(xrtMemDebugFailAfter(i));
+			bool ok = XS_ConfigLoadMemory("xs.json", configs[k], strlen(configs[k]), &app)
+				&& XS_AcmeConfigClone(app.Acme, &clone);
+			complete = !xrtMemDebugFailTriggered();
+			xrtMemDebugFailClear();
+			assert(ok == complete);
+			XS_AcmeConfigFree(&clone);
+			XS_ConfigFree(&app);
+			xrtClearError();
+			xrtMemDebugSnapshot(&after);
+			assert(after.LiveCount == before.LiveCount && after.LiveBytes == before.LiveBytes);
+			assert(!after.InvalidFreeCount && !after.DoubleFreeCount);
+		}
+		assert(complete);
+	}
+
+	XS_App app = {0};
+	XS_AcmeDaemon* daemon = &g_XS_Acme;
+	assert(XS_ConfigLoadMemory("xs.json", configs[0], strlen(configs[0]), &app));
+	/* No CA or key files exist in this private fixture. Exercise partial runtime
+	 * setup through allocation of the CA array, then require complete rollback. */
+	for ( unsigned i = 0; i < 256; ++i ) {
+		char error[256] = {0};
+		xrtClearError();
+		xrtMemDebugSnapshot(&before);
+		assert(xrtMemDebugFailAfter(i));
+		assert(!XS_AcmeDaemonStart(&app, app.Acme, error, sizeof(error)));
+		bool failed = xrtMemDebugFailTriggered();
+		xrtMemDebugFailClear();
+		assert(error[0] && !daemon->pCas && !daemon->pThread && !daemon->bStarted);
+		xrtClearError();
+		xrtMemDebugSnapshot(&after);
+		assert(after.LiveCount == before.LiveCount && after.LiveBytes == before.LiveBytes);
+		if ( !failed ) break;
+		assert(i < 255);
+	}
+	assert(XS_AcmeConfigClone(app.Acme, &daemon->tConfig));
+	XS_ConfigFree(&app);
+	XS_AcmeGroup* group = daemon->tConfig.pGroups;
+	group->sServers = xrtCalloc(1, sizeof(char*));
+	group->sServers[0] = xrtStrDup("demo");
+	group->iServerCount = 1;
+	daemon->pCas = xrtCalloc(1, sizeof(*daemon->pCas));
+	daemon->iCaCount = 1;
+	daemon->pLock = xrtMutexCreate();
+	daemon->pWake = xrtCondCreate();
+	xrtAtomic32Init(&obtaining, 0);
+	xrtAtomic32Init(&grant_released, 0);
+	daemon->pThread = xrtThreadCreate(run_obtain, group, 0);
+	assert(daemon->pThread);
+	daemon->bStarted = true;
+	while ( !xrtAtomic32Load(&obtaining, XMEMORY_ACQUIRE) ) xrtSleep(1);
+	XS_AcmeDaemonStop();
+	assert(!daemon->pThread && !daemon->bStarted && !daemon->pCas);
+	assert(xrtAtomic32Load(&grant_released, XMEMORY_ACQUIRE));
+	XS_AcmeDaemonStop();
+	puts("PASS ACME parse/clone allocation failures and shutdown during obtain");
 }
 
 static int32 race_cache(ptr arg)
@@ -424,6 +546,7 @@ int main(void)
 	assert(!XS_TextValid("a\0b", 3, 3));
 	assert(xrtMemDebugEnable(true));
 	check_labels();
+	check_acme();
 	check_config(valid_config, true, "");
 	check_config("{\"services\":[{\"class\":\"http\\u0000tcp\",\"name\":\"x\",\"port\":80}]}",
 		false, "contains NUL");
