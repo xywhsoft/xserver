@@ -2,6 +2,8 @@
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from unittest.mock import patch
 import contextlib
 import http.client
 import json
@@ -11,6 +13,28 @@ import threading
 import time
 
 import test_proxy as proxy
+
+
+def prepare_backend(site, args):
+    # The default listen backlog is only five on some Python versions.
+    # A burst of simultaneous dials must fit before the accept thread runs.
+    parallel = min(args.clients, args.connections)
+    with patch.object(proxy.Server, 'request_queue_size', max(proxy.Server.request_queue_size, parallel)):
+        site.setUp()
+        if args.https:
+            site.use_https_backend(defer_handshake=True)
+
+    # Start reusable handlers before the timed burst. One spare handler
+    # covers a replacement dial racing the previous connection's close.
+    handlers = site.stack.enter_context(ThreadPoolExecutor(args.connections + 1))
+    ready = threading.Event()
+    try:
+        started = [handlers.submit(ready.wait) for _ in range(parallel + 1)]
+    finally:
+        ready.set()
+    for task in started:
+        task.result()
+    site.back.process_request = partial(handlers.submit, site.back.process_request_thread)
 
 
 def measure(args):
@@ -62,9 +86,7 @@ def measure(args):
         return results
 
     try:
-        site.setUp()
-        if args.https:
-            site.use_https_backend(defer_handshake=True)
+        prepare_backend(site, args)
         site.back.RequestHandlerClass = DelayedBackend
         site.cfg['engine']['workers'] = args.workers
         site.group.update(max_connections=args.connections, max_waiting=args.clients,
