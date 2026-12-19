@@ -532,6 +532,66 @@ static xvalue* XS_HttpStaticCfg(XS_HostInfo* pHost)
 	return xrtValueObjectGet(pHost->Custom, XRT_STR_LITERAL("static"));
 }
 
+/* 磁盘和包使用相同的响应头及完成语义。非空 hFile 在这里移交或关闭。 */
+static void XS_HttpServeFile(XS_HttpRecord* pRec, uint16 iStatus, const char* sName,
+	uint64 iSize,
+	xfile hFile, const unsigned char* pMem)
+{
+	const XS_HttpHostHdrs* pSite = pRec->pRuntime->arrHdrCache[pRec->iSite];
+	XS_HttpResp tResp = {0};
+	tResp.iStatus = iStatus;
+	tResp.sContentType = iStatus != 200 && !strchr(sName, '.') ?
+		"text/html; charset=utf-8" : XS_HttpMime(sName);
+	tResp.iContentLength = iSize;
+	tResp.bHeadOnly = pRec->tHead.MethodCode == XHTTP_METHOD_HEAD;
+	memcpy(tResp.arrExtra, pSite->arrFields, sizeof(xhttpfield) * pSite->iCount);
+	tResp.iExtraCount = pSite->iCount;
+	if ( !XS_HttpRespond(pRec, &tResp) ) {
+		pRec->bKeepAlive = false;
+	} else if ( !tResp.bHeadOnly && iSize ) {
+		if ( !XS_HttpSendFileData(pRec, hFile, pMem, iSize) ) pRec->bKeepAlive = false;
+		return;
+	}
+	if ( hFile ) xrtClose(hFile);
+}
+
+static int XS_HttpVfsEntry(XS_HttpRecord* pRec, const char* sRel)
+{
+	const char* sPath = pRec->pHost->Path;
+	char aPack[XS_VFS_MAX_PATH_BYTES + 1];
+	if ( !XS_VfsActive() || !sPath || !*sPath || !*sRel || *sRel == '/' ) return -1;
+	const char* sApp = xsAppPath();
+	size_t nApp = sApp ? strlen(sApp) : 0;
+	if ( nApp && strncmp(sPath, sApp, nApp) == 0 &&
+	     (sPath[nApp] == '/' || sPath[nApp] == '\\') ) sPath += nApp + 1;
+	size_t n = strlen(sPath), m = strlen(sRel);
+	if ( !n || n >= XS_VFS_MAX_PATH_BYTES || m > XS_VFS_MAX_PATH_BYTES - n - 1 ) return -1;
+	for ( size_t i = 0; i < n; i++ ) aPack[i] = sPath[i] == '\\' ? '/' : sPath[i];
+	aPack[n] = '/';
+	memcpy(aPack + n + 1, sRel, m + 1);
+	return XS_VfsLookup(aPack);
+}
+
+/* 自定义错误页按普通静态文件的顺序先查磁盘再查包。读取失败直接回落内置页，
+ * 保留原状态码，即使 500 页本身损坏也不再发起另一轮错误处理。 */
+static bool XS_HttpCustomError(XS_HttpRecord* r, uint16 status, const char* path)
+{
+	const XS_HttpHostHdrs* site = r->pRuntime->arrHdrCache[r->iSite];
+	xfileinfo info;
+	xfile file = site->pRoot ? XS_HttpRootOpenFile(site->pRoot, path, &info) : NULL;
+	if ( file ) {
+		XS_HttpServeFile(r, status, path, info.Size, file, NULL);
+		return true;
+	}
+	int entry = XS_HttpVfsEntry(r, path);
+	if ( entry < 0 ) return false;
+	size_t size;
+	const unsigned char* mem = XS_VfsEntryRead(entry, &size, NULL);
+	if ( !mem ) return false;
+	XS_HttpServeFile(r, status, path, size, NULL, mem);
+	return true;
+}
+
 /* 错误页：优先 static.error_pages.<code>（host 根相对文件），缺省内置极简页 */
 static void XS_HttpErrorPage(XS_HttpRecord* pRec, uint16 iStatus)
 {
@@ -550,42 +610,16 @@ static void XS_HttpErrorPage(XS_HttpRecord* pRec, uint16 iStatus)
 		if ( pPages != NULL &&
 		     (pPath = xrtValueObjectGet(pPages, xrtStrViewN(arrKey, strlen(arrKey)))) != NULL ) {
 			xstrview tRel;
-			if ( xrtValueGetString(pPath, &tRel) && tRel.Size > 0 && tRel.Size < 512 ) {
-				char arrRel[512];
-				const XS_HttpHostHdrs* pSite = pRec->pRuntime->arrHdrCache[pRec->iSite];
-				xfile hFile;
-				xfileinfo tInfo;
-				bool bHeadOnly;
-
-				memcpy(arrRel, tRel.Data, tRel.Size);
-				arrRel[tRel.Size] = '\0';
-				hFile = pSite != NULL && pSite->pRoot != NULL &&
-					XS_HttpSafeRelative(tRel) ?
-					XS_HttpRootOpenFile(pSite->pRoot, arrRel, &tInfo) : NULL;
-				if ( hFile != NULL ) {
-					bHeadOnly = pRec->tHead.MethodCode == XHTTP_METHOD_HEAD;
-					memset(&tResp, 0, sizeof(tResp));
-					tResp.iStatus = iStatus;
-					tResp.sContentType = strchr(arrRel, '.') != NULL
-						? XS_HttpMime(arrRel) : "text/html; charset=utf-8";
-					tResp.iContentLength = tInfo.Size;
-					tResp.bHeadOnly = bHeadOnly;
-					if ( pSite->iCount > 0 ) {
-						memcpy(tResp.arrExtra, pSite->arrFields,
-							sizeof(xhttpfield) * pSite->iCount);
-						tResp.iExtraCount = pSite->iCount;
-					}
-					if ( !XS_HttpRespond(pRec, &tResp) ) {
-						pRec->bKeepAlive = false;
-					} else if ( !bHeadOnly && tInfo.Size > 0 ) {
-						if ( !XS_HttpSendFileData(pRec, hFile, NULL, tInfo.Size) ) {
-							pRec->bKeepAlive = false;
-						}
-						hFile = NULL;	/* SendFileData 无论成败都接管 */
-					}
-					if ( hFile != NULL ) xrtClose(hFile);
-					return;
-				}
+			if ( xrtValueGetString(pPath, &tRel) && XS_HttpSafeRelative(tRel) ) {
+				char local[512];
+				char* path = local;
+				if ( tRel.Size < sizeof(local) ) {
+					memcpy(local, tRel.Data, tRel.Size);
+					local[tRel.Size] = '\0';
+				} else path = xrtStrDupN(tRel.Data, tRel.Size);
+				bool served = path && XS_HttpCustomError(pRec, iStatus, path);
+				if ( path != local ) xrtFree(path);
+				if ( served ) return;
 			}
 		}
 	}
@@ -604,48 +638,15 @@ static void XS_HttpErrorPage(XS_HttpRecord* pRec, uint16 iStatus)
 	}
 }
 
-/* 磁盘和包使用相同的响应头及完成语义。非空 hFile 在这里移交或关闭。 */
-static void XS_HttpServeFile(XS_HttpRecord* pRec, const char* sName, uint64 iSize,
-	xfile hFile, const unsigned char* pMem)
-{
-	const XS_HttpHostHdrs* pSite = pRec->pRuntime->arrHdrCache[pRec->iSite];
-	XS_HttpResp tResp = {0};
-	tResp.iStatus = 200;
-	tResp.sContentType = XS_HttpMime(sName);
-	tResp.iContentLength = iSize;
-	tResp.bHeadOnly = pRec->tHead.MethodCode == XHTTP_METHOD_HEAD;
-	memcpy(tResp.arrExtra, pSite->arrFields, sizeof(xhttpfield) * pSite->iCount);
-	tResp.iExtraCount = pSite->iCount;
-	if ( !XS_HttpRespond(pRec, &tResp) ) {
-		pRec->bKeepAlive = false;
-	} else if ( !tResp.bHeadOnly && iSize ) {
-		if ( !XS_HttpSendFileData(pRec, hFile, pMem, iSize) ) pRec->bKeepAlive = false;
-		return;
-	}
-	if ( hFile ) xrtClose(hFile);
-}
-
 /* false 仅表示未命中。已索引但不可读的文件不应伪装为 404。 */
 static bool XS_HttpVfsServe(XS_HttpRecord* pRec, const char* sRel)
 {
-	const char* sPath = pRec->pHost->Path;
-	char aPack[XS_VFS_MAX_PATH_BYTES + 1];
-	if ( !XS_VfsActive() || !sPath || !*sPath || !*sRel || *sRel == '/' ) return false;
-	const char* sApp = xsAppPath();
-	size_t nApp = sApp ? strlen(sApp) : 0;
-	if ( nApp && strncmp(sPath, sApp, nApp) == 0 &&
-	     (sPath[nApp] == '/' || sPath[nApp] == '\\') ) sPath += nApp + 1;
-	size_t n = strlen(sPath), m = strlen(sRel);
-	if ( !n || n >= XS_VFS_MAX_PATH_BYTES || m > XS_VFS_MAX_PATH_BYTES - n - 1 ) return false;
-	for ( size_t i = 0; i < n; i++ ) aPack[i] = sPath[i] == '\\' ? '/' : sPath[i];
-	aPack[n] = '/';
-	memcpy(aPack + n + 1, sRel, m + 1);
-	int iEntry = XS_VfsLookup(aPack);
+	int iEntry = XS_HttpVfsEntry(pRec, sRel);
 	if ( iEntry < 0 ) return false;
 	size_t iSize;
 	bool bFull = false;
 	const unsigned char* pMem = XS_VfsEntryRead(iEntry, &iSize, &bFull);
-	if ( pMem ) XS_HttpServeFile(pRec, sRel, iSize, NULL, pMem);
+	if ( pMem ) XS_HttpServeFile(pRec, 200, sRel, iSize, NULL, pMem);
 	else XS_HttpErrorPage(pRec, bFull ? 503 : 500);
 	return true;
 }
@@ -877,7 +878,7 @@ static void XS_HttpStatic(XS_HttpRecord* pRec)
 		}
 	}
 
-	XS_HttpServeFile(pRec, sSelected, tInfo.Size, hFile, NULL);
+	XS_HttpServeFile(pRec, 200, sSelected, tInfo.Size, hFile, NULL);
 
 cleanup:
 	if ( sIndexPath != arrIndex ) xrtFree(sIndexPath);

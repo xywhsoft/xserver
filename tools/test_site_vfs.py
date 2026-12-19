@@ -10,6 +10,7 @@ python tools/test_site_vfs.py [--exe release/xs.exe]
 from __future__ import annotations
 
 import argparse
+import contextlib
 import http.client
 import json
 import random
@@ -102,7 +103,7 @@ def make_site(dir_: Path, dev_inc: str | None = None) -> None:
               "path": "wwwroot", "devlang": "c", "devfile": "main.c"}
              for i in range(4)]
     hosts[3]["host"] += ";" + ";".join(f"alias{i:03d}.local" for i in reversed(range(128)))
-    hosts[3]["static"] = {"headers": {"X-Site": "last"}}
+    hosts[3]["static"] = {"headers": {"X-Site": "last"}, "error_pages": {"404": "about.html", "500": "about.html"}}
     hosts.insert(2, {"name": "off", "enabled": False, "host": "disabled.local"})
     if dev_inc is not None:
         # 回归：超长 dev_inc 段（512~1007）曾写穿 512 栈缓冲
@@ -228,6 +229,16 @@ def main() -> int:
             code, _ = http_get("/../xs.json")
             check("traversal blocked", code in (403, 404))
 
+            check("packed custom 404 on selected host",
+                  http_get("/missing.html", host="h3.local") == (404, b"<html><body>pack-about</body></html>"))
+            with contextlib.closing(http.client.HTTPConnection("127.0.0.1", PORT, timeout=5)) as conn:
+                conn.request("HEAD", "/missing.html", headers={"Host": "h3.local"})
+                response = conn.getresponse()
+                check("packed custom error keeps site headers",
+                      response.status == 404 and response.getheader("X-Site") == "last"
+                      and response.getheader("Content-Type").startswith("text/html") and not response.read())
+            check("default host keeps its own error page", b"pack-about" not in http_get("/missing.html")[1])
+
             # ---- 6. 磁盘优先：放覆盖文件 ----
             www = rundir / "wwwroot"
             (www / "index.html").write_text(
@@ -238,6 +249,12 @@ def main() -> int:
             code, body = http_get("/about.html")
             check("pack fallback for others",
                   code == 200 and b"pack-about" in body)
+
+            (www / "about.html").write_bytes(b"disk-error")
+            check("custom 404 disk override",
+                  http_get("/missing.html", host="h3.local") == (404, b"disk-error"))
+            (www / "about.html").unlink()
+            check("packed 404 restored", b"pack-about" in http_get("/missing.html", host="h3.local")[1])
 
             # ---- 7. 删覆盖恢复包内 ----
             (www / "index.html").unlink()
@@ -257,6 +274,10 @@ def main() -> int:
         try:
             check("valid entries still readable", wait_up(PORT) and http_get("/")[0] == 200)
             check("unreadable indexed file returns 500", http_get("/about.html")[0] == 500)
+            for url, status in [("/missing", 404), ("/about.html", 500)]:
+                code, body = http_get(url, host="h3.local")
+                check(f"unreadable custom {status} falls back without recursion",
+                      code == status and f"<h1>{status}</h1>".encode() in body)
         finally:
             wait_down(proc)
         shutil.copy2(packed, runexe)
@@ -300,7 +321,8 @@ def main() -> int:
                                         "tls_key": str(ROOT / "release/tls/xtps_key.pem"),
                                         "host": "h.local", "path": "wwwroot",
                                         "devlang": "c", "devfile": "main.c",
-                                        "static": {"index": ["home.html",
+                                        "static": {"error_pages": {"404": "large.bin"},
+                                                   "index": ["home.html",
                                                               "index.html"]}}}]}),
             encoding="utf-8")
         packed2 = tmp_path / "packed2.exe"
@@ -323,6 +345,13 @@ def main() -> int:
                 conn.request("GET", "/large.bin")
                 response = conn.getresponse()
                 check("TLS packed data across partial writes", response.read() == large)
+                for method in ("HEAD", "GET"):
+                    conn.request(method, "/missing")
+                    response = conn.getresponse()
+                    payload = response.read()
+                    check(f"TLS packed custom 404 {method} without disk root",
+                          response.status == 404 and int(response.getheader("Content-Length")) == len(large)
+                          and payload == (large if method == "GET" else b""))
                 conn.request("GET", "/home.html")
                 check("TLS packed next request", b"pack-home-index" in conn.getresponse().read())
             finally:
