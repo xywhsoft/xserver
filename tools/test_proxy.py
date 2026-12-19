@@ -548,6 +548,19 @@ class Proxy(unittest.TestCase):
     def test_queue_worker_stalled(self):
         self.assertEqual(self.exercise_queue_turn(300), ['/wait', '/late', '/queued'])
 
+    def configure_local_pause(self, pause_ms):
+        self.s['host_default'].update(devfile='pause.c', devlang='c')
+        (self.root/'pause.c').write_text(r"""
+#include <xsbase.h>
+#include <stdio.h>
+XS_RequestResult RequestProc(XS_HttpReq* req) {
+    (void)req;
+    printf("local request started\n");
+    xrtSleep(PAUSE_MS);
+    return XS_FALLBACK;
+}
+""".replace('PAUSE_MS', str(pause_ms)), encoding='utf8')
+
     def exercise_queue_turn(self, pause_ms):
         # The other worker has an older waiter and is servicing a local
         # request when the only upstream slot becomes available.
@@ -563,17 +576,7 @@ class Proxy(unittest.TestCase):
         self.back.RequestHandlerClass = OrderedBackend
         self.cfg['engine'].update(workers=2)
         self.group.update(max_connections=1, queue_timeout=1000)
-        self.s['host_default'].update(devfile='pause.c', devlang='c')
-        (self.root/'pause.c').write_text(r"""
-#include <xsbase.h>
-#include <stdio.h>
-XS_RequestResult RequestProc(XS_HttpReq* req) {
-    (void)req;
-    printf("local request started\n");
-    xrtSleep(PAUSE_MS);
-    return XS_FALLBACK;
-}
-""".replace('PAUSE_MS', str(pause_ms)), encoding='utf8')
+        self.configure_local_pause(pause_ms)
         with self.running():
             clients = [self.client() for _ in range(4)]
             first, queued, late, busy = clients
@@ -693,6 +696,12 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
         self.assertLess(sorted(waits)[2], 25, waits)
 
     def test_queue_worker_expansion(self):
+        self.exercise_queue_worker_expansion(False)
+
+    def test_queue_worker_busy_owner(self):
+        self.exercise_queue_worker_expansion(True)
+
+    def exercise_queue_worker_expansion(self, busy_owner):
         # Keep both workers warm, then load only the first one. Even if
         # its own link is making progress it should claim the idle slot.
         class DelayedBackend(Backend):
@@ -705,12 +714,19 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
         self.back.RequestHandlerClass = DelayedBackend
         self.cfg['engine'].update(workers=2)
         self.group.update(max_connections=2, max_waiting=24, queue_timeout=5000)
+        if busy_owner:
+            self.configure_local_pause(115)
         with self.running():
             clients = [self.client() for _ in range(48)]
             for c in clients:
                 c.connect()
             warm = [json.loads(self.get('/warm', c)[1])[1] for c in clients[:2]]
             self.assertNotEqual(*warm)
+            if busy_owner:
+                # Local checkouts retire the first request for the idle slot
+                # before its owner returns to the event loop.
+                clients[1].request('GET', '/local.txt', headers={'Host': 'www.test'})
+                self.wait_log(b'local request started')
             for c in clients[::2]:
                 c.request('GET', '/step', headers={'Host': 'api.test'})
             ports = set()
@@ -718,6 +734,8 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
                 res = c.getresponse()
                 self.assertEqual(res.status, 200)
                 ports.add(json.loads(res.read())[1])
+            if busy_owner:
+                self.assertEqual(clients[1].getresponse().read(), b'local')
             self.assertIn(warm[0], ports)
             self.assertNotIn(warm[1], ports)
             self.assertEqual(len(ports), 2)

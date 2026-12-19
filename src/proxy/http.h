@@ -230,6 +230,9 @@ static void XS_PUnqueue(XS_PTx* t)
 	t->waitPrev=NULL;
 	t->waitNext=NULL;
 	if ( first ) {
+		/* A local checkout can retire the request before an idle owner
+		 * sees the wake. A new dial already removed the registration. */
+		if ( l->registered && l->waitHead && l->opened ) l->deferIdle=true;
 		if ( !l->waitHead || l->opened ) XS_PLeaveReady(l);
 		else XS_PJoinReady(l); /* The previous head may have failed before dialing. */
 		XS_PWake(l);
@@ -661,8 +664,8 @@ static void XS_PTick(XS_PWatch* w, uint64 now)
 		if ( grace>4*XS_PROXY_TICK_MS ) grace=4*XS_PROXY_TICK_MS;
 		if ( w->lane->waitHead==t && now>=t->start+XS_PROXY_TICK_MS ) {
 			if ( now>=w->lane->lastGrant+grace ) XS_PJoinReady(w->lane);
-			/* Even a progressing FIFO may need spare capacity. Probe once
-			 * per burst if the current head has waited a full sweep. */
+			/* Even a progressing FIFO may need spare capacity. Check a
+			 * deferred request only after a full sweep of waiting. */
 			if ( w->lane->deferIdle ) {
 				w->lane->deferIdle=false;
 				if ( now-t->start<g->waitMs ) XS_PRequestIdle(w->lane);
