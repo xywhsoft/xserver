@@ -58,7 +58,8 @@ static void XS_PReport(XS_PTx* t)
 		(Count)t->uploaded,(Count)t->downloaded,
 		(unsigned)xrtAtomic32Load(&g->quota->open,XMEMORY_RELAXED),
 		(unsigned)xrtAtomic32Load(&g->quota->waiting,XMEMORY_RELAXED),
-		l->active,l->cached,(Count)l->finished,(Count)l->reused,(Count)l->retries,
+		l->active,(unsigned)xrtAtomic32Load(&l->cached,XMEMORY_RELAXED),
+		(Count)l->finished,(Count)l->reused,(Count)l->retries,
 		(Count)l->failures,(Count)l->cancelled,XS_PWaitQuantile(l,50),XS_PWaitQuantile(l,99));
 	if ( n>0 ) XS_LogPush(&g_ProxyLog,line,(size_t)n);
 }

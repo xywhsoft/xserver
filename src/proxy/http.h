@@ -45,6 +45,7 @@ struct XS_PTx {
 #include "stats.h"
 
 static void XS_PDrive(XS_PTx* t);
+static void XS_PIdle(XS_PWatch* w, uint64 now);
 
 /* Post the lane, never a transaction pointer. A waiting client can disappear
  * or time out before the worker runs the task. The clock remains a fallback. */
@@ -53,6 +54,7 @@ static void XS_PWakeHead(xnetworker* worker, ptr data)
 	(void)worker;
 	XS_PLane* l=data;
 	if ( l->waitHead ) XS_PDrive(l->waitHead);
+	else if ( l->idle ) XS_PIdle(&l->idle->watch,XS_IdleNow());
 	XS_GenerationRelease(l->group->gen);
 }
 
@@ -70,8 +72,8 @@ static void XS_PWake(XS_PLane* l)
 	if ( l->waitHead && XS_GenerationRetain(l->group->gen) ) XS_PPostWake(l);
 }
 
-/* Only lanes without an upstream or with a delayed head ask other workers
- * to surrender capacity. The ring shares no transactions or sockets.
+/* Lanes without an upstream, with a delayed head or with an idle peer
+ * can request capacity. The ring shares no transactions or sockets.
  * Only the owner changes membership. The lock protects the ring links,
  * and is always released before any network operation or task submission. */
 static void XS_PJoinReady(XS_PLane* l)
@@ -91,6 +93,22 @@ static void XS_PJoinReady(XS_PLane* l)
 	}
 	xrtAtomic32FetchAdd(&q->readyCount,1,XMEMORY_RELEASE);
 	xrtSpinUnlock(&q->readyLock);
+}
+
+/* On the first queued request, nudge one idle owner in this generation.
+ * Only its own worker can inspect the list and decide whether to evict. */
+static void XS_PRequestIdle(XS_PLane* l)
+{
+	XS_PGroup* g=l->group;
+	if ( xrtAtomic32Load(&g->quota->open,XMEMORY_ACQUIRE)<g->maxOpen ) return;
+	uint32 n=xrtNetEngineWorkerCount(g->gen->pServer->Engine);
+	for ( uint32 step=1;step<n;++step ) {
+		XS_PLane* owner=&g->lanes[(l->index+step)%n];
+		if ( !xrtAtomic32Load(&owner->cached,XMEMORY_RELAXED) ) continue;
+		XS_PJoinReady(l);
+		if ( XS_GenerationRetain(g->gen) ) XS_PPostWake(owner);
+		break;
+	}
 }
 
 static void XS_PLeaveReady(XS_PLane* l)
@@ -162,6 +180,7 @@ static int XS_PWait(XS_PTx* t, XS_PWaitKind kind, uint64 now)
 		t->waitPrev=l->waitTail;
 		*l->waitTail=t;
 		l->waitTail=&t->waitNext;
+		if ( l->waitHead==t ) XS_PRequestIdle(l);
 	}
 	return 0;
 }
@@ -193,7 +212,8 @@ static void XS_PUncache(XS_PLink* p)
 	*p->prev=p->next;
 	if ( p->next ) p->next->prev=p->prev;
 	p->prev=NULL;
-	--p->watch.lane->cached;
+	XS_PLane* l=p->watch.lane;
+	xrtAtomic32Store(&l->cached,xrtAtomic32Load(&l->cached,XMEMORY_RELAXED)-1,XMEMORY_RELAXED);
 	XS_PUnwatch(&p->watch);
 }
 
@@ -247,14 +267,15 @@ static void XS_PReturn(XS_PTx* t, bool reuse)
 		++p->served;
 		if ( reuse && (!l->waitHead || p->served>=XS_PROXY_LOCAL_BURST || now>=p->turnEnd) &&
 		     XS_PYieldSlot(p) ) reuse=false;
-		if ( reuse && !p->eof && !XS_GenerationIsRetired(g->gen) && l->cached<g->maxIdle &&
+		uint32 cached=xrtAtomic32Load(&l->cached,XMEMORY_RELAXED);
+		if ( reuse && !p->eof && !XS_GenerationIsRetired(g->gen) && cached<g->maxIdle &&
 		     !xrtNetBufSize(XS_PInput(p->wire)) && XS_PWatchStart(l,&p->watch,XS_PIdle) ) {
 			p->expires=now+g->idleMs;
 			p->prev=&l->idle;
 			p->next=l->idle;
 			if ( l->idle ) l->idle->prev=&p->next;
 			l->idle=p;
-			++l->cached;
+			xrtAtomic32Store(&l->cached,cached+1,XMEMORY_RELAXED);
 			XS_PWake(l);
 			if ( p->paused && p->wire.tcp ) {
 				p->paused=false;

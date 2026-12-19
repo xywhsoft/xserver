@@ -41,7 +41,7 @@ static XS_PQuota* XS_PShare(const char* server, const char* group)
 				xrtAtomic32Init(&q->waiting,0);
 				xrtAtomic32Init(&q->trim,0);
 				xrtAtomic32Init(&q->readyCount,0);
-			xrtAtomic32Init(&q->handingOff,0);
+				xrtAtomic32Init(&q->handingOff,0);
 				q->refs=1;
 				q->next=g_ProxyQuotas;
 				g_ProxyQuotas=q;

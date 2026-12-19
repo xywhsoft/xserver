@@ -18,7 +18,8 @@ struct XS_PLane {
 	struct XS_PTx *waitHead, **waitTail;
 	struct XS_PLane *readyNext, *readyPrev;
 	xnetpost wake;
-	unsigned index, cached, active, opened;
+	unsigned index, active, opened;
+	xatomic32 cached; /* Single writer. Other workers use the count only as a hint. */
 	uint64 finished, cancelled, failures, reused, retries;
 	uint64 waitHistogram[18];
 	bool armed, registered;
@@ -30,6 +31,7 @@ static bool XS_PLanes(XS_PGroup* g)
 	g->lanes=xrtCalloc(n,sizeof(*g->lanes));
 	if ( !g->lanes ) return false;
 	for ( unsigned i=0;i<n;++i ) {
+		xrtAtomic32Init(&g->lanes[i].cached,0);
 		g->lanes[i].index=i;
 		g->lanes[i].group=g;
 		g->lanes[i].waitTail=&g->lanes[i].waitHead;
