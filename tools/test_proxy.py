@@ -1634,6 +1634,43 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
                         self.back.release.set()
                     self.assertEqual(r.read(), b'pe')
 
+    def test_upload_idle_deadline(self):
+        class ReadPrefix(Backend):
+            def do_POST(self):
+                if self.rfile.read(1) == b'a':
+                    self.server.entered.set()
+                    if self.rfile.read(1) == b'b':
+                        self.wfile.write(b'HTTP/1.1 204 No Content\r\n\r\n')
+
+        self.back.RequestHandlerClass = ReadPrefix
+        self.full.update(stream_request=True)
+        self.group.update(write_idle_timeout=5, access_log=True)
+        with self.running(), connect(self.front) as s, s.makefile('rb') as f:
+            s.sendall(b'POST /slow HTTP/1.1\r\nHost: api.test\r\nContent-Length: 2\r\n\r\na')
+            self.assertTrue(self.back.entered.wait(2))
+            time.sleep(.012)
+            # A timer may already have sent the error and closed the stream.
+            with contextlib.suppress(ConnectionError):
+                if not select.select([s], [], [], 0)[0]:
+                    s.sendall(b'b')
+                self.assertIn(b'504', f.readline())
+            self.wait_log(b'status=504 phase=upload')
+            self.assertEqual(self.get('/empty')[0].status, 204)
+
+    def test_upload_after_handshake(self):
+        class SlowHandshake(Backend):
+            def handle(self):
+                time.sleep(.035)
+                self.connection.do_handshake()
+                super().handle()
+
+        self.use_https_backend(defer_handshake=True)
+        self.back.RequestHandlerClass = SlowHandshake
+        self.full.update(stream_request=True)
+        self.group.update(connect_timeout=1000, write_idle_timeout=15)
+        with self.running():
+            self.assertEqual(self.get('/post', method='POST', body=b'ab')[1], b'ab')
+
     def test_upload_timeout(self):
         class StopReading(Backend):
             def do_POST(self):

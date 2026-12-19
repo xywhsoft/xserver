@@ -374,6 +374,8 @@ static void XS_POpened(XS_PLink* p)
 	if ( XS_PConnectExpired(t,now) ) t->error=504;
 	else {
 		p->turnEnd=now+XS_PROXY_TICK_MS;
+		/* The connect budget includes TLS. Upload can only start now. */
+		t->lastUpload=now;
 		p->connected=true;
 	}
 	XS_PDrive(t);
@@ -599,12 +601,16 @@ static bool XS_PHeaderExpired(const XS_PTx* t, uint64 now)
 		now-t->lastUpload>=t->watch.lane->group->headerMs;
 }
 
-/* Downstream backpressure suspends upstream reads. Resume starts a
- * fresh interval, and the final output drain has its own write deadline. */
-static bool XS_PReadExpired(const XS_PTx* t, uint64 now)
+/* Called on a connected link. An early final response ends the upload
+ * even if the client still has a request body to send. */
+static bool XS_PTransferExpired(const XS_PTx* t, uint64 now)
 {
-	return t->received && !t->responseDone && t->link && !t->link->paused &&
-		now>=t->lastRead && now-t->lastRead>=t->watch.lane->group->readMs;
+	XS_PGroup* g=t->watch.lane->group;
+	if ( !t->received )
+		return !t->sent && now>=t->lastUpload && now-t->lastUpload>=g->writeMs;
+	/* Backpressure suspends reading. The final drain has a write deadline. */
+	return !t->responseDone && !t->link->paused &&
+		now>=t->lastRead && now-t->lastRead>=g->readMs;
 }
 
 static void XS_PTick(XS_PWatch* w, uint64 now)
@@ -636,9 +642,7 @@ static void XS_PTick(XS_PWatch* w, uint64 now)
 			if ( t->queuedDown ) return;
 		} else if ( t->tunnel && XS_PWriteStalled(t->link->wire,&t->queuedUp,&t->lastUpload,now,g->writeMs) )
 			t->error=504;
-		else if ( !t->sent && !t->received && now-t->lastUpload>=g->writeMs ) t->error=504;
-		else if ( XS_PHeaderExpired(t,now) ) t->error=504;
-		else if ( XS_PReadExpired(t,now) ) t->error=504;
+		else if ( XS_PHeaderExpired(t,now) || XS_PTransferExpired(t,now) ) t->error=504;
 		else return;
 	}
 	XS_PDrive(t);
@@ -913,7 +917,8 @@ static void XS_PDrive(XS_PTx* t)
 	t->driving=true;
 	/* Either end can wake a tunnel. Check once per wake before new
 	 * input can refresh the idle clock, not between buffered fragments. */
-	if ( t->received && !t->error && !r->bClosed && XS_PReadExpired(t,XS_IdleNow()) ) t->error=504;
+	if ( !t->error && !r->bClosed && t->link && t->link->connected && !t->link->closed &&
+	     (!t->sent || t->received) && XS_PTransferExpired(t,XS_IdleNow()) ) t->error=504;
 	int rc=0;
 	do {
 		t->again=false;
