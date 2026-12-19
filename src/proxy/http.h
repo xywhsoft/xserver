@@ -253,7 +253,15 @@ static int XS_PWait(XS_PTx* t, XS_PWaitKind kind, uint64 now)
 		t->waitPrev=l->waitTail;
 		*l->waitTail=t;
 		l->waitTail=&t->waitNext;
-		if ( l->waitHead==t ) XS_PRequestIdle(l);
+		if ( l->waitHead==t ) {
+			/* A burst may reach one worker just before its peers. Let a
+			 * recent local grant serve it before taking a warm peer link.
+			 * Short deadlines and process shortages need an immediate wake. */
+			l->deferIdle=l->opened && g->maxIdle && g->waitMs>2*XS_PROXY_TICK_MS &&
+				now<l->lastGrant+XS_PROXY_TICK_MS &&
+				xrtAtomic32Load(&g->quota->open,XMEMORY_ACQUIRE)>=g->maxOpen;
+			if ( !l->deferIdle ) XS_PRequestIdle(l);
+		}
 	}
 	return 0;
 }
@@ -650,8 +658,15 @@ static void XS_PTick(XS_PWatch* w, uint64 now)
 		 * its last grant before asking peers to give up a live link. */
 		uint32 grace=g->waitMs/2;
 		if ( grace>4*XS_PROXY_TICK_MS ) grace=4*XS_PROXY_TICK_MS;
-		if ( w->lane->waitHead==t && now>=t->start+XS_PROXY_TICK_MS &&
-		     now>=w->lane->lastGrant+grace ) XS_PJoinReady(w->lane);
+		if ( w->lane->waitHead==t && now>=t->start+XS_PROXY_TICK_MS ) {
+			if ( now>=w->lane->lastGrant+grace ) XS_PJoinReady(w->lane);
+			/* Even a progressing FIFO may need spare capacity. Probe once
+			 * per burst if the current head has waited a full sweep. */
+			if ( w->lane->deferIdle ) {
+				w->lane->deferIdle=false;
+				if ( now-t->start<g->waitMs ) XS_PRequestIdle(w->lane);
+			}
+		}
 	} else if ( t->link && !t->link->connected ) {
 		if ( XS_PConnectExpired(t,now) ) t->error=504;
 		else return;

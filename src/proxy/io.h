@@ -23,7 +23,7 @@ struct XS_PLane {
 	uint64 lastGrant;
 	uint64 finished, cancelled, failures, reused, retries;
 	uint64 waitHistogram[18];
-	bool armed, registered;
+	bool armed, registered, deferIdle;
 };
 
 static bool XS_PLanes(XS_PGroup* g)

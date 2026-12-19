@@ -616,6 +616,12 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
         self.assertLess(len(ports), self.group['max_waiting'] // 2)
 
     def test_queue_tls_progress(self):
+        self.exercise_queue_tls_progress(stagger=False)
+
+    def test_queue_tls_stagger(self):
+        self.exercise_queue_tls_progress(stagger=True)
+
+    def exercise_queue_tls_progress(self, stagger):
         # One warm TLS link per worker. Requests near the tail of a healthy
         # FIFO already waited through several sweeps before reaching its head.
         class DelayedBackend(Backend):
@@ -623,7 +629,7 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
 
             def setup(self):
                 super().setup()
-                time.sleep(.03)
+                time.sleep(.16 if stagger else .03)
                 self.connection.do_handshake()
 
             def do_GET(self):
@@ -640,7 +646,13 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
                 c.connect()
             ports = {json.loads(self.get('/warm', c)[1])[1] for c in clients[:2]}
             self.assertEqual(len(ports), 2)
+            if stagger:
+                # Send two requests to one worker just before its peer
+                # sees traffic. Replacing its warm link costs a handshake.
+                clients[1], clients[2] = clients[2], clients[1]
             for i, c in enumerate(clients):
+                if stagger and i == 2:
+                    time.sleep(.005)
                 c.request('GET', f'/step/{i}', headers={'Host': 'api.test'})
             for i, c in enumerate(clients):
                 res = c.getresponse()
@@ -650,6 +662,36 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
                 ports.add(port)
             # Allow occasional stalls without accepting repeated replacement.
             self.assertLess(len(ports), len(clients) // 6, ports)
+
+    def test_queue_worker_expansion(self):
+        # Keep both workers warm, then load only the first one. Even if
+        # its own link is making progress it should claim the idle slot.
+        class DelayedBackend(Backend):
+            disable_nagle_algorithm = True
+
+            def do_GET(self):
+                time.sleep(.01)
+                super().do_GET()
+
+        self.back.RequestHandlerClass = DelayedBackend
+        self.cfg['engine'].update(workers=2)
+        self.group.update(max_connections=2, max_waiting=24, queue_timeout=5000)
+        with self.running():
+            clients = [self.client() for _ in range(48)]
+            for c in clients:
+                c.connect()
+            warm = [json.loads(self.get('/warm', c)[1])[1] for c in clients[:2]]
+            self.assertNotEqual(*warm)
+            for c in clients[::2]:
+                c.request('GET', '/step', headers={'Host': 'api.test'})
+            ports = set()
+            for c in clients[::2]:
+                res = c.getresponse()
+                self.assertEqual(res.status, 200)
+                ports.add(json.loads(res.read())[1])
+            self.assertIn(warm[0], ports)
+            self.assertNotIn(warm[1], ports)
+            self.assertEqual(len(ports), 2)
 
     def exercise_queue_workers(self):
         # Hold one worker's only upstream until both workers have queued work.
