@@ -227,6 +227,22 @@ class Proxy(unittest.TestCase):
         res = c.getresponse()
         return res, res.read()
 
+    def test_disabled_default_errors(self):
+        self.s['host_default'].update(enabled=False, static={
+            'error_pages': {'404': 'local.txt', '400': 'local.txt'}})
+        self.s['hosts'].append({'name': 'static', 'host': 'static.test', 'path': 'web'})
+        for packed in (False, True):
+            with self.subTest(packed=packed), self.running(packed=packed):
+                self.assertEqual(self.get('/local.txt', host='static.test')[1], b'local')
+                reply, body = self.get('/local.txt', host='absent.test')
+                self.assertEqual(reply.status, 404)
+                self.assertIn(b'<h1>404</h1>', body)
+                with connect(self.front) as s, s.makefile('rb') as r:
+                    s.sendall(b'GET / HTTP/1.1\r\n\r\n')
+                    self.assertIn(b'400 ', r.readline())
+                    self.assertIn(b'<h1>400</h1>', r.read())
+                self.assertEqual(self.get('/empty')[0].status, 204)
+
     def test_routes(self):
         with self.running():
             c = self.client()

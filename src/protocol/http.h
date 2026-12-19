@@ -61,6 +61,7 @@ typedef struct XS_HttpHostHdrs {
 	bool			bDenyDot;
 	bool			bScript;
 	xroot			pRoot;		/* 锚定 host 根，所有静态文件操作都在根内解析 */
+	xvalue*			pErrorPages;	/* 借用本代已校验的 static.error_pages */
 	char*			sBlob;		/* 持久分配，随 runtime 释放 */
 	xhttpfield		arrFields[XS_HTTP_MAX_EXTRA_FIELDS];
 	uint32			iCount;
@@ -606,18 +607,17 @@ static void XS_HttpErrorPage(XS_HttpRecord* pRec, uint16 iStatus)
 {
 	char arrBody[256];
 	XS_HttpResp tResp;
-	xvalue* pStatic = XS_HttpStaticCfg(pRec->pHost);
-	xvalue* pPages = NULL;
+	/* 解析失败或未匹配域名时，默认站点可能已禁用且没有静态资源缓存。 */
+	const XS_HttpHostHdrs* site = pRec->pRuntime->arrHdrCache[pRec->iSite];
 	int iLen;
 
-	if ( pStatic != NULL ) {
+	if ( site && site->pErrorPages ) {
 		char arrKey[8];
 		xvalue* pPath;
 
 		snprintf(arrKey, sizeof(arrKey), "%u", (unsigned)iStatus);
-		pPages = xrtValueObjectGet(pStatic, XRT_STR_LITERAL("error_pages"));
-		if ( pPages != NULL &&
-		     (pPath = xrtValueObjectGet(pPages, xrtStrViewN(arrKey, strlen(arrKey)))) != NULL ) {
+		pPath = xrtValueObjectGet(site->pErrorPages, xrtStrView(arrKey));
+		if ( pPath != NULL ) {
 			xstrview tRel;
 			if ( xrtValueGetString(pPath, &tRel) && XS_HttpSafeRelative(tRel) ) {
 				char local[512];
@@ -1688,6 +1688,7 @@ static XS_HttpHostHdrs* XS_HttpHdrCacheBuild(
 			}
 		}
 	}
+	pHdrs->pErrorPages = pOption;
 	pHeaders = xrtValueObjectGet(pStatic, XRT_STR_LITERAL("headers"));
 	if ( pHeaders == NULL ) {
 		return pHdrs;
