@@ -260,7 +260,9 @@ def head_limits_and_retirement(exe, packed):
         secure = free_port()
         while secure == site.port:
             secure = free_port()
-        small = bytes(range(251)) * 791
+        # A non-repeating block boundary before and after the move from
+        # 64 KiB to 256 KiB disk reads, with a short final block.
+        small = bytes(range(251)) * 2611
         (site.site/"web/other.bin").write_bytes(small)
         (site.site/"web/large.bin").write_bytes(b"f" * (8 << 20))
         site.service.update(tls=True, ip_tls="127.0.0.1", port_tls=secure,
@@ -283,6 +285,7 @@ def head_limits_and_retirement(exe, packed):
                     client.request("GET", "/other.bin")
                     reply = client.getresponse()
                     assert reply.status == 200 and reply.read() == small
+                    check_pipeline(client.sock, 1)
             with connect(secure, True) as head, connect(secure, True) as body:
                 start = time.monotonic()
                 for sock, prefix in ((head, REQUEST[:-2]), (body, fixed(LIMIT) + b"x")):

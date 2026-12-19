@@ -385,16 +385,20 @@ static void XS_HttpVfsRelease(ptr pContext, cbytes pData, size_t iSize)
 }
 
 #ifdef _WIN32
-/* Windows 客户端全机只有两个并行 TransmitFile。按绝对偏移读取一个有界块，
- * 受理成功后由发送队列释放。若需重试，原偏移仍指向同一段文件。 */
+/* Windows 客户端全机只有两个并行 TransmitFile。每个响应独占文件句柄，
+ * 顺序读取免去每块的保存、定位和还原操作。只有队列拒收时才需回退。 */
+#define XS_HTTP_DISK_BLOCK (256 * 1024)
 static xnetresult XS_HttpSendFileBlock(XS_HttpRecord* r, size_t size)
 {
 	unsigned char* data = xrtMalloc(size);
 	if ( !data ) return XNET_RESULT_ERROR;
 	xnetresult result = XNET_RESULT_ERROR;
-	if ( xrtReadAtFull(r->hSendFile, r->iSendOffset, data, size, NULL) )
+	if ( xrtReadFull(r->hSendFile, data, size, NULL) )
 		result = xrtNetStreamSendTake(r->tReg.pTcp, data, size);
 	if ( result != XNET_RESULT_OK ) xrtFree(data);
+	if ( result == XNET_RESULT_AGAIN &&
+	     !xrtSeek(r->hSendFile, (int64)r->iSendOffset, XSEEK_START, NULL) )
+		return XNET_RESULT_ERROR;
 	return result;
 }
 #endif
@@ -432,10 +436,12 @@ static int XS_HttpPumpFileData(XS_HttpRecord* pRec)
 				}
 #ifdef _WIN32
 				else if ( pRec->pRuntime->bBufferedFile ) {
-					/* 跟随 Drain 续发，单条连接最多排队一个文件块。 */
-					size_t pending = xrtNetStreamPending(pRec->tReg.pTcp);
-					if ( pending >= XS_HTTP_FILE_BUFFER ) break;
-					if ( iChunk > XS_HTTP_FILE_BUFFER - pending ) iChunk = XS_HTTP_FILE_BUFFER - pending;
+					/* 每次只在上一块排空后续发。先用小块限制停读连接的占用，
+					 * 已经发完 256 KiB 的长响应再减少读盘和 IOCP 完成次数。 */
+					if ( pRec->iSendOffset && xrtNetStreamPending(pRec->tReg.pTcp) ) break;
+					size_t limit = pRec->iSendOffset < XS_HTTP_DISK_BLOCK ?
+						XS_HTTP_FILE_BUFFER : XS_HTTP_DISK_BLOCK;
+					if ( iChunk > limit ) iChunk = limit;
 					eSend = XS_HttpSendFileBlock(pRec, (size_t)iChunk);
 				}
 #endif
