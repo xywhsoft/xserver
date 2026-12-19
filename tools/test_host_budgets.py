@@ -191,11 +191,47 @@ void WsText(XS_HostInfo* host, xwsstream* ws, xstrview text) {
                 assert code == 8 and int.from_bytes(data[:2], 'big') == 1009
 
 
+def small_fragments(exe, packed):
+    for process in (0, 1024):
+        with ws_site(exe, packed, process=process, service=1024, message=1024) as port:
+            with contextlib.ExitStack() as stack:
+                peers = [stack.enter_context(connect_ws(port)) for _ in range(16)]
+                for i, peer in enumerate(peers):
+                    send_frame(peer, 2, bytes([i])*64, final=False)
+                    send_frame(peer, 9, b'held')
+                    assert receive_frame(peer) == (10, b'held'), (process, i)
+                with connect_ws(port) as excess:
+                    send_frame(excess, 2, b'x')
+                    opcode, data = receive_frame(excess)
+                    assert opcode == 8 and int.from_bytes(data[:2], 'big') == 1013
+                for i, peer in reversed(list(enumerate(peers))):
+                    send_frame(peer, 0)
+                    assert receive_frame(peer) == (2, bytes([i])*64)
+                    send_frame(peer, 9, b'done')
+                    assert receive_frame(peer) == (10, b'done')
+                # Newly available space must cover the whole message,
+                # including its prefix when the accumulator goes to the heap.
+                send_frame(peers[0], 2, b'a'*64, final=False)
+                send_frame(peers[0], 0, b'b'*960)
+                assert receive_frame(peers[0]) == (2, b'a'*64+b'b'*960)
+
+    # Alternate a tiny prefix and a larger suffix on a warm worker.
+    with ws_site(exe, packed, process=0, service=65536, message=8192) as port:
+        with connect_ws(port) as c:
+            for n in (0, 1, 255, 256, 511, 512, 513):
+                send_frame(c, 2, b'x'*n, final=False)
+                send_frame(c, 0, b'y'*(8192-n))
+                assert receive_frame(c) == (2, b'x'*n+b'y'*(8192-n))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--exe', type=Path, required=True)
     args = parser.parse_args()
     exe = args.exe.resolve()
+    for packed in (False, True):
+        small_fragments(exe, packed)
+    print('PASS small WS fragments share the full budget and survive buffer growth')
     for packed in (False, True):
         unhandled_messages(exe, packed)
     print('PASS WS skips unhandled payloads without bypassing message size limits')

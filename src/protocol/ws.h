@@ -54,7 +54,11 @@ typedef struct XS_WsConn {
 	xwsstream*		pWs;
 	/* 握手期请求头 */
 	xhttp1head		tHead;
-	xhttpfield		arrFields[XS_WS_MAX_FIELDS];
+	/* 升级后请求头不再使用，原字段表存放短消息，不增加每连接常驻空间。 */
+	union {
+		xhttpfield	fields[XS_WS_MAX_FIELDS];
+		unsigned char	bytes[XS_WS_MAX_FIELDS * sizeof(xhttpfield)];
+	} storage;
 	/* 消息累积器 */
 	XS_WsCache*		pCache;
 	unsigned char*		pMsg;
@@ -112,7 +116,7 @@ static void XS_WsRelease(XS_WsRuntime* pRuntime, size_t iBytes)
 static void XS_WsMessageFree(XS_WsConn* pConn)
 {
 	if ( !pConn->iMsgCap ) return;
-	xrtFree(pConn->pMsg);
+	if ( pConn->pMsg != pConn->storage.bytes ) xrtFree(pConn->pMsg);
 	XS_WsRelease(pConn->pRuntime, pConn->iMsgCap);
 	pConn->pMsg = NULL;
 	pConn->iMsgCap = 0;
@@ -125,7 +129,8 @@ static void XS_WsReturnMessage(XS_WsConn* pConn)
 	XS_WsCache* cache = pConn->pCache;
 	pConn->iMsgSize = 0;
 	if ( !pConn->iMsgCap ) return;
-	if ( !cache || cache->data || pConn->iMsgCap > pConn->pRuntime->iCacheLimit ) {
+	if ( pConn->pMsg == pConn->storage.bytes || !cache || cache->data ||
+	     pConn->iMsgCap > pConn->pRuntime->iCacheLimit ) {
 		XS_WsMessageFree(pConn);
 		return;
 	}
@@ -490,66 +495,82 @@ static void XS_WsRejectMessage(XS_WsConn* pConn, xwsstream* pStream, uint16 code
 	(void)xrtWsStreamClose(pStream, code, reason);
 }
 
+/* 只在新数据超出当前容量时调用。短消息按已接收字节计费，
+ * 超过字段表空间后将前缀和对应额度一起移交到堆缓冲。 */
+static bool XS_WsGrowMessage(XS_WsConn* c, xwsstream* stream, size_t needed)
+{
+	XS_WsRuntime* rt = c->pRuntime;
+	unsigned char* local = c->storage.bytes;
+	if ( needed <= sizeof(c->storage.bytes) ) {
+		size_t extra = needed - c->iMsgCap;
+		if ( !XS_WsReserve(rt, extra, extra) ) {
+			XS_WsRejectMessage(c, stream, 1013, XRT_STR_LITERAL("message memory budget"));
+			return false;
+		}
+		c->pMsg = local;
+		c->iMsgCap = needed;
+		return true;
+	}
+
+	XS_WsCache* cache = c->pCache;
+	if ( (!c->pMsg || c->pMsg == local) && cache && cache->data ) {
+		/* 缓存只接收超过内联容量的堆缓冲，整块已计费。 */
+		if ( c->iMsgCap ) {
+			memcpy(cache->data, local, c->iMsgSize);
+			XS_WsRelease(rt, c->iMsgCap);
+		}
+		c->pMsg = cache->data;
+		c->iMsgCap = cache->capacity;
+		cache->data = NULL;
+		cache->capacity = 0;
+		if ( needed <= c->iMsgCap ) return true;
+	}
+
+	size_t cap = c->iMsgCap < 4096 ? 4096 : c->iMsgCap;
+	while ( cap < needed ) {
+		if ( cap > SIZE_MAX / 2 ) {
+			cap = needed;
+			break;
+		}
+		cap *= 2u;
+	}
+	if ( cap > rt->iMessageLimit ) cap = (size_t)rt->iMessageLimit;
+	size_t extra = XS_WsReserve(rt, needed - c->iMsgCap, cap - c->iMsgCap);
+	if ( !extra ) {
+		XS_WsRejectMessage(c, stream, 1013, XRT_STR_LITERAL("message memory budget"));
+		return false;
+	}
+	cap = c->iMsgCap + extra;
+	bool fromLocal = c->pMsg == local;
+	unsigned char* data = xrtRealloc(fromLocal ? NULL : c->pMsg, cap);
+	if ( !data ) {
+		XS_WsRelease(rt, extra);
+		XS_WsRejectMessage(c, stream, 1011, XRT_STR_LITERAL("oom"));
+		return false;
+	}
+	if ( fromLocal ) memcpy(data, local, c->iMsgSize);
+	c->pMsg = data;
+	c->iMsgCap = cap;
+	return true;
+}
+
 static void XS_WsOnMessageData(xwsstream* pStream, xbytesview Data, ptr pData)
 {
 	XS_WsConn* pConn = (XS_WsConn*)pData;
-	uint64 iLimit;
-	size_t iNeeded;
 
 	if ( !XS_WsStreamCallbackEnter(pConn, pStream) ) return;
-	iLimit = pConn->pRuntime->iMessageLimit;
 	XS_RegistryTouch(&pConn->tReg);
-	if ( pConn->bSkipMessage ) goto Done;
-	if ( Data.Size > SIZE_MAX - pConn->iMsgSize ) {
+	if ( pConn->bSkipMessage || !Data.Size ) goto Done;
+	/* 启动时已验证消息上限能由 size_t 表示。 */
+	uint64 limit = pConn->pRuntime->iMessageLimit;
+	if ( pConn->iMsgSize > limit || Data.Size > limit - pConn->iMsgSize ) {
 		XS_WsRejectMessage(pConn, pStream, 1009, XRT_STR_LITERAL("message too big"));
 		goto Done;
 	}
-	iNeeded = pConn->iMsgSize + Data.Size;
-	if ( iLimit > 0 && ((uint64)pConn->iMsgSize > iLimit ||
-	     (uint64)Data.Size > iLimit - (uint64)pConn->iMsgSize) ) {
-		XS_WsRejectMessage(pConn, pStream, 1009, XRT_STR_LITERAL("message too big"));
-		goto Done;
-	}
-	/* 到首段非空数据才取走缓存，容量与已预留的额度一起转移。 */
-	if ( !pConn->iMsgCap && iNeeded && pConn->pCache && pConn->pCache->data ) {
-		XS_WsCache* cache = pConn->pCache;
-		pConn->pMsg = cache->data;
-		pConn->iMsgCap = cache->capacity;
-		cache->data = NULL;
-		cache->capacity = 0;
-	}
-	if ( iNeeded > pConn->iMsgCap ) {
-		size_t iNewCap = pConn->iMsgCap > SIZE_MAX / 2 ?
-			SIZE_MAX : pConn->iMsgCap * 2u;
-		unsigned char* pNew;
-
-		if ( iNewCap < 4096 ) iNewCap = 4096;
-		while ( iNewCap < iNeeded ) {
-			if ( iNewCap > SIZE_MAX / 2 ) {
-				iNewCap = iNeeded;
-				break;
-			}
-			iNewCap *= 2u;
-		}
-		if ( (uint64)iNewCap > iLimit ) iNewCap = (size_t)iLimit;
-		size_t iReservation = XS_WsReserve(pConn->pRuntime,
-			iNeeded - pConn->iMsgCap, iNewCap - pConn->iMsgCap);
-		if ( !iReservation ) {
-			XS_WsRejectMessage(pConn, pStream, 1013, XRT_STR_LITERAL("message memory budget"));
-			goto Done;
-		}
-		iNewCap = pConn->iMsgCap + iReservation;
-		pNew = (unsigned char*)xrtRealloc(pConn->pMsg, iNewCap);
-		if ( pNew == NULL ) {
-			XS_WsRelease(pConn->pRuntime, iReservation);
-			XS_WsRejectMessage(pConn, pStream, 1011, XRT_STR_LITERAL("oom"));
-			goto Done;
-		}
-		pConn->pMsg = pNew;
-		pConn->iMsgCap = iNewCap;
-	}
-	if ( Data.Size != 0 ) memcpy(pConn->pMsg + pConn->iMsgSize, Data.Data, Data.Size);
-	pConn->iMsgSize += Data.Size;
+	size_t needed = pConn->iMsgSize + Data.Size;
+	if ( needed > pConn->iMsgCap && !XS_WsGrowMessage(pConn, pStream, needed) ) goto Done;
+	memcpy(pConn->pMsg + pConn->iMsgSize, Data.Data, Data.Size);
+	pConn->iMsgSize = needed;
 Done:
 	XS_WsStreamCallbackLeave(pConn, pStream);
 }
@@ -663,7 +684,7 @@ static bool XS_WsAccept(XS_ListenerSlot* pSlot, xnetstream* pTcp, xtlsstream* pT
 	if ( !r ) return false;
 	XS_WsRuntime* pRuntime = runtime;
 	r->pRuntime = pRuntime;
-	xrtHttp1HeadInit(&r->tHead, r->arrFields, XS_WS_MAX_FIELDS);
+	xrtHttp1HeadInit(&r->tHead, r->storage.fields, XS_WS_MAX_FIELDS);
 	if ( !XS_StreamBind(&pRuntime->tRegistry, &r->tReg, &g_XS_WsTlsTransportEvents) ) {
 		XS_WsConnRelease(r);
 		return false;
