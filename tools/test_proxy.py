@@ -498,18 +498,32 @@ class Proxy(unittest.TestCase):
                 response.read()
 
     def test_worker_idle_handoff(self):
+        self.group.update(max_connections=1)
+        self.exercise_worker_idle_handoff()
+
+    def test_worker_process_idle_handoff(self):
+        # Two frontends and one upstream exhaust either global budget.
+        # The clients are on different workers and use different pools.
+        self.route.update(prefix='/', upstream='second')
+        for key, limit in [('stream_limit', 3), ('stream_buffer_limit', (4 << 20) + (256 << 10))]:
+            self.cfg['engine'] = {key: limit}
+            with self.subTest(limit=key):
+                self.exercise_worker_idle_handoff('www.test')
+
+    def exercise_worker_idle_handoff(self, other_host='api.test'):
         # Alternate the only slot between workers. Use the median server-side
         # wait to distinguish a prompt handoff from a 25 ms sweep, without
         # making a single OS scheduling pause a request timeout.
         self.cfg['engine'].update(workers=2)
-        self.group.update(max_connections=1, queue_timeout=500, access_log=True)
-        with self.running():
-            first, second = self.client(), self.client()
-            for c in (first, second) * 8:
-                self.assertEqual(self.get('/empty', c)[0].status, 204)
+        self.group.update(queue_timeout=500, access_log=True)
+        if other_host != 'api.test':
+            self.s['upstreams']['second'] = dict(self.group)
+        with self.running(), contextlib.closing(self.client()) as first, contextlib.closing(self.client()) as second:
+            for c, host in ((first, 'api.test'), (second, other_host)) * 8:
+                self.assertEqual(self.get('/empty', c, host)[0].status, 204)
         log = (self.root/'xs.log').read_text(errors='replace')
         lines = [line for line in log.splitlines()
-                 if '[xs] proxy group=python' in line and 'status=204 phase=complete' in line]
+                 if '[xs] proxy group=' in line and 'status=204 phase=complete' in line]
         self.assertEqual(len(lines), 16, log[-1000:])
         workers = [line.split('worker=')[1].split()[0] for line in lines]
         self.assertTrue(all(a != b for a, b in zip(workers, workers[1:])), workers)

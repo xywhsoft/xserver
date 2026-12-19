@@ -85,6 +85,7 @@ typedef struct XS_PGroup {
 	char name[96];
 	XS_ServerGeneration* gen;
 	XS_PQuota* quota;
+	struct XS_PConfig* config;
 	XS_PBackend endpoint; /* fixed L4 target */
 	XS_PBackend* peers;
 	uint32 count, cooldown, dnsMs, staleMs;
@@ -111,8 +112,16 @@ typedef struct XS_PSite {
 	bool exclusive;
 } XS_PSite;
 
+/* Process limits span groups. Keep one hint and one coalesced request
+ * per worker, rather than walking every remote group's pool. */
+typedef struct XS_PPool {
+	xatomic32 idleGroups;
+	xnetpost reclaim;
+} XS_PPool;
+
 typedef struct XS_PConfig {
 	XS_PGroup* groups;
+	XS_PPool* pools;
 	xnetresolver* resolver;
 	XS_PSite* sites;
 	uint32 count, siteCount;
@@ -368,6 +377,15 @@ static bool XS_PConfigBuild(XS_PConfig* cfg, XS_ServerInfo* s, char* err, size_t
 	cfg->groups=xrtCalloc(cfg->count,sizeof(*cfg->groups));
 	cfg->sites=xrtCalloc(cfg->siteCount,sizeof(*cfg->sites));
 	if ( !cfg->groups || !cfg->sites ) goto invalid;
+	uint32 workers=xrtNetEngineWorkerCount(s->Engine);
+	if ( workers>1 && (g_XS_StreamBuffers.Limit || (g_XS_StreamBudget.Limit && g_XS_StreamBudget.Limit!=UINT64_MAX)) ) {
+		cfg->pools=xrtCalloc(workers,sizeof(*cfg->pools));
+		if ( !cfg->pools ) goto invalid;
+		for ( uint32 i=0;i<workers;++i ) {
+			xrtAtomic32Init(&cfg->pools[i].idleGroups,0);
+			if ( !xrtNetPostInit(&cfg->pools[i].reclaim) ) goto invalid;
+		}
+	}
 	for ( unsigned i=0;i<cfg->count;i++ ) {
 		XS_PGroup* g=&cfg->groups[i];
 		xstrview name;
@@ -377,6 +395,7 @@ static bool XS_PConfigBuild(XS_PConfig* cfg, XS_ServerInfo* s, char* err, size_t
 		     "keepalive_timeout tls_name ca failure_timeout retry_connect access_log dns_refresh dns_stale") ||
 		     !name.Size || name.Size>=sizeof(g->name) || !xrtHttpTokenValid(name) || !XS_POptions(g,v) ) goto invalid;
 		memcpy(g->name,name.Data,name.Size);
+		g->config=cfg;
 		g->gen=s->Generation;
 		xvalue* list=XS_PGet(v,"endpoints");
 		if ( !list || xrtValueType(list)!=XVALUE_ARRAY || !xrtValueCount(list) || xrtValueCount(list)>64 ||
@@ -442,6 +461,7 @@ static void XS_PConfigFree(XS_PConfig* cfg)
 		xrtFree(cfg->groups[i].lanes);
 	}
 	if ( cfg->resolver ) xrtNetResolverDestroy(cfg->resolver);
+	xrtFree(cfg->pools);
 	xrtFree(cfg->groups);
 	xrtFree(cfg->sites);
 }

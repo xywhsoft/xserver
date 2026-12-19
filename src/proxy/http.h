@@ -10,7 +10,7 @@ typedef struct XS_PLink {
 	XS_PWatch watch;
 	struct XS_PLink *next, **prev;
 	XS_PGroup* group;
-	XS_PLane* wakeOnClose; /* same worker and generation, held by this link */
+	XS_PLane* wakeOnClose; /* same generation, pinned by this link */
 	XS_PBackend* peer;
 	XS_PWire wire;
 	xnetaddr address;
@@ -45,6 +45,7 @@ struct XS_PTx {
 #include "stats.h"
 
 static void XS_PDrive(XS_PTx* t);
+static void XS_PReclaim(xnetworker* worker, ptr data);
 static void XS_PIdle(XS_PWatch* w, uint64 now);
 
 /* Post the lane, never a transaction pointer. A waiting client can disappear
@@ -95,12 +96,36 @@ static void XS_PJoinReady(XS_PLane* l)
 	xrtSpinUnlock(&q->readyLock);
 }
 
+/* The posted task holds only the generation and the requesting lane.
+ * The owner rechecks the shortage on its worker before touching any link. */
+static void XS_PRequestReclaim(XS_PLane* l)
+{
+	XS_PGroup* g=l->group;
+	XS_PPool* pools=g->config->pools;
+	if ( !pools || !xrtAtomic64Load(&g_XS_StreamShortage,XMEMORY_RELAXED) ) return;
+	xnetengine* engine=g->gen->pServer->Engine;
+	uint32 n=xrtNetEngineWorkerCount(engine);
+	for ( uint32 step=1;step<n;++step ) {
+		uint32 i=(l->index+step)%n;
+		XS_PPool* pool=&pools[i];
+		if ( !xrtAtomic32Load(&pool->idleGroups,XMEMORY_RELAXED) ) continue;
+		if ( !xrtNetPostPending(&pool->reclaim) && XS_GenerationRetain(g->gen) &&
+		     !xrtNetPost(xrtNetEngineWorker(engine,i),&pool->reclaim,XS_PReclaim,l) )
+			XS_GenerationRelease(g->gen);
+		break;
+	}
+}
+
 /* On new demand, nudge one idle owner in this generation.
  * Only its own worker can inspect the list and decide whether to evict. */
 static void XS_PRequestIdle(XS_PLane* l)
 {
 	XS_PGroup* g=l->group;
-	if ( !g->maxIdle || xrtAtomic32Load(&g->quota->open,XMEMORY_ACQUIRE)<g->maxOpen ) return;
+	if ( xrtAtomic32Load(&g->quota->open,XMEMORY_ACQUIRE)<g->maxOpen ) {
+		XS_PRequestReclaim(l);
+		return;
+	}
+	if ( !g->maxIdle ) return;
 	/* A no-queue pool never caches its last slot. Avoid rescanning all
 	 * workers for each rejection while another request is outstanding. */
 	if ( !g->maxWait && (g->maxOpen==1 || xrtAtomic32Load(&g->quota->trimRequested,XMEMORY_ACQUIRE)) ) return;
@@ -210,14 +235,27 @@ static void XS_PLinkRelease(XS_PLink* p)
 	xrtFree(p);
 }
 
+/* The owner is the sole writer. Publish changes to the aggregate hint
+ * only when the group gains its first or loses its last idle link. */
+static void XS_PSetCached(XS_PLane* l, uint32 before, uint32 after)
+{
+	xrtAtomic32Store(&l->cached,after,XMEMORY_RELAXED);
+	XS_PPool* pools=l->group->config->pools;
+	if ( pools && (!before || !after) ) {
+		xatomic32* idle=&pools[l->index].idleGroups;
+		uint32 count=xrtAtomic32Load(idle,XMEMORY_RELAXED);
+		xrtAtomic32Store(idle,after ? count+1 : count-1,XMEMORY_RELAXED);
+	}
+}
+
 static void XS_PUncache(XS_PLink* p)
 {
 	if ( !p->prev ) return;
 	*p->prev=p->next;
 	if ( p->next ) p->next->prev=p->prev;
 	p->prev=NULL;
-	XS_PLane* l=p->watch.lane;
-	xrtAtomic32Store(&l->cached,xrtAtomic32Load(&l->cached,XMEMORY_RELAXED)-1,XMEMORY_RELAXED);
+	uint32 cached=xrtAtomic32Load(&p->watch.lane->cached,XMEMORY_RELAXED);
+	XS_PSetCached(p->watch.lane,cached,cached-1);
 	XS_PUnwatch(&p->watch);
 }
 
@@ -280,7 +318,7 @@ static void XS_PReturn(XS_PTx* t, bool reuse)
 			p->next=l->idle;
 			if ( l->idle ) l->idle->prev=&p->next;
 			l->idle=p;
-			xrtAtomic32Store(&l->cached,cached+1,XMEMORY_RELAXED);
+			XS_PSetCached(l,cached,cached+1);
 			XS_PWake(l);
 			if ( p->paused && p->wire.tcp ) {
 				p->paused=false;
@@ -321,7 +359,7 @@ static void XS_PClosed(XS_PLink* p)
 	XS_PRelease(p->group,p->trimClaimed);
 	if ( p->handoff ) xrtAtomic32FetchSub(&p->group->quota->handingOff,1,XMEMORY_RELEASE);
 	XS_PWakeAvailable(p->watch.lane);
-	if ( p->wakeOnClose ) XS_PWake(p->wakeOnClose);
+	if ( p->wakeOnClose && XS_GenerationRetain(p->group->gen) ) XS_PPostWake(p->wakeOnClose);
 	if ( p->tx ) XS_PDrive(p->tx);
 	XS_PLinkRelease(p);
 }
@@ -388,16 +426,14 @@ static bool XS_PDial(XS_PLink* p, XS_PLane* l)
 	return p->wire.tcp!=NULL;
 }
 
-/* A different group on this worker may own the last process credit.
- * Reclaim only idle links, skipping groups with a local FIFO. No worker
- * crossing or scan of individual pools is needed (at most 128 groups). */
-static XS_PLink* XS_PBorrowIdle(XS_PTx* t)
+/* Inspect only the executing worker's lists. The recipient may belong
+ * to a different worker in the same generation. Never read its FIFO. */
+static XS_PLink* XS_PBorrowIdle(XS_PLane* lane, uint32 worker)
 {
-	XS_PLane* lane=t->watch.lane;
-	XS_PConfig* cfg=&t->client->pRuntime->proxy;
+	XS_PConfig* cfg=lane->group->config;
 	if ( !xrtAtomic64Load(&g_XS_StreamShortage,XMEMORY_RELAXED) ) return NULL;
 	for ( unsigned i=0;i<cfg->count;++i ) {
-		XS_PLane* other=&cfg->groups[i].lanes[lane->index];
+		XS_PLane* other=&cfg->groups[i].lanes[worker];
 		XS_PLink* p=other->idle;
 		if ( !p || other->waitHead || other==lane ) continue;
 		if ( !XS_StreamCoverShortage(XS_PBufferCost(p->group)) ) return NULL;
@@ -418,6 +454,14 @@ static bool XS_PEvict(XS_PLink* p)
 	bool closed=p->closed;
 	XS_PLinkRelease(p);
 	return closed;
+}
+
+static void XS_PReclaim(xnetworker* worker, ptr data)
+{
+	XS_PLane* lane=data;
+	XS_PLink* p=XS_PBorrowIdle(lane,xrtNetWorkerIndex(worker));
+	if ( p ) XS_PEvict(p);
+	XS_GenerationRelease(lane->group->gen);
 }
 
 static int XS_PAcquire(XS_PTx* t, uint64 now)
@@ -457,7 +501,10 @@ static int XS_PAcquire(XS_PTx* t, uint64 now)
 		if ( admission!=XS_P_GRANTED ) {
 			/* Prefer the expired match, then another idle link in this group. */
 			XS_PLink* stale=p ? p : l->idle;
-			if ( !stale && admission==XS_P_PROCESS_FULL ) stale=XS_PBorrowIdle(t);
+			if ( admission==XS_P_PROCESS_FULL ) {
+				if ( stale ) stale->trimClaimed=XS_StreamCoverShortage(XS_PBufferCost(g));
+				else stale=XS_PBorrowIdle(l,l->index);
+			}
 			if ( !stale && admission==XS_P_GROUP_FULL && !g->maxWait ) XS_PRequestIdle(l);
 			if ( !stale || !XS_PEvict(stale) || XS_PReserve(g)!=XS_P_GRANTED )
 				return XS_PWait(t,XS_P_WAIT_SLOT,now);
