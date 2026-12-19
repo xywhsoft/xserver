@@ -16,7 +16,7 @@ typedef struct XS_PLink {
 	xnetaddr address;
 	XS_PTx* tx;
 	uint64 expires, turnEnd;
-	unsigned site, refs, trim, served;
+	unsigned site, refs, served;
 	bool connected, eof, closed, paused, trimClaimed, handoff;
 } XS_PLink;
 
@@ -95,17 +95,21 @@ static void XS_PJoinReady(XS_PLane* l)
 	xrtSpinUnlock(&q->readyLock);
 }
 
-/* On the first queued request, nudge one idle owner in this generation.
+/* On new demand, nudge one idle owner in this generation.
  * Only its own worker can inspect the list and decide whether to evict. */
 static void XS_PRequestIdle(XS_PLane* l)
 {
 	XS_PGroup* g=l->group;
-	if ( xrtAtomic32Load(&g->quota->open,XMEMORY_ACQUIRE)<g->maxOpen ) return;
+	if ( !g->maxIdle || xrtAtomic32Load(&g->quota->open,XMEMORY_ACQUIRE)<g->maxOpen ) return;
+	/* A no-queue pool never caches its last slot. Avoid rescanning all
+	 * workers for each rejection while another request is outstanding. */
+	if ( !g->maxWait && (g->maxOpen==1 || xrtAtomic32Load(&g->quota->trimRequested,XMEMORY_ACQUIRE)) ) return;
 	uint32 n=xrtNetEngineWorkerCount(g->gen->pServer->Engine);
 	for ( uint32 step=1;step<n;++step ) {
 		XS_PLane* owner=&g->lanes[(l->index+step)%n];
 		if ( !xrtAtomic32Load(&owner->cached,XMEMORY_RELAXED) ) continue;
-		XS_PJoinReady(l);
+		if ( g->maxWait ) XS_PJoinReady(l);
+		else xrtAtomic32Store(&g->quota->trimRequested,1,XMEMORY_RELEASE);
 		if ( XS_GenerationRetain(g->gen) ) XS_PPostWake(owner);
 		break;
 	}
@@ -225,6 +229,9 @@ static bool XS_PYieldSlot(XS_PLink* p)
 	XS_PQuota* q=p->group->quota;
 	uint32 self=p->watch.lane->registered ? 1u : 0u;
 	uint32 ready=xrtAtomic32Load(&q->readyCount,XMEMORY_ACQUIRE);
+	/* With no FIFO, coalesce rejections into one outstanding request
+	 * for capacity. Any closed link can satisfy it. */
+	if ( !p->group->maxWait && xrtAtomic32Load(&q->trimRequested,XMEMORY_ACQUIRE) ) ++ready;
 	if ( ready<=self ) return false;
 	uint32 closing=xrtAtomic32Load(&q->handingOff,XMEMORY_ACQUIRE);
 	while ( closing<ready-self && xrtAtomic32Load(&q->open,XMEMORY_ACQUIRE)>=p->group->maxOpen ) {
@@ -242,7 +249,6 @@ static void XS_PIdle(XS_PWatch* w, uint64 now)
 	if ( xrtAtomic64Load(&g_XS_StreamShortage,XMEMORY_RELAXED) )
 		p->trimClaimed=XS_StreamCoverShortage(XS_PBufferCost(p->group));
 	if ( p->trimClaimed || now>=p->expires || XS_GenerationIsRetired(p->group->gen) ||
-	     p->trim!=xrtAtomic32Load(&p->group->quota->trim,XMEMORY_RELAXED) ||
 	     (!w->lane->waitHead && XS_PYieldSlot(p)) ) {
 		XS_PUncache(p);
 		XS_PAbort(p->wire);
@@ -259,7 +265,6 @@ static void XS_PReturn(XS_PTx* t, bool reuse)
 	p->tx=NULL;
 	if ( !p->closed ) {
 		/* With no queue, an incompatible idle link must not own the last slot. */
-		p->trim=xrtAtomic32Load(&g->quota->trim,XMEMORY_RELAXED);
 		uint64 now=XS_IdleNow();
 		if ( !g->maxWait && xrtAtomic32Load(&g->quota->open,XMEMORY_ACQUIRE)>=g->maxOpen ) reuse=false;
 		/* A live stream belongs to one worker. Under contention bound its
@@ -312,6 +317,7 @@ static void XS_PClosed(XS_PLink* p)
 	p->closed=true;
 	XS_PUncache(p);
 	--p->watch.lane->opened;
+	if ( !p->group->maxWait ) xrtAtomic32Store(&p->group->quota->trimRequested,0,XMEMORY_RELEASE);
 	XS_PRelease(p->group,p->trimClaimed);
 	if ( p->handoff ) xrtAtomic32FetchSub(&p->group->quota->handingOff,1,XMEMORY_RELEASE);
 	XS_PWakeAvailable(p->watch.lane);
@@ -449,10 +455,10 @@ static int XS_PAcquire(XS_PTx* t, uint64 now)
 	else {
 		XS_PAdmission admission=XS_PReserve(g);
 		if ( admission!=XS_P_GRANTED ) {
-			if ( !g->maxWait ) xrtAtomic32FetchAdd(&g->quota->trim,1,XMEMORY_RELAXED);
 			/* Prefer the expired match, then another idle link in this group. */
 			XS_PLink* stale=p ? p : l->idle;
 			if ( !stale && admission==XS_P_PROCESS_FULL ) stale=XS_PBorrowIdle(t);
+			if ( !stale && admission==XS_P_GROUP_FULL && !g->maxWait ) XS_PRequestIdle(l);
 			if ( !stale || !XS_PEvict(stale) || XS_PReserve(g)!=XS_P_GRANTED )
 				return XS_PWait(t,XS_P_WAIT_SLOT,now);
 		}

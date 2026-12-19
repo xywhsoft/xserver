@@ -433,8 +433,14 @@ class Proxy(unittest.TestCase):
             self.assertEqual(self.get('/ok')[0].status, 200)
 
     def test_queue_idle_retention(self):
+        self.exercise_idle_retention(queued=True)
+
+    def test_no_queue_idle_retention(self):
+        self.exercise_idle_retention(queued=False)
+
+    def exercise_idle_retention(self, queued):
         # Populate one worker's pool with one idle link per site. A single
-        # waiter on the other worker needs exactly one of those credits.
+        # request on the other worker needs exactly one of those credits.
         closed = []
         closed_one = threading.Event()
 
@@ -449,17 +455,30 @@ class Proxy(unittest.TestCase):
         self.back.RequestHandlerClass = RecordingBackend
         self.cfg['engine'].update(workers=2)
         self.group.update(max_connections=6, max_idle_per_worker=6, queue_timeout=1500)
-        hosts = [f'cached{i}.test' for i in range(6)]
+        if not queued:
+            self.group.update(max_waiting=0)
+        hosts = [f'cached{i}.test' for i in range(6 if queued else 5)]
         for i, host in enumerate(hosts):
             self.s['hosts'].append({'name': f'cached{i}', 'host': host, 'proxy_routes': [dict(self.full)]})
         with self.running():
             first = self.client()
             peers = {json.loads(self.get('/warm', first, host)[1])[1] for host in hosts}
-            self.assertEqual(len(peers), 6)
-            self.assertEqual(self.get('/other')[0].status, 200)
+            self.assertEqual(len(peers), len(hosts))
+            if not queued:
+                # Hold the last slot open. A full no-queue pool never caches it.
+                first.request('GET', '/wait', headers={'Host': 'api.test'})
+                self.assertTrue(self.back.entered.wait(1))
+            other = self.client()
+            self.assertEqual(self.get('/other', other)[0].status, 200 if queued else 503)
             self.assertTrue(closed_one.wait(1))
             time.sleep(.1)
             self.assertEqual(len(peers.intersection(closed)), 1, closed)
+            if not queued:
+                self.assertEqual(self.get('/retry', other)[0].status, 200)
+                self.back.release.set()
+                response = first.getresponse()
+                self.assertEqual(response.status, 200)
+                response.read()
 
     def test_worker_idle_handoff(self):
         # Alternate the only slot between workers. Use the median server-side
