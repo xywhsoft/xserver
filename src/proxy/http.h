@@ -562,6 +562,14 @@ static bool XS_PWriteStalled(XS_PWire dest,size_t* previous,uint64* last,uint64 
 	return pending && now>=*last && now-*last>=limit;
 }
 
+/* Informational responses and partial headers are not the final head.
+ * An early rejection during upload has no response deadline yet. */
+static bool XS_PHeaderExpired(const XS_PTx* t, uint64 now)
+{
+	return t->sent && !t->received && now>=t->lastUpload &&
+		now-t->lastUpload>=t->watch.lane->group->headerMs;
+}
+
 static void XS_PTick(XS_PWatch* w, uint64 now)
 {
 	XS_PTx* t=(XS_PTx*)w;
@@ -586,7 +594,7 @@ static void XS_PTick(XS_PWatch* w, uint64 now)
 		} else if ( t->tunnel && XS_PWriteStalled(t->link->wire,&t->queuedUp,&t->lastUpload,now,g->writeMs) )
 			t->error=504;
 		else if ( !t->sent && !t->received && now-t->lastUpload>=g->writeMs ) t->error=504;
-		else if ( t->sent && !t->received && now-t->lastUpload>=g->headerMs ) t->error=504;
+		else if ( XS_PHeaderExpired(t,now) ) t->error=504;
 		else if ( t->received && !t->link->paused && now-t->lastRead>=g->readMs ) t->error=504;
 		else return;
 	}
@@ -627,7 +635,9 @@ static int XS_PReadHead(XS_PTx* t)
 	const xnetbuf* b=XS_PInput(p->wire);
 	size_t n=xrtNetBufSize(b);
 	if ( !n ) return p->eof ? -1 : 0;
-	if ( !t->first ) t->first=XS_IdleNow();
+	uint64 now=XS_IdleNow();
+	if ( XS_PHeaderExpired(t,now) ) return 504;
+	if ( !t->first ) t->first=now;
 	unsigned char bytes[XS_PROXY_HEAD];
 	if ( n>sizeof(bytes) ) n=sizeof(bytes);
 	cbytes view=XS_PSnapshot(b,bytes,n,false);
@@ -788,7 +798,7 @@ static int XS_PStep(XS_PTx* t)
 	if ( !t->received ) rc=XS_PReadHead(t);
 	else rc=XS_PBody(p->wire,&t->reader,t->plan,&t->response,p->eof,&t->responseDone);
 	if ( rc<0 ) return 502;
-	if ( rc>0 ) t->lastRead=XS_IdleNow();
+	if ( rc==1 ) t->lastRead=XS_IdleNow();
 	return rc;
 }
 

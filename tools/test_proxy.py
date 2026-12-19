@@ -605,6 +605,28 @@ class Proxy(unittest.TestCase):
                 self.assertEqual(self.get('/empty')[0].status, 504)
         self.assertFalse(delivered.is_set())
 
+    def test_final_header_deadline(self):
+        # Neither informational responses nor a partial final header
+        # can extend the deadline for the complete final header.
+        class LateHeader(Backend):
+            disable_nagle_algorithm = True
+
+            def do_GET(self):
+                head = b'HTTP/1.1 204 No Content\r\n'
+                if self.path == '/partial':
+                    self.wfile.write(b'HTTP/1.1 103 Early Hints\r\n\r\n' + head)
+                    head = b''
+                time.sleep(.012)
+                self.wfile.write(head + b'\r\n')
+
+        self.back.RequestHandlerClass = LateHeader
+        self.group.update(response_header_timeout=5)
+        with self.running():
+            for path in ('/late', '/partial'):
+                with self.subTest(path=path):
+                    for _ in range(4):
+                        self.assertEqual(self.get(path)[0].status, 504)
+
     def test_timeouts(self):
         self.group.update(max_connections=1, max_waiting=1, queue_timeout=100,
                           response_header_timeout=650)
