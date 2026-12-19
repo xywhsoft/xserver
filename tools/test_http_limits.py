@@ -49,9 +49,9 @@ def file_pipeline(sock, paced=False):
             size = int(headers["Content-Length"])
             if not i:
                 assert size == 8 << 20
-                # IOCP completes a whole 512 KiB TransmitFile operation at
-                # once. On a small window the reader can make steady progress
-                # for several send deadlines before that completion arrives.
+                # A queued IOCP write (including Windows Server's 512 KiB
+                # TransmitFile) may take several deadlines to finish even
+                # when the client is making steady progress.
                 block = (32 if paced else 128) << 10
                 for part in range(size // block):
                     assert reader.read(block) == b"f" * block
@@ -260,6 +260,9 @@ def head_limits_and_retirement(exe, packed):
         secure = free_port()
         while secure == site.port:
             secure = free_port()
+        small = bytes(range(251)) * 791
+        (site.site/"web/other.bin").write_bytes(small)
+        (site.site/"web/large.bin").write_bytes(b"f" * (8 << 20))
         site.service.update(tls=True, ip_tls="127.0.0.1", port_tls=secure,
                             idle_timeout=0, retire_timeout=200, header_timeout=900, body_timeout=900,
                             header_limit=512)
@@ -269,6 +272,17 @@ def head_limits_and_retirement(exe, packed):
             site.wait("[xs] running")
             for target, tls in ((site.port, False), (secure, True)):
                 head_boundary(target, tls, site.service["header_limit"])
+            # No send or idle deadline can evict the stalled readers. Their
+            # downloads must not hold up an unrelated static response.
+            with connect(site.port, slow=True) as a, connect(site.port, slow=True) as b:
+                for sock in (a, b):
+                    sock.sendall(b"GET /large.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    assert sock.recv(1) == b"H"
+                time.sleep(.15)
+                with admitted_http(site.port) as client:
+                    client.request("GET", "/other.bin")
+                    reply = client.getresponse()
+                    assert reply.status == 200 and reply.read() == small
             with connect(secure, True) as head, connect(secure, True) as body:
                 start = time.monotonic()
                 for sock, prefix in ((head, REQUEST[:-2]), (body, fixed(LIMIT) + b"x")):
@@ -364,7 +378,7 @@ def main():
     args = parser.parse_args()
     for packed in (False, True):
         head_limits_and_retirement(args.exe.resolve(), packed)
-    print("PASS HTTP/TLS head limits and retiring TLS header and body deadlines")
+    print("PASS HTTP/TLS head limits, concurrent file downloads and retiring TLS deadlines")
     for packed in (False, True):
         file_idle(args.exe.resolve(), packed)
     print("PASS HTTP/TLS idle during paced disk and VFS downloads and after drain")

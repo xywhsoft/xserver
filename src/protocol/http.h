@@ -17,6 +17,7 @@
 #include <string.h>
 #ifdef _WIN32
 #include <mstcpip.h>
+#include <versionhelpers.h>
 #endif
 
 #include "../sdk/xsbase.h"
@@ -35,7 +36,7 @@
 #define XS_HTTP_MAX_TRAILERS	8
 #define XS_HTTP_MAX_EXTRA_FIELDS	8
 #define XS_HTTP_SENDFILE_CHUNK		(512 * 1024)
-#define XS_HTTP_TLS_FILE_CHUNK		(64 * 1024)
+#define XS_HTTP_FILE_BUFFER		(64 * 1024)
 #define XS_HTTP_HEAD_RETAIN_LIMIT	(8 * 1024)
 
 typedef struct XS_HttpRuntime {
@@ -55,6 +56,9 @@ typedef struct XS_HttpRuntime {
 	/* static.headers 装配期预渲染缓存（每 host 一条；请求路径零字符串处理） */
 	struct XS_HttpHostHdrs**	arrHdrCache;	/* 指针数组（每 host 一条） */
 	uint32			iHdrCacheCount;
+#ifdef _WIN32
+	bool			bBufferedFile;
+#endif
 } XS_HttpRuntime;
 
 /* host 的自定义响应头缓存：blob 内 "name\0value\0" 依次排布，字段为借用视图 */
@@ -380,6 +384,21 @@ static void XS_HttpVfsRelease(ptr pContext, cbytes pData, size_t iSize)
 	(void)pContext; (void)pData; (void)iSize;
 }
 
+#ifdef _WIN32
+/* Windows 客户端全机只有两个并行 TransmitFile。按绝对偏移读取一个有界块，
+ * 受理成功后由发送队列释放。若需重试，原偏移仍指向同一段文件。 */
+static xnetresult XS_HttpSendFileBlock(XS_HttpRecord* r, size_t size)
+{
+	unsigned char* data = xrtMalloc(size);
+	if ( !data ) return XNET_RESULT_ERROR;
+	xnetresult result = XNET_RESULT_ERROR;
+	if ( xrtReadAtFull(r->hSendFile, r->iSendOffset, data, size, NULL) )
+		result = xrtNetStreamSendTake(r->tReg.pTcp, data, size);
+	if ( result != XNET_RESULT_OK ) xrtFree(data);
+	return result;
+}
+#endif
+
 /* 返回 1=文件与传输队列均已排空，0=等待可写事件，-1=终态失败。
  * 发送 API 可在本调用内同步触发 LowWater/Drain/Writable，bSendPumping
  * 把这种重入合并为一次后续泵送，避免重复收尾。 */
@@ -411,6 +430,15 @@ static int XS_HttpPumpFileData(XS_HttpRecord* pRec)
 					eSend = xrtNetStreamSendRef(pRec->tReg.pTcp,
 						pRec->pSendMem + pRec->iSendOffset, (size_t)iChunk, XS_HttpVfsRelease, NULL);
 				}
+#ifdef _WIN32
+				else if ( pRec->pRuntime->bBufferedFile ) {
+					/* 跟随 Drain 续发，单条连接最多排队一个文件块。 */
+					size_t pending = xrtNetStreamPending(pRec->tReg.pTcp);
+					if ( pending >= XS_HTTP_FILE_BUFFER ) break;
+					if ( iChunk > XS_HTTP_FILE_BUFFER - pending ) iChunk = XS_HTTP_FILE_BUFFER - pending;
+					eSend = XS_HttpSendFileBlock(pRec, (size_t)iChunk);
+				}
+#endif
 				else {
 					eSend = xrtNetStreamSendFile(pRec->tReg.pTcp, pRec->hSendFile,
 						pRec->iSendOffset, (size_t)iChunk);
@@ -430,14 +458,14 @@ static int XS_HttpPumpFileData(XS_HttpRecord* pRec)
 				size_t iWritten = 0;
 
 				if ( pRec->iSendDataOffset == pRec->iSendDataSize ) {
-					size_t iChunk = pRec->iSendRemaining > XS_HTTP_TLS_FILE_CHUNK ?
-						XS_HTTP_TLS_FILE_CHUNK : (size_t)pRec->iSendRemaining;
+					size_t iChunk = pRec->iSendRemaining > XS_HTTP_FILE_BUFFER ?
+						XS_HTTP_FILE_BUFFER : (size_t)pRec->iSendRemaining;
 					size_t iRead = 0;
 
 					if ( pRec->pSendMem ) {
 						iRead = iChunk;
 					} else {
-						if ( !pRec->pSendData ) pRec->pSendData = xrtMalloc(XS_HTTP_TLS_FILE_CHUNK);
+						if ( !pRec->pSendData ) pRec->pSendData = xrtMalloc(XS_HTTP_FILE_BUFFER);
 						if ( !pRec->pSendData ||
 						     !xrtRead(pRec->hSendFile, pRec->pSendData, iChunk, &iRead) || !iRead ) {
 							iResult = -1;
@@ -1838,6 +1866,9 @@ static bool XS_HttpStartEx(
 		return false;
 	}
 
+#ifdef _WIN32
+	pRuntime->bBufferedFile = !IsWindowsServer();
+#endif
 	/* 限额旋钮：header_limit / path_limit / body_limit / idle_timeout */
 	xrtNetListenConfigInit(&tNetDef);
 	pRuntime->iReceiveLimit = pServer->RecvLimit > 0 ?
