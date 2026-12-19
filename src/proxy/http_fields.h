@@ -121,23 +121,27 @@ static bool XS_PRequestHead(XS_HttpRecord* r, xstrbuf* b)
 	if ( !xrtNetStreamRemote(XS_HttpTransport(&r->tReg),&remote) ) return false;
 	size_t skip=r->route->strip?r->route->path.Size:0;
 	xstrview target=xrtStrViewN(h->Target.Data+skip,h->Target.Size-skip);
-	if ( !xrtStrBufAppend(b,h->Method) || !XS_PADD(b," ") ||
+	/* Allow for the forwarding fields without preallocating a large
+	 * incoming header that might be mostly stripped. */
+	if ( !xrtStrBufReserve(b,(h->Bytes>1024 ? 1024 : h->Bytes)+64) ||
+	     !xrtStrBufAppend(b,h->Method) || !XS_PADD(b," ") ||
 	     ((!target.Size || target.Data[0]!='/') && !XS_PADD(b,"/")) || !xrtStrBufAppend(b,target) ||
 	     !XS_PADD(b," HTTP/1.1\r\n") || !XS_PFields(b,h,r->route,NULL) ||
 	     !XS_PFraming(b,h,r->tPlan) ) return false;
 	if ( XS_PField(h,"Upgrade") && !XS_PADD(b,"Connection: Upgrade\r\nUpgrade: websocket\r\n") )
 		return false;
-	str ip=xrtNetAddrString(&remote);
-	bool ok=ip && xrtStrBufAppendFormat(b,"X-Forwarded-For: %s\r\nX-Forwarded-Proto: %s\r\n\r\n",
-		ip,r->tReg.pTls?"https":"http");
-	xrtFree(ip);
-	return ok;
+	char ip[64];
+	size_t n=xrtNetAddrText(&remote,ip,sizeof(ip));
+	return n<sizeof(ip) && XS_PADD(b,"X-Forwarded-For: ") && xrtStrBufAppend(b,xrtStrViewN(ip,n)) &&
+		XS_PADD(b,"\r\nX-Forwarded-Proto: ") &&
+		(r->tReg.pTls ? XS_PADD(b,"https\r\n\r\n") : XS_PADD(b,"http\r\n\r\n"));
 }
 
 static bool XS_PResponseHead(xstrbuf* b, xhttp1head* h, xhttp1bodyplan plan, bool close,
 	XS_PRoute* route,XS_PBackend* peer)
 {
-	return xrtStrBufAppendFormat(b,"HTTP/1.1 %u ",(unsigned)h->Status) &&
+	return xrtStrBufReserve(b,h->Bytes>1024 ? 1024 : h->Bytes) &&
+		xrtStrBufAppendFormat(b,"HTTP/1.1 %u ",(unsigned)h->Status) &&
 		xrtStrBufAppend(b,h->Reason) && XS_PADD(b,"\r\n") && XS_PFields(b,h,route,peer) &&
 		(h->Status!=101 || XS_PADD(b,"Connection: Upgrade\r\nUpgrade: websocket\r\n")) &&
 		XS_PFraming(b,h,plan) && (!close || XS_PADD(b,"Connection: close\r\n")) && XS_PADD(b,"\r\n");
@@ -166,6 +170,16 @@ static bool XS_PUpgrade(xhttp1head* request,xhttp1head* response)
 	return valid;
 }
 
+/* A contiguous read-only view is valid until consume/read-more. Rebuild
+ * the outgoing bytes in owned storage before calling either transport. */
+static cbytes XS_PSnapshot(const xnetbuf* input, unsigned char* scratch, size_t n, bool writable)
+{
+	xnetspan span;
+	if ( !n ) return scratch;
+	if ( !writable && xrtNetBufFront(input,&span) && span.Size>=n ) return span.Data;
+	return xrtNetBufPeek(input,0,scratch,n)==n ? scratch : NULL;
+}
+
 /* Decode only the current bounded snapshot. Compact consecutive payloads
  * in place before reframing, without waiting for another read or consuming
  * any part of a pipelined message. Extensions and trailers stay local. */
@@ -176,13 +190,15 @@ static int XS_PBody(XS_PWire src, xhttp1body* body, xhttp1bodyplan plan,
 	const xnetbuf* input=XS_PInput(src);
 	size_t avail=xrtNetBufSize(input), n=avail;
 	if ( n>sizeof(bytes) ) n=sizeof(bytes);
-	if ( n && xrtNetBufPeek(input,0,bytes,n)!=n ) return -1;
+	if ( plan.Mode==XHTTP1_BODY_FIXED && n>body->Remaining ) n=(size_t)body->Remaining;
+	cbytes view=XS_PSnapshot(input,bytes,n,plan.Mode==XHTTP1_BODY_CHUNKED);
+	if ( !view ) return -1;
 	size_t consumed=0, payload=0;
 	do {
 		xbytesview data;
 		size_t used=0;
 		xhttp1errorinfo err;
-		xhttp1bodystatus status=xrtHttp1BodyRead(body,(xbytesview){bytes+consumed,n-consumed},
+		xhttp1bodystatus status=xrtHttp1BodyRead(body,(xbytesview){view+consumed,n-consumed},
 			eof && n==avail,&used,&data,&err);
 		if ( status==XHTTP1_BODY_ERROR || used>n-consumed )
 			return status==XHTTP1_BODY_ERROR && err.Code==XHTTP1_ERROR_BODY_TOO_LARGE ? -2 : -1;
@@ -202,7 +218,10 @@ static int XS_PBody(XS_PWire src, xhttp1body* body, xhttp1bodyplan plan,
 		}
 		if ( status==XHTTP1_BODY_DATA && data.Size ) {
 			if ( data.Size>consumed-payload ) return -1;
-			if ( data.Data!=bytes+payload ) memmove(bytes+payload,data.Data,data.Size);
+			if ( data.Data!=view+payload ) {
+				if ( view!=bytes ) return -1;
+				memmove(bytes+payload,data.Data,data.Size);
+			}
 			payload+=data.Size;
 		}
 		*done=status==XHTTP1_BODY_DONE || xrtHttp1BodyDone(body);
@@ -212,7 +231,7 @@ static int XS_PBody(XS_PWire src, xhttp1body* body, xhttp1bodyplan plan,
 	xstrbuf* b=&out->bytes;
 	if ( payload ) {
 		if ( chunk && !xrtStrBufAppendFormat(b,"%x\r\n",(unsigned)payload) ) return -1;
-		if ( !xrtStrBufAppend(b,xrtStrViewN((const char*)bytes,payload)) ||
+		if ( !xrtStrBufAppend(b,xrtStrViewN((const char*)view,payload)) ||
 		     (chunk && !XS_PADD(b,"\r\n")) ) return -1;
 	}
 	if ( *done && chunk && !XS_PADD(b,"0\r\n\r\n") ) return -1;

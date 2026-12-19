@@ -264,6 +264,41 @@ class Proxy(unittest.TestCase):
             self.assertEqual(self.get('/apix', c, 'www.test')[0].status, 404)
             self.assertEqual(self.get('/api/%2e%2e', c, 'www.test')[0].status, 400)
 
+    def test_forwarded_ipv6(self):
+        try:
+            with socket.socket(socket.AF_INET6) as listener:
+                listener.bind(('::1', 0))
+                port6 = listener.getsockname()[1]
+        except OSError as exc:
+            self.skipTest(f'IPv6 loopback unavailable: {exc}')
+        self.s.update(ip='::1', port=port6)
+        with self.running(), contextlib.closing(http.client.HTTPConnection('::1', port6, timeout=4)) as client:
+            for size in (8, 2048):
+                response, body = self.get('/hello', client, **{
+                    'X-Forwarded-For': 'discard', 'X-Padding': 'x' * size})
+                self.assertEqual(response.status, 200)
+                headers = json.loads(body)[2]
+                self.assertEqual(headers['X-Forwarded-For'], '::1')
+                self.assertEqual(headers['X-Forwarded-Proto'], 'http')
+                self.assertEqual(headers['X-Padding'], 'x' * size)
+
+    def test_fixed_body_pipeline(self):
+        # The decoded body stops before the next request, even in a shared span.
+        self.route.update(stream_request=True)
+        with self.running():
+            for path, host in [(b'/post', b'api.test'), (b'/api/post', b'www.test')]:
+                with connect(self.front) as s, s.makefile('rb') as r:
+                    for n in (33, 16384, 32800):
+                        payload = (bytes(range(256)) * 129)[:n]
+                        s.sendall(b'POST ' + path + b' HTTP/1.1\r\nHost: ' + host +
+                                  b'\r\nContent-Length: %d\r\n\r\n' % n + payload +
+                                  b'GET /empty HTTP/1.1\r\nHost: api.test\r\n\r\n')
+                        self.assertIn(b'200 OK', r.readline())
+                        self.assertEqual(http.client.parse_headers(r)['Content-Length'], str(n))
+                        self.assertEqual(r.read(n), payload)
+                        self.assertIn(b'204 No Content', r.readline())
+                        http.client.parse_headers(r)
+
     def test_bodies(self):
         with self.running():
             c = self.client()

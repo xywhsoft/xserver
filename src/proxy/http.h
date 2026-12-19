@@ -486,7 +486,8 @@ static int XS_PReadHead(XS_PTx* t)
 	if ( !t->first ) t->first=XS_IdleNow();
 	unsigned char bytes[XS_PROXY_HEAD];
 	if ( n>sizeof(bytes) ) n=sizeof(bytes);
-	if ( xrtNetBufPeek(b,0,bytes,n)!=n ) return -1;
+	cbytes view=XS_PSnapshot(b,bytes,n,false);
+	if ( !view ) return -1;
 	xhttp1head h;
 	xhttpfield fields[96];
 	xhttp1limits limits;
@@ -494,7 +495,7 @@ static int XS_PReadHead(XS_PTx* t)
 	xrtHttp1LimitsInit(&limits);
 	limits.MaxHead=sizeof(bytes);
 	xrtHttp1HeadInit(&h,fields,96);
-	xhttp1status rc=xrtHttp1ResponseParse((xbytesview){bytes,n},&h,&limits,&err);
+	xhttp1status rc=xrtHttp1ResponseParse((xbytesview){view,n},&h,&limits,&err);
 	if ( rc==XHTTP1_MORE ) return n==sizeof(bytes) || p->eof || !XS_PReadMore(p->wire) ? -1 : 0;
 	if ( rc==XHTTP1_READY ) t->status=h.Status;
 	if ( rc==XHTTP1_READY && h.Status==101 ) {
