@@ -324,6 +324,20 @@ class Proxy(unittest.TestCase):
                         peer = json.loads(data)[1]
                         self.assertEqual(json.loads(self.get('/api/again', c, host)[1])[1], peer)
 
+    def test_local_idle_handoff(self):
+        # This worker holds the only upstream slot in a different group.
+        # A queue deadline shorter than the 25 ms sweep must still be usable.
+        self.cfg['engine'].update(workers=1, stream_limit=2)
+        self.group.update(queue_timeout=20)
+        self.s['upstreams']['second'] = dict(self.group)
+        self.route['upstream'] = 'second'
+        with self.running():
+            c = self.client()
+            for host in ('api.test', 'www.test') * 4:
+                response, data = self.get('/api/other', c, host)
+                self.assertEqual(response.status, 200, host)
+                self.assertEqual(json.loads(data)[2]['Host'], host)
+
     def test_active_link_global_budget(self):
         self.cfg['engine'].update(workers=2, stream_limit=3)
         self.s['upstreams']['second'] = dict(self.group, queue_timeout=1200)

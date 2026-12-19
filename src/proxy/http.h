@@ -10,6 +10,7 @@ typedef struct XS_PLink {
 	XS_PWatch watch;
 	struct XS_PLink *next, **prev;
 	XS_PGroup* group;
+	XS_PLane* wakeOnClose; /* same worker and generation, held by this link */
 	XS_PBackend* peer;
 	XS_PWire wire;
 	xnetaddr address;
@@ -274,6 +275,7 @@ static void XS_PClosed(XS_PLink* p)
 	--p->watch.lane->opened;
 	XS_PRelease(p->group,p->trimClaimed);
 	XS_PWakeAvailable(p->watch.lane);
+	if ( p->wakeOnClose ) XS_PWake(p->wakeOnClose);
 	if ( p->tx ) XS_PDrive(p->tx);
 	XS_PLinkRelease(p);
 }
@@ -340,6 +342,38 @@ static bool XS_PDial(XS_PLink* p, XS_PLane* l)
 	return p->wire.tcp!=NULL;
 }
 
+/* A different group on this worker may own the last process credit.
+ * Reclaim only idle links, skipping groups with a local FIFO. No worker
+ * crossing or scan of individual pools is needed (at most 128 groups). */
+static XS_PLink* XS_PBorrowIdle(XS_PTx* t)
+{
+	XS_PLane* lane=t->watch.lane;
+	XS_PConfig* cfg=&t->client->pRuntime->proxy;
+	if ( !xrtAtomic64Load(&g_XS_StreamShortage,XMEMORY_RELAXED) ) return NULL;
+	for ( unsigned i=0;i<cfg->count;++i ) {
+		XS_PLane* other=&cfg->groups[i].lanes[lane->index];
+		XS_PLink* p=other->idle;
+		if ( !p || other->waitHead || other==lane ) continue;
+		if ( !XS_StreamCoverShortage(XS_PBufferCost(p->group)) ) return NULL;
+		p->trimClaimed=true;
+		p->wakeOnClose=lane;
+		return p;
+	}
+	return NULL;
+}
+
+/* Abort may complete inside this call or on a subsequent worker turn.
+ * Retry immediately only if the terminal callback already paid the credit. */
+static bool XS_PEvict(XS_PLink* p)
+{
+	++p->refs;
+	XS_PUncache(p);
+	XS_PAbort(p->wire);
+	bool closed=p->closed;
+	XS_PLinkRelease(p);
+	return closed;
+}
+
 static int XS_PAcquire(XS_PTx* t, uint64 now)
 {
 	XS_PLane* l=t->watch.lane;
@@ -373,18 +407,14 @@ static int XS_PAcquire(XS_PTx* t, uint64 now)
 	 * on checkout, including timeouts shorter than the next timer tick. */
 	if ( p && now<p->expires ) { t->reused=true; XS_PUncache(p); }
 	else {
-		bool reserved=XS_PReserve(g);
-		if ( !reserved ) {
+		XS_PAdmission admission=XS_PReserve(g);
+		if ( admission!=XS_P_GRANTED ) {
 			if ( !g->maxWait ) xrtAtomic32FetchAdd(&g->quota->trim,1,XMEMORY_RELAXED);
-			/* Prefer the expired match over a live link for another site.
-			 * Its close callback may return the credit after this turn. */
-			if ( l->idle ) {
-				XS_PLink* stale=p ? p : l->idle;
-				XS_PUncache(stale);
-				XS_PAbort(stale->wire);
-				reserved=XS_PReserve(g);
-			}
-			if ( !reserved ) return XS_PWait(t,XS_P_WAIT_SLOT,now);
+			/* Prefer the expired match, then another idle link in this group. */
+			XS_PLink* stale=p ? p : l->idle;
+			if ( !stale && admission==XS_P_PROCESS_FULL ) stale=XS_PBorrowIdle(t);
+			if ( !stale || !XS_PEvict(stale) || XS_PReserve(g)!=XS_P_GRANTED )
+				return XS_PWait(t,XS_P_WAIT_SLOT,now);
 		}
 		p=xrtCalloc(1,sizeof(*p));
 		if ( !p || !XS_GenerationRetain(g->gen) ) {

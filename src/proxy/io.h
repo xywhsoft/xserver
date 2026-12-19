@@ -117,12 +117,14 @@ static uint64 XS_PBufferCost(XS_PGroup* g)
 	return g_XS_StreamBuffers.Limit ? XS_PROXY_BUFFER+XS_PWriteLimit(g) : 1;
 }
 
-static bool XS_PReserve(XS_PGroup* g)
+typedef enum { XS_P_GRANTED, XS_P_GROUP_FULL, XS_P_PROCESS_FULL } XS_PAdmission;
+
+static XS_PAdmission XS_PReserve(XS_PGroup* g)
 {
-	if ( !XS_PAdmit(&g->quota->open,g->maxOpen) ) return false;
-	if ( XS_StreamReserve(XS_PBufferCost(g)) ) return true;
+	if ( !XS_PAdmit(&g->quota->open,g->maxOpen) ) return XS_P_GROUP_FULL;
+	if ( XS_StreamReserve(XS_PBufferCost(g)) ) return XS_P_GRANTED;
 	xrtAtomic32FetchSub(&g->quota->open,1,XMEMORY_RELEASE);
-	return false;
+	return XS_P_PROCESS_FULL;
 }
 
 static void XS_PRelease(XS_PGroup* g, bool claimed)

@@ -118,7 +118,7 @@ static const xnetstreamevents g_PRelayEvents={
 static bool XS_PRelayAccept(XS_TcpRuntime* rt,XS_ConnRecord* r)
 {
 	XS_PGroup* g=&rt->proxy;
-	if ( !r->pTcp || !XS_PReserve(g) ) return false;
+	if ( !r->pTcp || XS_PReserve(g)!=XS_P_GRANTED ) return false;
 	XS_PRelay* p=xrtCalloc(1,sizeof(*p));
 	if ( !p || !XS_RegistryAdd(&rt->tRegistry,r) ) goto fail;
 	p->record=r;
