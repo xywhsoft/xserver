@@ -309,6 +309,36 @@ def small_fragments(exe, packed):
                 assert receive_frame(c) == (2, b'x'*n+b'y'*(8192-n))
 
 
+def frame_reservation(exe, packed):
+    # A masked 2 KiB frame can arrive in two 1 KiB data callbacks. Leave
+    # both senders halfway through and try to claim their remaining space.
+    for final in (True, False):
+        with ws_site(exe, packed, process=0, service=4096, message=4096, workers=1) as port:
+            with connect_ws(port) as a, connect_ws(port) as b, connect_ws(port) as excess:
+                frames = [encoded_frame(2, bytes([i])*2048, final) for i in range(2)]
+                for c, f in zip((a, b), frames):
+                    c.sendall(f[:-1024])
+                assert not select.select([a, b], [], [], .05)[0]
+                send_frame(excess, 2, b'x', final=False)
+                send_frame(excess, 9, b'held')
+                op, data = receive_frame(excess)
+                assert op == 8 and int.from_bytes(data[:2], 'big') == 1013, (final, op, data)
+                for i, (c, f) in enumerate(zip((a, b), frames)):
+                    c.sendall(f[-1024:])
+                    if not final:
+                        send_frame(c, 0)
+                    assert receive_frame(c) == (2, bytes([i])*2048)
+
+    # The length hint must not reserve an entire large frame on its first chunk.
+    with ws_site(exe, packed, process=8192, service=16384, message=16384, workers=1) as port:
+        with connect_ws(port) as a, connect_ws(port) as b:
+            frame = encoded_frame(2, b'a'*16384)
+            a.sendall(frame[:-15360])
+            assert not select.select([a], [], [], .05)[0]
+            send_frame(b, 2, b'b'*4096)
+            assert receive_frame(b) == (2, b'b'*4096)
+
+
 def warm_incomplete_messages(exe, packed):
     # A peer delaying the last byte must not retain a previous, larger
     # heap block and crowd out messages that fit in the service budget.
@@ -361,6 +391,9 @@ def main():
     for packed in (False, True):
         single_frame_growth(exe, packed)
     print('PASS split single-frame messages fit their combined memory budget')
+    for packed in (False, True):
+        frame_reservation(exe, packed)
+    print('PASS WS reserves small frames across mask chunks and caps the initial growth hint')
     for packed in (False, True):
         warm_incomplete_messages(exe, packed)
     print('PASS pending WS messages skip oversized idle buffers')

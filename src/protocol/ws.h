@@ -65,6 +65,7 @@ typedef struct XS_WsConn {
 		} handshake;
 		struct {
 			size_t		limit;
+			size_t		firstTarget;
 			unsigned char	bytes[XS_WS_MAX_FIELDS * sizeof(xhttpfield)];
 		} message;
 	};
@@ -530,9 +531,14 @@ static void XS_WsOnMessageBegin(xwsstream* pStream, const xwsmessageinfo* pInfo,
 	/* 单帧且没有扩展变换时，线路长度就是最终长度。这里只限制扩容，
 	 * 收到实际数据才申请。多帧或压缩消息仍按服务上限逐段累积。 */
 	pConn->message.limit = (size_t)pConn->pRuntime->iMessageLimit;
-	if ( (pInfo->Flags & (XWS_MESSAGE_END | XWS_MESSAGE_EXTENDED | XWS_MESSAGE_COMPRESSED)) == XWS_MESSAGE_END &&
-	     pInfo->PayloadSize < pConn->message.limit )
-		pConn->message.limit = (size_t)pInfo->PayloadSize;
+	pConn->message.firstTarget = 0;
+	if ( !(pInfo->Flags & (XWS_MESSAGE_EXTENDED | XWS_MESSAGE_COMPRESSED)) ) {
+		/* 掩码解码会把同一帧拆成多次回调。首次上堆时优先容纳一个小帧，
+		 * 避免并发消息各占半帧额度。长帧只提示前 4 KiB，额度不足可缩减。 */
+		pConn->message.firstTarget = pInfo->PayloadSize < 4096 ? (size_t)pInfo->PayloadSize : 4096;
+		if ( (pInfo->Flags & XWS_MESSAGE_END) && pInfo->PayloadSize < pConn->message.limit )
+			pConn->message.limit = (size_t)pInfo->PayloadSize;
+	}
 	/* 脚本在升级时固定。未导出对应回调时只由 xrt 解析并校验消息。 */
 	XS_ScriptRuntime* script = pConn->tReg.pScript;
 	pConn->bSkipMessage = !script ||
@@ -572,7 +578,8 @@ static bool XS_WsGrowMessage(XS_WsConn* c, xwsstream* stream, size_t needed)
 	if ( needed < c->message.limit ) {
 		cap = c->iMsgCap;
 		if ( cap < sizeof(c->message.bytes) ) cap = sizeof(c->message.bytes);
-		while ( cap < needed ) {
+		size_t target = needed > c->message.firstTarget ? needed : c->message.firstTarget;
+		while ( cap < target ) {
 			if ( cap > SIZE_MAX / 2 ) {
 				cap = needed;
 				break;
