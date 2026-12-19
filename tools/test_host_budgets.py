@@ -272,6 +272,11 @@ void WsBinary(XS_HostInfo* host, xwsstream* ws, xbytesview data) {
                           + encoded_frame(0, payload[1024:]))
                 assert receive_frame(c) == (2, payload)
 
+            # Shorter buffers in the first and last size classes must not
+            # prevent reuse when the steady-state messages are larger.
+            for size in (513, 4097):
+                send_frame(c, 2, b'w'*size)
+                assert receive_frame(c) == (2, b'w'*size)
             for i in range(8):
                 split(i)
             before = sample()

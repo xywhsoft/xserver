@@ -199,7 +199,8 @@ static bool XS_WsKeepBuffer(XS_WsConn* c)
 	if ( !cache || c->iMsgCap > c->pRuntime->iCacheLimit ) return false;
 	unsigned index = XS_WsCacheIndex(c->iMsgCap);
 	XS_WsCacheSlot* slot = &cache->slots[index];
-	if ( xrtAtomic32Load(&slot->capacity, XMEMORY_ACQUIRE) ) return false;
+	uint32 existing = xrtAtomic32Load(&slot->capacity, XMEMORY_ACQUIRE);
+	if ( existing >= c->iMsgCap ) return false;
 	size_t left = c->pRuntime->iCacheLimit - c->iMsgCap;
 	for ( unsigned i = 0; i < XS_WS_CACHE_SLOTS; ++i ) {
 		if ( i == index ) continue;
@@ -207,6 +208,9 @@ static bool XS_WsKeepBuffer(XS_WsConn* c)
 		if ( cap > left ) return false;
 		left -= cap;
 	}
+	/* 同档短块会让后续较长消息每次重新分配。确认放得下后再替换，
+	 * 若其他 Worker 已在回收旧块，本次直接释放新块。 */
+	if ( existing && !XS_WsClearCache(c->pRuntime, slot) ) return false;
 	slot->data = c->pMsg;
 	xrtAtomic32Store(&slot->capacity, (uint32)c->iMsgCap, XMEMORY_RELEASE);
 	return true;
