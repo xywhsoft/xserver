@@ -369,15 +369,17 @@ static int XS_PAcquire(XS_PTx* t, uint64 now)
 	if ( l->waitHead && l->waitHead!=t ) return XS_PWait(t,XS_P_WAIT_SLOT,now);
 	XS_PLink* p=l->idle;
 	while ( p && (p->site!=t->client->iSite || p->peer!=t->peer || !xrtNetAddrEqual(&p->address,&target)) ) p=p->next;
-	if ( p ) { t->reused=true; XS_PUncache(p); }
+	/* The periodic timer only reaps idle entries. Check the deadline again
+	 * on checkout, including timeouts shorter than the next timer tick. */
+	if ( p && now<p->expires ) { t->reused=true; XS_PUncache(p); }
 	else {
 		bool reserved=XS_PReserve(g);
 		if ( !reserved ) {
 			if ( !g->maxWait ) xrtAtomic32FetchAdd(&g->quota->trim,1,XMEMORY_RELAXED);
-			/* No idle entry matched this site, peer and address. The close
-			 * callback returns the credit, possibly after this turn. */
+			/* Prefer the expired match over a live link for another site.
+			 * Its close callback may return the credit after this turn. */
 			if ( l->idle ) {
-				XS_PLink* stale=l->idle;
+				XS_PLink* stale=p ? p : l->idle;
 				XS_PUncache(stale);
 				XS_PAbort(stale->wire);
 				reserved=XS_PReserve(g);

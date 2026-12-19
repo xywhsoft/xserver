@@ -336,6 +336,20 @@ class Proxy(unittest.TestCase):
                             self.assertEqual(res.status, 200)
                             self.assertEqual(json.loads(body)[2]['Host'], host)
 
+    def test_keepalive_expiry_before_next_sweep(self):
+        self.cfg['engine']['workers'] = 1
+        self.group.update(keepalive_timeout=3, max_connections=1, queue_timeout=1000)
+        with self.running():
+            c = self.client()
+            ports = []
+            for _ in range(6):
+                response, data = self.get('/peer', c)
+                self.assertEqual(response.status, 200)
+                ports.append(json.loads(data)[1])
+                # A connection may expire between two regular 25 ms timer ticks.
+                time.sleep(.008)
+            self.assertTrue(all(a != b for a, b in zip(ports, ports[1:])), ports)
+
     def test_queue_reuse(self):
         self.cfg['engine']['workers'] = 1
         self.group.update(max_connections=1, max_waiting=8, queue_timeout=2000)
