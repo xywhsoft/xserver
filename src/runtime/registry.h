@@ -32,7 +32,7 @@ typedef struct XS_ConnRegistry {
 	bool			bClosing;
 	uint64			iIdleMs, iRetireMs;
 	uint64			iNextSweep;
-	uint32			iInterval;
+	uint32			iInterval, iRetireInterval;
 	bool			bScanning;
 	XS_ConnRecord*		pCursor;
 	bool			(*procExpired)(XS_ConnRecord*, uint64);
@@ -87,13 +87,13 @@ static void XS_StreamRefund(uint64 bytes, bool claimed)
 	if ( g_XS_StreamBudget.Limit ) XS_ByteBudgetRelease(&g_XS_StreamBudget, 1);
 }
 
-static void XS_RegistryInterval(XS_ConnRegistry* p, uint64 ms)
+static void XS_RegistryInterval(uint32* interval, uint64 ms)
 {
 	if ( !ms ) return;
 	ms /= 4;
 	if ( ms < 10 ) ms = 10;
 	if ( ms > 1000 ) ms = 1000;
-	if ( !p->iInterval || ms < p->iInterval ) p->iInterval = (uint32)ms;
+	if ( !*interval || ms < *interval ) *interval = (uint32)ms;
 }
 
 /* 仅在驱动完整装配后登记。锁顺序为管理链 → 单代，网络回调只取单代锁。 */
@@ -101,8 +101,11 @@ static void XS_RegistryWatch(XS_ConnRegistry* pReg,
 	xwsstream* (*procWsRef)(XS_ConnRecord*))
 {
 	pReg->procWsRef = procWsRef;
-	XS_RegistryInterval(pReg, pReg->iIdleMs);
-	XS_RegistryInterval(pReg, pReg->iRetireMs);
+	XS_RegistryInterval(&pReg->iInterval, pReg->iIdleMs);
+	XS_RegistryInterval(&pReg->iRetireInterval, pReg->iRetireMs);
+	/* 仅在旧代需要更密集的扫描时切换周期。 */
+	if ( pReg->iInterval && pReg->iInterval <= pReg->iRetireInterval )
+		pReg->iRetireInterval = 0;
 	xrtMutexLock(g_XS_RegistryLock);
 	pReg->ppLink = &g_XS_Registries;
 	pReg->pNext = g_XS_Registries;
@@ -166,6 +169,15 @@ static void XS_RegistryStopAccepting(XS_ConnRegistry* pReg)
 	xrtMutexLock(pReg->pLock);
 	pReg->bClosing = true;
 	xrtMutexUnlock(pReg->pLock);
+
+	/* 停接入先于发布退役时间。周期和下一次扫描时刻由管理锁保护，
+	 * 此处不持有单代锁，避免与主线程的扫描顺序相反。 */
+	if ( pReg->iRetireInterval ) {
+		xrtMutexLock(g_XS_RegistryLock);
+		pReg->iInterval = pReg->iRetireInterval;
+		pReg->iNextSweep = 0;
+		xrtMutexUnlock(g_XS_RegistryLock);
+	}
 }
 
 typedef enum { XS_SWEEP_IDLE, XS_SWEEP_CLOSE, XS_SWEEP_ABORT } XS_SweepMode;
@@ -212,6 +224,9 @@ static uint32 XS_RegistryPoll(XS_SweepMode mode)
 		unsigned n = 0;
 		if ( mode == XS_SWEEP_IDLE && !p->bScanning ) {
 			g_XS_Scan = p->pNext;
+			/* 服务可能在主线程休眠中退役。保留唤醒上限，尚未退役时
+			 * 不为退役期限或反代连接的排空单独遍历连接表。 */
+			if ( p->iRetireInterval && p->iRetireInterval < wait ) wait = p->iRetireInterval;
 			if ( !p->iInterval || !now ) continue;
 			if ( p->iNextSweep > now ) {
 				uint64 left = p->iNextSweep - now;

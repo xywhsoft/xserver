@@ -19,9 +19,12 @@ static bool registry_compare(xatomic32* state, uint32* expected, uint32 value,
 	return xrtAtomic32CompareExchange(state, expected, value, success, failure);
 }
 
+static uint64 registryNow;
+#define XS_IdleNow() registryNow
 #define xrtAtomic32CompareExchange registry_compare
 #include "src/runtime/registry.h"
 #undef xrtAtomic32CompareExchange
+#undef XS_IdleNow
 #define XS_VFS_IMPLEMENTATION
 #include "src/core/xs_vfs.h"
 #define XS_PACK_IMPLEMENTATION
@@ -621,6 +624,64 @@ static void check_proxy_sweep(void)
 	puts("PASS retired proxy sweep claims idle connections once and skips busy connections");
 }
 
+static unsigned sweepVisits, sweepCloses;
+
+static bool count_expiry(XS_ConnRecord* record, uint64 now)
+{
+	(void)record;
+	assert(now == registryNow);
+	++sweepVisits;
+	return false;
+}
+
+static xwsstream* count_close(XS_ConnRecord* record)
+{
+	(void)record;
+	++sweepCloses;
+	return NULL;
+}
+
+static void check_retire_schedule(uint64 idle)
+{
+	XS_ServerGeneration gen = {0};
+	XS_ConnRegistry reg;
+	XS_ConnRecord records[257] = {0};
+	xrtAtomic32Init(&gen.tRetired, 0);
+	g_XS_RegistryLock = xrtMutexCreate();
+	assert(g_XS_RegistryLock && XS_RegistryInit(&reg));
+	reg.iIdleMs = idle;
+	reg.iRetireMs = 40;
+	reg.procExpired = count_expiry;
+	XS_RegistryWatch(&reg, count_close);
+	registryNow = 1000;
+	for ( unsigned i = 0; i < 257; ++i ) {
+		records[i].pGeneration = &gen;
+		assert(XS_RegistryAdd(&reg, &records[i]));
+	}
+
+	/* Keep the wake-up bound, without scanning active connections every 10 ms. */
+	sweepVisits = sweepCloses = 0;
+	for ( ; registryNow < 1200; registryNow += 10 )
+		assert(XS_RegistryPoll(XS_SWEEP_IDLE) == 10);
+	assert(sweepVisits == (idle ? 257u : 0u) && sweepCloses == 0);
+
+	/* A previously scheduled long idle sweep must not delay retirement. */
+	XS_RegistryStopAccepting(&reg);
+	gen.iRetiredAt = registryNow;
+	xrtAtomic32Store(&gen.tRetired, 2, XMEMORY_RELEASE);
+	sweepVisits = 0;
+	for ( ; registryNow < 1240; registryNow += 10 )
+		assert(XS_RegistryPoll(XS_SWEEP_IDLE) == 10);
+	assert(sweepVisits == 4 * 257 && sweepCloses == 0);
+	assert(XS_RegistryPoll(XS_SWEEP_IDLE) == 10);
+	assert(sweepCloses == 257);
+	for ( unsigned i = 0; i < 257; ++i ) XS_RegistryRemove(&reg, &records[i]);
+	XS_RegistryUnit(&reg);
+	assert(!g_XS_Registries && !g_XS_Scan);
+	xrtMutexDestroy(g_XS_RegistryLock);
+	g_XS_RegistryLock = NULL;
+}
+
 static void check_labels(void)
 {
 	const char text[] = "a\xc2\xa2\xe7\xab\x99\xf0\x9f\x8c\x8d";
@@ -649,6 +710,9 @@ int main(void)
 	assert(!XS_TextValid("a\0b", 3, 3));
 	assert(xrtMemDebugEnable(true));
 	check_proxy_sweep();
+	check_retire_schedule(0);
+	check_retire_schedule(120000);
+	puts("PASS retirement sweep activates after stop and closes all batches at the deadline");
 	check_labels();
 	check_window_url();
 	check_config_ownership();

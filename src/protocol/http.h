@@ -1922,10 +1922,10 @@ static bool XS_HttpStartEx(
 		return false;
 	}
 #endif
-	if ( pRuntime->proxy.count ) XS_RegistryInterval(&pRuntime->tRegistry, 1000);
-	XS_RegistryInterval(&pRuntime->tRegistry, pRuntime->iHeaderMs);
-	XS_RegistryInterval(&pRuntime->tRegistry, pRuntime->iBodyMs);
-	XS_RegistryInterval(&pRuntime->tRegistry, pRuntime->iSendMs);
+	if ( pRuntime->proxy.count ) XS_RegistryInterval(&pRuntime->tRegistry.iRetireInterval, 1000);
+	XS_RegistryInterval(&pRuntime->tRegistry.iInterval, pRuntime->iHeaderMs);
+	XS_RegistryInterval(&pRuntime->tRegistry.iInterval, pRuntime->iBodyMs);
+	XS_RegistryInterval(&pRuntime->tRegistry.iInterval, pRuntime->iSendMs);
 	if ( pRuntime->tRegistry.iInterval ) pRuntime->tRegistry.procExpired = XS_HttpExpired;
 	if ( !XS_HttpHdrCacheBuildAll(pRuntime, pServer, sErr, iErrCap) ) {
 		if ( sErr[0] == '\0' ) {

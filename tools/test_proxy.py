@@ -1791,6 +1791,30 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
             self.wait_log(b"generation finalized: server 'edge' (connections=0)")
             self.assertEqual(self.get('/ok')[0].status, 200)
 
+    def test_reload_idle_proxy_only(self):
+        from test_guard import SCRIPT
+        self.s.update(idle_timeout=0, retire_timeout=0)
+        self.s['host_default'].update(devfile='app.c', devlang='c')
+        (self.root/'app.c').write_text(SCRIPT, encoding='utf8')
+        for packed in (False, True):
+            with self.subTest(packed=packed), self.running(packed=packed):
+                proxy, local, admin = self.client(), self.client(), self.client()
+                self.assertEqual(self.get('/ok', proxy)[0].status, 200)
+                self.assertEqual(self.get('/local.txt', local, host='www.test')[1], b'local')
+                old = local.sock
+                self.assertIsNotNone(old)
+                self.assertIsNotNone(proxy.sock)
+                self.assertEqual(self.get('/reload', admin, host='www.test')[1], b'ready')
+                admin.close()
+                self.wait_log(b'[xs] reload all: revision')
+                proxy.sock.settimeout(3)
+                self.assertEqual(proxy.sock.recv(1), b'')
+                self.assertEqual(self.get('/local.txt', local, host='www.test')[1], b'local')
+                self.assertIs(local.sock, old)
+                local.close()
+                proxy.close()
+                self.wait_log(b"generation finalized: server 'edge' (connections=0)")
+
     def test_reload_drain(self):
         from test_guard import SCRIPT
         self.cfg['engine']['retired_limit'] = 1
