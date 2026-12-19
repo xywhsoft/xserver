@@ -483,7 +483,8 @@ class Proxy(unittest.TestCase):
             self.s['hosts'].append({'name': f'cached{i}', 'host': host, 'proxy_routes': [dict(self.full)]})
         with self.running():
             first = self.client()
-            peers = {json.loads(self.get('/warm', first, host)[1])[1] for host in hosts}
+            cached = {host: json.loads(self.get('/warm', first, host)[1])[1] for host in hosts}
+            peers = set(cached.values())
             self.assertEqual(len(peers), len(hosts))
             if not queued:
                 # Hold the last slot open. A full no-queue pool never caches it.
@@ -493,8 +494,15 @@ class Proxy(unittest.TestCase):
             self.assertEqual(self.get('/other', other)[0].status, 200 if queued else 503)
             self.assertTrue(closed_one.wait(1))
             time.sleep(.1)
-            self.assertEqual(len(peers.intersection(closed)), 1, closed)
-            if not queued:
+            evicted = peers.intersection(closed)
+            self.assertEqual(len(evicted), 1, closed)
+            if queued:
+                # The other worker obtained its slot. Every remaining site
+                # must still have its original warm link, even after a sweep.
+                for host, peer in cached.items():
+                    if peer not in evicted:
+                        self.assertEqual(json.loads(self.get('/reuse', first, host)[1])[1], peer)
+            else:
                 self.assertEqual(self.get('/retry', other)[0].status, 200)
                 self.back.release.set()
                 response = first.getresponse()

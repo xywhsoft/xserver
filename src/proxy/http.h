@@ -140,24 +140,33 @@ static void XS_PRequestIdle(XS_PLane* l)
 	}
 }
 
+/* The caller holds readyLock. A grant and removal of the corresponding
+ * demand must be visible together to workers considering an eviction. */
+static void XS_PUnlinkReady(XS_PLane* l)
+{
+	XS_PQuota* q=l->group->quota;
+	if ( q->ready==l ) q->ready=l->readyNext==l ? NULL : l->readyNext;
+	l->readyPrev->readyNext=l->readyNext;
+	l->readyNext->readyPrev=l->readyPrev;
+	l->readyPrev=l->readyNext=NULL;
+	l->registered=false;
+	xrtAtomic32FetchSub(&q->readyCount,1,XMEMORY_RELEASE);
+}
+
 static void XS_PLeaveReady(XS_PLane* l)
 {
 	if ( !l->registered ) return;
-	l->registered=false;
 	XS_PQuota* q=l->group->quota;
 	XS_PLane* next=NULL;
 	xrtSpinLock(&q->readyLock);
-	if ( q->ready==l ) {
-		q->ready=l->readyNext==l ? NULL : l->readyNext;
+	bool head=q->ready==l;
+	XS_PUnlinkReady(l);
+	if ( head ) {
 		/* A cancelled or expired head must not strand its unclaimed turn. */
 		if ( q->turnUntil && q->ready && !xrtAtomic32Load(&q->open,XMEMORY_ACQUIRE) &&
 		     XS_GenerationRetain(q->ready->group->gen) ) next=q->ready;
 		else q->turnUntil=0;
 	}
-	l->readyPrev->readyNext=l->readyNext;
-	l->readyNext->readyPrev=l->readyPrev;
-	l->readyPrev=l->readyNext=NULL;
-	xrtAtomic32FetchSub(&q->readyCount,1,XMEMORY_RELEASE);
 	xrtSpinUnlock(&q->readyLock);
 	if ( next ) XS_PPostWake(next);
 }
@@ -172,12 +181,13 @@ static void XS_PRefundLink(XS_PLink* p)
 	XS_PQuota* q=g->quota;
 	if ( !owner->opened && owner->waitHead ) XS_PJoinReady(owner);
 	bool single=g->maxOpen==1 && g->maxWait;
+	bool locked=single || p->handoff;
 	XS_PLane* l=NULL;
-	if ( single ) xrtSpinLock(&q->readyLock);
+	if ( locked ) xrtSpinLock(&q->readyLock);
 	XS_PRelease(g,p->trimClaimed);
-	if ( p->handoff ) xrtAtomic32FetchSub(&q->handingOff,1,XMEMORY_RELEASE);
-	if ( single || xrtAtomic32Load(&q->readyCount,XMEMORY_ACQUIRE) ) {
-		if ( !single ) xrtSpinLock(&q->readyLock);
+	if ( p->handoff ) --q->handingOff;
+	if ( locked || xrtAtomic32Load(&q->readyCount,XMEMORY_ACQUIRE) ) {
+		if ( !locked ) xrtSpinLock(&q->readyLock);
 		l=q->ready;
 		if ( l ) {
 			if ( l==owner ) l=l->readyNext;
@@ -194,14 +204,19 @@ static void XS_PRefundLink(XS_PLink* p)
 static XS_PAdmission XS_PReserveHttp(XS_PLane* l, uint64 now)
 {
 	XS_PGroup* g=l->group;
-	if ( g->maxOpen!=1 || !g->maxWait ) return XS_PReserve(g);
+	bool single=g->maxOpen==1 && g->maxWait;
+	if ( !single && !l->registered ) return XS_PReserve(g);
 	XS_PQuota* q=g->quota;
-	if ( xrtAtomic32Load(&q->open,XMEMORY_ACQUIRE) ) return XS_P_GROUP_FULL;
+	if ( xrtAtomic32Load(&q->open,XMEMORY_ACQUIRE)>=g->maxOpen ) return XS_P_GROUP_FULL;
 	xrtSpinLock(&q->readyLock);
-	bool admitted=(q->ready==l || now>=q->turnUntil) && XS_PAdmit(&q->open,1);
-	if ( admitted ) q->turnUntil=0;
+	XS_PAdmission result=XS_P_GROUP_FULL;
+	if ( !single || q->ready==l || now>=q->turnUntil ) {
+		result=XS_PReserve(g);
+		if ( result!=XS_P_GROUP_FULL && (single || q->ready==l) ) q->turnUntil=0;
+		if ( result==XS_P_GRANTED && l->registered ) XS_PUnlinkReady(l);
+	}
 	xrtSpinUnlock(&q->readyLock);
-	return admitted ? XS_PReserveStream(g) : XS_P_GROUP_FULL;
+	return result;
 }
 
 static void XS_PUnqueue(XS_PTx* t)
@@ -216,6 +231,7 @@ static void XS_PUnqueue(XS_PTx* t)
 	t->waitNext=NULL;
 	if ( first ) {
 		if ( !l->waitHead || l->opened ) XS_PLeaveReady(l);
+		else XS_PJoinReady(l); /* The previous head may have failed before dialing. */
 		XS_PWake(l);
 	}
 }
@@ -287,26 +303,33 @@ static void XS_PUncache(XS_PLink* p)
 	XS_PUnwatch(&p->watch);
 }
 
-/* Each waiting worker needs one opportunity to dial. Count in-flight
- * handoffs until Close actually releases the slot, otherwise a single
- * waiter can make every idle link in a timer sweep close at once. */
+static uint32 XS_PDemand(XS_PGroup* g)
+{
+	XS_PQuota* q=g->quota;
+	uint32 ready=xrtAtomic32Load(&q->readyCount,XMEMORY_ACQUIRE);
+	/* With no FIFO, coalesce rejections into one outstanding request. */
+	if ( !g->maxWait && xrtAtomic32Load(&q->trimRequested,XMEMORY_ACQUIRE) ) ++ready;
+	return ready;
+}
+
+/* Skip the lock when nobody else needs a slot. A positive hint may be
+ * stale by the time the pool is full again, so recheck it against grants
+ * and in-flight closes under the same lock. Never close under that lock. */
 static bool XS_PYieldSlot(XS_PLink* p)
 {
-	XS_PQuota* q=p->group->quota;
+	XS_PGroup* g=p->group;
+	XS_PQuota* q=g->quota;
 	uint32 self=p->watch.lane->registered ? 1u : 0u;
-	uint32 ready=xrtAtomic32Load(&q->readyCount,XMEMORY_ACQUIRE);
-	/* With no FIFO, coalesce rejections into one outstanding request
-	 * for capacity. Any closed link can satisfy it. */
-	if ( !p->group->maxWait && xrtAtomic32Load(&q->trimRequested,XMEMORY_ACQUIRE) ) ++ready;
-	if ( ready<=self ) return false;
-	uint32 closing=xrtAtomic32Load(&q->handingOff,XMEMORY_ACQUIRE);
-	while ( closing<ready-self && xrtAtomic32Load(&q->open,XMEMORY_ACQUIRE)>=p->group->maxOpen ) {
-		if ( xrtAtomic32CompareExchange(&q->handingOff,&closing,closing+1,XMEMORY_ACQ_REL,XMEMORY_ACQUIRE) ) {
-			p->handoff=true;
-			return true;
-		}
+	if ( XS_PDemand(g)<=self ) return false;
+	xrtSpinLock(&q->readyLock);
+	bool give=XS_PDemand(g)>self+q->handingOff &&
+		xrtAtomic32Load(&q->open,XMEMORY_ACQUIRE)>=g->maxOpen;
+	if ( give ) {
+		++q->handingOff;
+		p->handoff=true;
 	}
-	return false;
+	xrtSpinUnlock(&q->readyLock);
+	return give;
 }
 
 static void XS_PIdle(XS_PWatch* w, uint64 now)
