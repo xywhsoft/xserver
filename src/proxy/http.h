@@ -507,6 +507,14 @@ static bool XS_PHas(XS_POutput* out)
 	return xrtStrBufView(&out->bytes).Size!=0;
 }
 
+/* Send copies its input. Do not retain an upload window for the lifetime
+ * of a slow response, SSE stream or WebSocket tunnel. Safe on cleanup too. */
+static void XS_PReleaseUpload(XS_PTx* t)
+{
+	xrtStrBufFree(&t->request.bytes);
+	XS_HttpReleaseBody(t->client);
+}
+
 static int XS_PReadHead(XS_PTx* t)
 {
 	XS_PLink* p=t->link;
@@ -551,7 +559,17 @@ static int XS_PReadHead(XS_PTx* t)
 	if ( !XS_PResponseHead(&t->response.bytes,&h,t->plan,t->closeClient,t->client->route,p->peer) ||
 	     !xrtHttp1BodyInit(&t->reader,&t->plan,NULL,0,NULL) ) return -1;
 	t->responseDone=xrtHttp1BodyDone(&t->reader) || t->plan.Mode==XHTTP1_BODY_NONE;
-	return XS_PConsume(p->wire,h.Bytes) ? 1 : -1;
+	if ( !XS_PConsume(p->wire,h.Bytes) ) return -1;
+	if ( !t->sent ) {
+		/* Neither side can be reused after an early final response. Discard
+		 * the unread prefix only after copying the borrowed response head. */
+		if ( !XS_PConsume(XS_PClient(t->client),XS_HttpAvail(t->client)) ) {
+			t->downstreamError=true;
+			return -1;
+		}
+		XS_PReleaseUpload(t);
+	}
+	return 1;
 }
 
 /* Queued streaming uploads can watch for a reset within their body
@@ -617,10 +635,10 @@ static int XS_PStep(XS_PTx* t)
 		} else {
 			t->sent=true;
 			t->lastUpload=XS_IdleNow();
-			XS_HttpReleaseBody(r);
+			XS_PReleaseUpload(t);
 		}
 	}
-	if ( t->sent && !t->tunnel && !XS_PWatchClient(r,0) ) return 400;
+	if ( (t->sent || t->received) && !t->tunnel && !XS_PWatchClient(r,0) ) return 400;
 	if ( XS_PHas(&t->response) ) {
 		rc=XS_PFlush(down,&t->response);
 		if ( rc<0 ) { t->downstreamError=true; return 502; }
@@ -701,7 +719,7 @@ static void XS_PFinish(XS_PTx* t)
 	XS_PLeaveWait(t);
 	XS_PReport(t);
 	XS_PReturn(t,!r->bClosed && !t->error && !t->closeBackend && t->responseDone);
-	XS_HttpReleaseBody(r);
+	if ( !t->sent ) XS_PReleaseUpload(t);
 	if ( !r->bClosed && !abortClient && t->error && !t->committed ) {
 		char response[160];
 		int n=snprintf(response,sizeof(response),
@@ -709,7 +727,6 @@ static void XS_PFinish(XS_PTx* t)
 		(void)XS_HttpSend(&r->tReg,response,(size_t)n);
 	}
 	xrtFree(t->reader.Trailers);
-	xrtStrBufFree(&t->request.bytes);
 	xrtStrBufFree(&t->response.bytes);
 	xrtFree(t);
 	if ( r->bClosed ) return;
@@ -755,7 +772,6 @@ static void XS_PDrive(XS_PTx* t)
 		if ( rc==2 && t->committed && !r->bClosed && !t->downstreamError && XS_PPending(down) ) {
 			t->draining=t->error ? XS_P_DRAIN_FAILURE : XS_P_DRAIN_RESPONSE;
 			XS_PReturn(t,!t->error && !t->closeBackend && t->responseDone);
-			XS_HttpReleaseBody(r);
 			rc=0;
 		}
 	} while ( rc!=2 && (rc==1 || t->again) );

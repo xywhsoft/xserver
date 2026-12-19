@@ -1289,6 +1289,40 @@ class Proxy(unittest.TestCase):
                 self.back.release.set()
                 self.assertEqual(r.read(2), b'pe')
 
+    def test_early_reply_body_budget(self):
+        class RejectUpload(Backend):
+            def do_POST(self):
+                if self.path != '/early':
+                    return super().do_POST()
+                self.close_connection = True
+                self.wfile.write(b'HTTP/1.1 413 Rejected\r\nContent-Length: 4\r\n\r\nno')
+                self.server.release.wait(4)
+                self.wfile.write(b'pe')
+
+        self.back.RequestHandlerClass = RejectUpload
+        self.cfg['engine'].update(workers=1, http_body_limit=16384)
+        self.full.update(stream_request=True)
+        self.group.update(max_connections=4, max_waiting=0)
+        data = bytes(range(256)) * 64
+        with self.running():
+            for framing in (b'Content-Length: 65536\r\n\r\n', b'Transfer-Encoding: chunked\r\n\r\n10000\r\n'):
+                self.back.release.clear()
+                with connect(self.front) as s, s.makefile('rb') as r:
+                    s.sendall(b'POST /early HTTP/1.1\r\nHost: api.test\r\n' + framing + b'partial')
+                    self.assertIn(b'413 Rejected', r.readline())
+                    self.assertEqual(http.client.parse_headers(r)['Connection'], 'close')
+                    self.assertEqual(r.read(2), b'no')
+                    # The rejected upload must not hold the only body window
+                    # until its response finishes. No-body traffic still works.
+                    try:
+                        self.assertEqual(self.get('/empty')[0].status, 204)
+                        reply, body = self.get('/post', method='POST', body=data)
+                        self.assertEqual(reply.status, 200)
+                        self.assertEqual(body, data)
+                    finally:
+                        self.back.release.set()
+                    self.assertEqual(r.read(), b'pe')
+
     def test_upload_timeout(self):
         class StopReading(Backend):
             def do_POST(self):
