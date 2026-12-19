@@ -530,6 +530,56 @@ class Proxy(unittest.TestCase):
         waits = [int(line.split('queue_ms=')[1].split()[0]) for line in lines[1:]]
         self.assertLess(sorted(waits)[len(waits)//2], 10, waits)
 
+    def test_queue_worker_turn(self):
+        self.assertEqual(self.exercise_queue_turn(15), ['/wait', '/queued', '/late'])
+
+    def test_queue_worker_stalled(self):
+        self.assertEqual(self.exercise_queue_turn(300), ['/wait', '/late', '/queued'])
+
+    def exercise_queue_turn(self, pause_ms):
+        # The other worker has an older waiter and is servicing a local
+        # request when the only upstream slot becomes available.
+        order = []
+
+        class OrderedBackend(Backend):
+            disable_nagle_algorithm = True
+
+            def do_GET(self):
+                order.append(self.path)
+                super().do_GET()
+
+        self.back.RequestHandlerClass = OrderedBackend
+        self.cfg['engine'].update(workers=2)
+        self.group.update(max_connections=1, queue_timeout=1000)
+        self.s['host_default'].update(devfile='pause.c', devlang='c')
+        (self.root/'pause.c').write_text(r"""
+#include <xsbase.h>
+#include <stdio.h>
+XS_RequestResult RequestProc(XS_HttpReq* req) {
+    (void)req;
+    printf("local request started\n");
+    xrtSleep(PAUSE_MS);
+    return XS_FALLBACK;
+}
+""".replace('PAUSE_MS', str(pause_ms)), encoding='utf8')
+        with self.running():
+            clients = [self.client() for _ in range(4)]
+            first, queued, late, busy = clients
+            for c in clients:
+                c.connect()
+            first.request('GET', '/wait', headers={'Host': 'api.test'})
+            self.assertTrue(self.back.entered.wait(1))
+            queued.request('GET', '/queued', headers={'Host': 'api.test'})
+            time.sleep(.04)
+            busy.request('GET', '/local.txt', headers={'Host': 'www.test'})
+            self.wait_log(b'local request started')
+            self.back.release.set()
+            self.assertEqual(json.loads(first.getresponse().read())[0], '/wait')
+            self.assertEqual(self.get('/late', late)[0].status, 200)
+            self.assertEqual(json.loads(queued.getresponse().read())[0], '/queued')
+            self.assertEqual(busy.getresponse().read(), b'local')
+        return order
+
     def test_queue_workers(self):
         self.exercise_queue_workers()
 

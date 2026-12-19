@@ -145,35 +145,63 @@ static void XS_PLeaveReady(XS_PLane* l)
 	if ( !l->registered ) return;
 	l->registered=false;
 	XS_PQuota* q=l->group->quota;
+	XS_PLane* next=NULL;
 	xrtSpinLock(&q->readyLock);
-	if ( q->ready==l ) q->ready=l->readyNext==l ? NULL : l->readyNext;
+	if ( q->ready==l ) {
+		q->ready=l->readyNext==l ? NULL : l->readyNext;
+		/* A cancelled or expired head must not strand its unclaimed turn. */
+		if ( q->turnUntil && q->ready && !xrtAtomic32Load(&q->open,XMEMORY_ACQUIRE) &&
+		     XS_GenerationRetain(q->ready->group->gen) ) next=q->ready;
+		else q->turnUntil=0;
+	}
 	l->readyPrev->readyNext=l->readyNext;
 	l->readyNext->readyPrev=l->readyPrev;
 	l->readyPrev=l->readyNext=NULL;
 	xrtAtomic32FetchSub(&q->readyCount,1,XMEMORY_RELEASE);
 	xrtSpinUnlock(&q->readyLock);
+	if ( next ) XS_PPostWake(next);
 }
 
-/* Rotate after the transport actually refunds the shared connection slot.
- * Pin the destination under the lock, including during generation drain. */
-static void XS_PWakeAvailable(XS_PLane* owner)
+/* For a single slot, publish the selected lane and refund together. A
+ * competing dial must yield until the next tick interval elapses.
+ * This preference never reserves a process credit or extends a deadline. */
+static void XS_PRefundLink(XS_PLink* p)
 {
-	XS_PQuota* q=owner->group->quota;
+	XS_PLane* owner=p->watch.lane;
+	XS_PGroup* g=p->group;
+	XS_PQuota* q=g->quota;
 	if ( !owner->opened && owner->waitHead ) XS_PJoinReady(owner);
-	if ( !xrtAtomic32Load(&q->readyCount,XMEMORY_ACQUIRE) ) {
-		XS_PWake(owner);
-		return;
+	bool single=g->maxOpen==1 && g->maxWait;
+	XS_PLane* l=NULL;
+	if ( single ) xrtSpinLock(&q->readyLock);
+	XS_PRelease(g,p->trimClaimed);
+	if ( p->handoff ) xrtAtomic32FetchSub(&q->handingOff,1,XMEMORY_RELEASE);
+	if ( single || xrtAtomic32Load(&q->readyCount,XMEMORY_ACQUIRE) ) {
+		if ( !single ) xrtSpinLock(&q->readyLock);
+		l=q->ready;
+		if ( l ) {
+			if ( l==owner ) l=l->readyNext;
+			q->ready=single ? l : l->readyNext;
+			if ( !XS_GenerationRetain(l->group->gen) ) l=NULL;
+		}
+		q->turnUntil=single && l ? XS_IdleNow()+XS_PROXY_TICK_MS : 0;
+		xrtSpinUnlock(&q->readyLock);
 	}
-	xrtSpinLock(&q->readyLock);
-	XS_PLane* l=q->ready;
-	if ( l ) {
-		if ( l==owner ) l=l->readyNext;
-		q->ready=l->readyNext;
-		if ( !XS_GenerationRetain(l->group->gen) ) l=NULL;
-	}
-	xrtSpinUnlock(&q->readyLock);
 	if ( l ) XS_PPostWake(l);
 	else XS_PWake(owner);
+}
+
+static XS_PAdmission XS_PReserveHttp(XS_PLane* l, uint64 now)
+{
+	XS_PGroup* g=l->group;
+	if ( g->maxOpen!=1 || !g->maxWait ) return XS_PReserve(g);
+	XS_PQuota* q=g->quota;
+	if ( xrtAtomic32Load(&q->open,XMEMORY_ACQUIRE) ) return XS_P_GROUP_FULL;
+	xrtSpinLock(&q->readyLock);
+	bool admitted=(q->ready==l || now>=q->turnUntil) && XS_PAdmit(&q->open,1);
+	if ( admitted ) q->turnUntil=0;
+	xrtSpinUnlock(&q->readyLock);
+	return admitted ? XS_PReserveStream(g) : XS_P_GROUP_FULL;
 }
 
 static void XS_PUnqueue(XS_PTx* t)
@@ -369,9 +397,7 @@ static void XS_PClosed(XS_PLink* p, xnetresult rc)
 	XS_PUncache(p);
 	--p->watch.lane->opened;
 	if ( !p->group->maxWait ) xrtAtomic32Store(&p->group->quota->trimRequested,0,XMEMORY_RELEASE);
-	XS_PRelease(p->group,p->trimClaimed);
-	if ( p->handoff ) xrtAtomic32FetchSub(&p->group->quota->handingOff,1,XMEMORY_RELEASE);
-	XS_PWakeAvailable(p->watch.lane);
+	XS_PRefundLink(p);
 	if ( p->wakeOnClose && XS_GenerationRetain(p->group->gen) ) XS_PPostWake(p->wakeOnClose);
 	if ( p->tx ) XS_PDrive(p->tx);
 	XS_PLinkRelease(p);
@@ -510,7 +536,7 @@ static int XS_PAcquire(XS_PTx* t, uint64 now)
 	 * on checkout, including timeouts shorter than the next timer tick. */
 	if ( p && now<p->expires ) { t->reused=true; XS_PUncache(p); }
 	else {
-		XS_PAdmission admission=XS_PReserve(g);
+		XS_PAdmission admission=XS_PReserveHttp(l,now);
 		if ( admission!=XS_P_GRANTED ) {
 			/* Prefer the expired match, then another idle link in this group. */
 			XS_PLink* stale=p ? p : l->idle;
@@ -519,7 +545,7 @@ static int XS_PAcquire(XS_PTx* t, uint64 now)
 				else stale=XS_PBorrowIdle(l,l->index);
 			}
 			if ( !stale && admission==XS_P_GROUP_FULL && !g->maxWait ) XS_PRequestIdle(l);
-			if ( !stale || !XS_PEvict(stale) || XS_PReserve(g)!=XS_P_GRANTED )
+			if ( !stale || !XS_PEvict(stale) || XS_PReserveHttp(l,now)!=XS_P_GRANTED )
 				return XS_PWait(t,XS_P_WAIT_SLOT,now);
 		}
 		p=xrtCalloc(1,sizeof(*p));

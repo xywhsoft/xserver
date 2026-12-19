@@ -16,6 +16,7 @@ typedef struct XS_PQuota {
 	xatomic32 open, waiting, trimRequested, readyCount, handingOff;
 	xspinlock readyLock;
 	struct XS_PLane* ready;
+	uint64 turnUntil; /* Under readyLock, for a single shared slot. */
 } XS_PQuota;
 
 static XS_PQuota* g_ProxyQuotas;

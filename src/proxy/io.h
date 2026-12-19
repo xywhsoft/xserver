@@ -122,12 +122,18 @@ static uint64 XS_PBufferCost(XS_PGroup* g)
 
 typedef enum { XS_P_GRANTED, XS_P_GROUP_FULL, XS_P_PROCESS_FULL } XS_PAdmission;
 
-static XS_PAdmission XS_PReserve(XS_PGroup* g)
+/* Called with the group slot already charged. */
+static XS_PAdmission XS_PReserveStream(XS_PGroup* g)
 {
-	if ( !XS_PAdmit(&g->quota->open,g->maxOpen) ) return XS_P_GROUP_FULL;
 	if ( XS_StreamReserve(XS_PBufferCost(g)) ) return XS_P_GRANTED;
 	xrtAtomic32FetchSub(&g->quota->open,1,XMEMORY_RELEASE);
 	return XS_P_PROCESS_FULL;
+}
+
+static XS_PAdmission XS_PReserve(XS_PGroup* g)
+{
+	if ( !XS_PAdmit(&g->quota->open,g->maxOpen) ) return XS_P_GROUP_FULL;
+	return XS_PReserveStream(g);
 }
 
 static void XS_PRelease(XS_PGroup* g, bool claimed)
