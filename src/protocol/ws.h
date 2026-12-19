@@ -28,7 +28,7 @@
 /* 每个 Worker 在本代只缓存一块空闲累积缓冲。正在拼接的消息独占自己的缓冲。 */
 typedef struct XS_WsCache {
 	unsigned char*	data;
-	size_t		capacity;
+	xatomic32	capacity;	/* 0 空闲槽，1..256 KiB 已发布，UINT32_MAX 正在取走 */
 } XS_WsCache;
 
 typedef struct XS_WsRuntime {
@@ -91,6 +91,7 @@ static void XS_WsCacheInit(XS_WsRuntime* rt)
 	if ( !limit ) return;
 	rt->pCaches = xrtCalloc(n, sizeof(*rt->pCaches));
 	if ( !rt->pCaches ) return;
+	for ( uint32 i = 0; i < n; ++i ) xrtAtomic32Init(&rt->pCaches[i].capacity, 0);
 	rt->iCacheCount = n;
 	rt->iCacheLimit = limit > XS_WS_MESSAGE_RETAIN_LIMIT ? XS_WS_MESSAGE_RETAIN_LIMIT : (size_t)limit;
 }
@@ -106,25 +107,45 @@ static void XS_WsRelease(XS_WsRuntime* pRuntime, size_t iBytes)
 	if ( g_XS_WsBudget.Limit ) (void)XS_ByteBudgetRelease(&g_XS_WsBudget, iBytes);
 }
 
-/* 仅由缓存所属 Worker 或已排空的代执行。 */
-static void XS_WsClearCache(XS_WsRuntime* rt, XS_WsCache* cache)
+/* 只有所属 Worker 发布缓冲。读者独占槽位后才读取指针，取出前禁止重新发布。
+ * 跨线程回收和本地复用竞争同一个槽位，失败时不等待。 */
+static unsigned char* XS_WsTakeCache(XS_WsCache* cache, size_t* capacity)
 {
-	if ( !cache->data ) return;
-	xrtFree(cache->data);
-	XS_WsRelease(rt, cache->capacity);
+	uint32 cap = xrtAtomic32Load(&cache->capacity, XMEMORY_RELAXED);
+	if ( !cap || cap == UINT32_MAX || !xrtAtomic32CompareExchange(&cache->capacity,
+	     &cap, UINT32_MAX, XMEMORY_ACQUIRE, XMEMORY_RELAXED) ) return NULL;
+	unsigned char* data = cache->data;
 	cache->data = NULL;
-	cache->capacity = 0;
+	*capacity = cap;
+	xrtAtomic32Store(&cache->capacity, 0, XMEMORY_RELEASE);
+	return data;
+}
+
+static bool XS_WsClearCache(XS_WsRuntime* rt, XS_WsCache* cache)
+{
+	size_t capacity;
+	unsigned char* data = XS_WsTakeCache(cache, &capacity);
+	if ( !data ) return false;
+	xrtFree(data);
+	XS_WsRelease(rt, capacity);
+	return true;
 }
 
 /* 两层额度都只要求能容纳当前消息。进程额度较小时退回单代多预留的部分。 */
 static size_t XS_WsReserve(XS_WsConn* c, size_t iMinimum, size_t iPreferred)
 {
-	XS_ByteBudget* service = &c->pRuntime->tMessageBudget;
+	XS_WsRuntime* rt = c->pRuntime;
+	XS_ByteBudget* service = &rt->tMessageBudget;
 	uint64 granted = XS_ByteBudgetReserveRange(service, iMinimum, iPreferred);
-	/* 短分片走内联区，堆消息扩容时也可能有另一连接刚交还的空闲块。 */
-	if ( !granted && c->pCache && c->pCache->data ) {
-		XS_WsClearCache(c->pRuntime, c->pCache);
-		granted = XS_ByteBudgetReserveRange(service, iMinimum, iPreferred);
+	/* 只在额度不足时回收，优先归还本地空闲块，够用即停。 */
+	if ( !granted && c->pCache ) {
+		if ( XS_WsClearCache(rt, c->pCache) )
+			granted = XS_ByteBudgetReserveRange(service, iMinimum, iPreferred);
+		for ( uint32 i = 0; !granted && i < rt->iCacheCount; ++i ) {
+			XS_WsCache* cache = &rt->pCaches[i];
+			if ( cache != c->pCache && XS_WsClearCache(rt, cache) )
+				granted = XS_ByteBudgetReserveRange(service, iMinimum, iPreferred);
+		}
 	}
 	if ( !granted || !g_XS_WsBudget.Limit ) return (size_t)granted;
 	uint64 shared = XS_ByteBudgetReserveRange(&g_XS_WsBudget, iMinimum, granted);
@@ -148,13 +169,14 @@ static void XS_WsReturnMessage(XS_WsConn* pConn)
 	XS_WsCache* cache = pConn->pCache;
 	pConn->iMsgSize = 0;
 	if ( !pConn->iMsgCap ) return;
-	if ( pConn->pMsg == pConn->message.bytes || !cache || cache->data ||
-	     pConn->iMsgCap > pConn->pRuntime->iCacheLimit ) {
+	if ( pConn->pMsg == pConn->message.bytes || !cache ||
+	     pConn->iMsgCap > pConn->pRuntime->iCacheLimit ||
+	     xrtAtomic32Load(&cache->capacity, XMEMORY_ACQUIRE) ) {
 		XS_WsMessageFree(pConn);
 		return;
 	}
 	cache->data = pConn->pMsg;
-	cache->capacity = pConn->iMsgCap;
+	xrtAtomic32Store(&cache->capacity, (uint32)pConn->iMsgCap, XMEMORY_RELEASE);
 	pConn->pMsg = NULL;
 	pConn->iMsgCap = 0;
 }
@@ -537,18 +559,19 @@ static bool XS_WsGrowMessage(XS_WsConn* c, xwsstream* stream, size_t needed)
 		return true;
 	}
 
-	XS_WsCache* cache = c->pCache;
-	if ( (!c->pMsg || c->pMsg == local) && cache && cache->data ) {
-		/* 缓存只接收超过内联容量的堆缓冲，整块已计费。 */
-		if ( c->iMsgCap ) {
-			memcpy(cache->data, local, c->iMsgSize);
-			XS_WsRelease(rt, c->iMsgCap);
+	if ( (!c->pMsg || c->pMsg == local) && c->pCache ) {
+		size_t capacity;
+		unsigned char* cached = XS_WsTakeCache(c->pCache, &capacity);
+		if ( cached ) {
+			/* 缓存只接收超过内联容量的堆缓冲，整块已计费。 */
+			if ( c->iMsgCap ) {
+				memcpy(cached, local, c->iMsgSize);
+				XS_WsRelease(rt, c->iMsgCap);
+			}
+			c->pMsg = cached;
+			c->iMsgCap = capacity;
+			if ( needed <= capacity ) return true;
 		}
-		c->pMsg = cache->data;
-		c->iMsgCap = cache->capacity;
-		cache->data = NULL;
-		cache->capacity = 0;
-		if ( needed <= c->iMsgCap ) return true;
 	}
 
 	size_t cap = c->iMsgCap < 4096 ? 4096 : c->iMsgCap;

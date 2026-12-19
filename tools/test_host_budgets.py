@@ -232,6 +232,42 @@ def cache_pressure(exe, packed):
             assert receive_frame(second) == (2, b'b'*256)
 
 
+def remote_cache_pressure(exe, packed):
+    source = WS_SOURCE + r'''
+void WsOpen(XS_HostInfo* host, xwsstream* ws) {
+    (void)host;
+    xrtWsStreamText(ws, xrtStrView(xrtNetWorkerIndex(xrtWsStreamWorker(ws)) ? "1" : "0"));
+}
+'''
+    with ws_site(exe, packed, process=0, service=4096, message=2048, source=source) as port:
+        with contextlib.ExitStack() as stack:
+            lanes = [[], []]
+            for _ in range(16):
+                c = stack.enter_context(connect_ws(port))
+                op, tag = receive_frame(c)
+                assert op == 1 and tag in (b'0', b'1')
+                lanes[int(tag)].append(c)
+                if all(lanes) and max(map(len, lanes)) >= 2:
+                    break
+            idle, busy = sorted(lanes, key=len)
+            assert idle and len(busy) >= 2, list(map(len, lanes))
+            # Leave a charged 1 KiB buffer on the worker with no new traffic.
+            send_frame(idle[0], 2, b'w'*1024)
+            assert receive_frame(idle[0]) == (2, b'w'*1024)
+            send_frame(idle[0], 9, b'ready')
+            assert receive_frame(idle[0]) == (10, b'ready')
+            for i, c in enumerate(busy[:2]):
+                send_frame(c, 2, bytes([i])*2048, final=False)
+                send_frame(c, 9, b'held')
+                reply = receive_frame(c)
+                assert reply == (10, b'held'), (i, reply)
+            for i, c in enumerate(busy[:2]):
+                send_frame(c, 0)
+                assert receive_frame(c) == (2, bytes([i])*2048)
+            send_frame(idle[0], 2, b'r'*1024)
+            assert receive_frame(idle[0]) == (2, b'r'*1024)
+
+
 def small_fragments(exe, packed):
     for process in (0, 1024):
         with ws_site(exe, packed, process=process, service=1024, message=1024) as port:
@@ -293,6 +329,9 @@ def main():
     for packed in (False, True):
         cache_pressure(exe, packed)
     print('PASS WS frees idle worker storage before rejecting active messages')
+    for packed in (False, True):
+        remote_cache_pressure(exe, packed)
+    print('PASS WS reclaims idle buffers from other workers under pressure')
     for packed in (False, True):
         small_fragments(exe, packed)
     print('PASS small WS fragments share the full budget and survive buffer growth')
