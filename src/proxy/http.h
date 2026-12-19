@@ -118,11 +118,12 @@ static void XS_PRequestReclaim(XS_PLane* l)
 
 /* On new demand, nudge one idle owner in this generation.
  * Only its own worker can inspect the list and decide whether to evict. */
-static void XS_PRequestIdle(XS_PLane* l)
+static void XS_PRequestIdle(XS_PLane* l, bool sweep)
 {
 	XS_PGroup* g=l->group;
+	if ( sweep && (l->registered || !l->opened || l->opened>=g->maxOpen || !g->maxIdle) ) return;
 	if ( xrtAtomic32Load(&g->quota->open,XMEMORY_ACQUIRE)<g->maxOpen ) {
-		XS_PRequestReclaim(l);
+		if ( !sweep ) XS_PRequestReclaim(l);
 		return;
 	}
 	if ( !g->maxIdle ) return;
@@ -130,11 +131,22 @@ static void XS_PRequestIdle(XS_PLane* l)
 	 * workers for each rejection while another request is outstanding. */
 	if ( !g->maxWait && (g->maxOpen==1 || xrtAtomic32Load(&g->quota->trimRequested,XMEMORY_ACQUIRE)) ) return;
 	uint32 n=xrtNetEngineWorkerCount(g->gen->pServer->Engine);
-	for ( uint32 step=1;step<n;++step ) {
+	if ( n<2 ) return;
+	/* Scan once per burst. A peer may become idle later, so a progressing
+	 * queue checks one peer per sweep, rotating after each miss. */
+	uint32 step=1, end=n;
+	if ( sweep && l->idleProbe ) {
+		step=l->idleProbe;
+		end=step+1;
+	}
+	if ( g->maxWait ) l->idleProbe=end<n ? end : 1;
+	for ( ;step<end;++step ) {
 		XS_PLane* owner=&g->lanes[(l->index+step)%n];
 		if ( !xrtAtomic32Load(&owner->cached,XMEMORY_RELAXED) ) continue;
-		if ( g->maxWait ) XS_PJoinReady(l);
-		else xrtAtomic32Store(&g->quota->trimRequested,1,XMEMORY_RELEASE);
+		if ( g->maxWait ) {
+			l->idleOwner=owner;
+			XS_PJoinReady(l);
+		} else xrtAtomic32Store(&g->quota->trimRequested,1,XMEMORY_RELEASE);
 		if ( XS_GenerationRetain(g->gen) ) XS_PPostWake(owner);
 		break;
 	}
@@ -150,6 +162,7 @@ static void XS_PUnlinkReady(XS_PLane* l)
 	l->readyNext->readyPrev=l->readyPrev;
 	l->readyPrev=l->readyNext=NULL;
 	l->registered=false;
+	l->idleOwner=NULL;
 	xrtAtomic32FetchSub(&q->readyCount,1,XMEMORY_RELEASE);
 }
 
@@ -230,11 +243,12 @@ static void XS_PUnqueue(XS_PTx* t)
 	t->waitPrev=NULL;
 	t->waitNext=NULL;
 	if ( first ) {
-		/* A local checkout can retire the request before an idle owner
-		 * sees the wake. A new dial already removed the registration. */
-		if ( l->registered && l->waitHead && l->opened ) l->deferIdle=true;
-		if ( !l->waitHead || l->opened ) XS_PLeaveReady(l);
-		else XS_PJoinReady(l); /* The previous head may have failed before dialing. */
+		/* A local reuse can beat the idle owner's wake. Keep its request
+		 * while both the backlog and the idle hint still exist. */
+		if ( !l->waitHead ) XS_PLeaveReady(l);
+		else if ( !l->opened ) XS_PJoinReady(l);
+		else if ( !l->idleOwner || !xrtAtomic32Load(&l->idleOwner->cached,XMEMORY_RELAXED) )
+			XS_PLeaveReady(l);
 		XS_PWake(l);
 	}
 }
@@ -261,10 +275,11 @@ static int XS_PWait(XS_PTx* t, XS_PWaitKind kind, uint64 now)
 			 * recent local grant serve it before taking a warm peer link.
 			 * A full sweep of waiting plus timer alignment can take two
 			 * ticks. Defer only when that fits in half the queue budget. */
-			l->deferIdle=l->opened && g->maxIdle && g->waitMs>=4*XS_PROXY_TICK_MS &&
-				now<l->lastGrant+XS_PROXY_TICK_MS &&
-				xrtAtomic32Load(&g->quota->open,XMEMORY_ACQUIRE)>=g->maxOpen;
-			if ( !l->deferIdle ) XS_PRequestIdle(l);
+			l->idleProbe=0;
+			if ( !l->opened || !g->maxIdle || g->waitMs<4*XS_PROXY_TICK_MS ||
+			     now>=l->lastGrant+XS_PROXY_TICK_MS ||
+			     xrtAtomic32Load(&g->quota->open,XMEMORY_ACQUIRE)<g->maxOpen )
+				XS_PRequestIdle(l,false);
 		}
 	}
 	return 0;
@@ -579,7 +594,7 @@ static int XS_PAcquire(XS_PTx* t, uint64 now)
 				if ( stale ) stale->trimClaimed=XS_StreamCoverShortage(XS_PBufferCost(g));
 				else stale=XS_PBorrowIdle(l,l->index);
 			}
-			if ( !stale && admission==XS_P_GROUP_FULL && !g->maxWait ) XS_PRequestIdle(l);
+			if ( !stale && admission==XS_P_GROUP_FULL && !g->maxWait ) XS_PRequestIdle(l,false);
 			if ( !stale || !XS_PEvict(stale) || XS_PReserveHttp(l,now)!=XS_P_GRANTED )
 				return XS_PWait(t,XS_P_WAIT_SLOT,now);
 		}
@@ -662,14 +677,9 @@ static void XS_PTick(XS_PWatch* w, uint64 now)
 		 * its last grant before asking peers to give up a live link. */
 		uint32 grace=g->waitMs/2;
 		if ( grace>4*XS_PROXY_TICK_MS ) grace=4*XS_PROXY_TICK_MS;
-		if ( w->lane->waitHead==t && now>=t->start+XS_PROXY_TICK_MS ) {
+		if ( w->lane->waitHead==t && now>=t->start+XS_PROXY_TICK_MS && now-t->start<g->waitMs ) {
 			if ( now>=w->lane->lastGrant+grace ) XS_PJoinReady(w->lane);
-			/* Even a progressing FIFO may need spare capacity. Check a
-			 * deferred request only after a full sweep of waiting. */
-			if ( w->lane->deferIdle ) {
-				w->lane->deferIdle=false;
-				if ( now-t->start<g->waitMs ) XS_PRequestIdle(w->lane);
-			}
+			else XS_PRequestIdle(w->lane,true);
 		}
 	} else if ( t->link && !t->link->connected ) {
 		if ( XS_PConnectExpired(t,now) ) t->error=504;

@@ -19,12 +19,13 @@ struct XS_PLane {
 	struct XS_PTx *waitHead, **waitTail;
 	struct XS_PLane *readyNext, *readyPrev;
 	xnetpost wake;
-	unsigned index, active, opened;
+	unsigned index, active, opened, idleProbe;
 	xatomic32 cached; /* Single writer. Other workers use the count only as a hint. */
 	uint64 lastGrant;
 	uint64 finished, cancelled, failures, reused, retries;
 	uint64 waitHistogram[18];
-	bool armed, registered, deferIdle;
+	bool armed, registered;
+	struct XS_PLane* idleOwner; /* Same generation. Only its cached count is shared. */
 };
 
 static bool XS_PLanes(XS_PGroup* g)

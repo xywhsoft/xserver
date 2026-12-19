@@ -696,46 +696,64 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
         self.assertLess(sorted(waits)[2], 25, waits)
 
     def test_queue_worker_expansion(self):
-        self.exercise_queue_worker_expansion(False)
+        self.exercise_queue_worker_expansion()
 
     def test_queue_worker_busy_owner(self):
-        self.exercise_queue_worker_expansion(True)
+        self.exercise_queue_worker_expansion(busy_owner=True)
 
-    def exercise_queue_worker_expansion(self, busy_owner):
-        # Keep both workers warm, then load only the first one. Even if
+    def test_queue_worker_late_idle(self):
+        self.exercise_queue_worker_expansion(late_idle=True)
+
+    def exercise_queue_worker_expansion(self, *, busy_owner=False, late_idle=False):
+        # Warm two workers, then load only the first one. Even if
         # its own link is making progress it should claim the idle slot.
         class DelayedBackend(Backend):
             disable_nagle_algorithm = True
 
             def do_GET(self):
-                time.sleep(.01)
+                time.sleep(.025 if late_idle else .01)
+                if late_idle and self.path == '/step' and not self.server.release.is_set():
+                    # Only this upstream can serve /step until we release the
+                    # other one. Allow several sweeps with no idle owner.
+                    self.server.steps += 1
+                    if self.server.steps == 6:
+                        self.server.release.set()
                 super().do_GET()
 
         self.back.RequestHandlerClass = DelayedBackend
-        self.cfg['engine'].update(workers=2)
+        workers = 4 if late_idle else 2
+        self.cfg['engine'].update(workers=workers)
         self.group.update(max_connections=2, max_waiting=24, queue_timeout=5000)
         if busy_owner:
             self.configure_local_pause(115)
         with self.running():
-            clients = [self.client() for _ in range(48)]
+            clients = [self.client() for _ in range(24 * workers)]
             for c in clients:
                 c.connect()
-            warm = [json.loads(self.get('/warm', c)[1])[1] for c in clients[:2]]
+            other = clients[workers - 1]
+            warm = [json.loads(self.get('/warm', c)[1])[1] for c in (clients[0], other)]
             self.assertNotEqual(*warm)
             if busy_owner:
-                # Local checkouts retire the first request for the idle slot
-                # before its owner returns to the event loop.
-                clients[1].request('GET', '/local.txt', headers={'Host': 'www.test'})
+                # Local checkouts can serve several requests before the
+                # idle owner returns to the event loop.
+                other.request('GET', '/local.txt', headers={'Host': 'www.test'})
                 self.wait_log(b'local request started')
-            for c in clients[::2]:
+            elif late_idle:
+                self.back.steps = 0
+                other.request('GET', '/wait', headers={'Host': 'api.test'})
+                self.assertTrue(self.back.entered.wait(1))
+            for c in clients[::workers]:
                 c.request('GET', '/step', headers={'Host': 'api.test'})
             ports = set()
-            for c in clients[::2]:
+            for c in clients[::workers]:
                 res = c.getresponse()
                 self.assertEqual(res.status, 200)
                 ports.add(json.loads(res.read())[1])
             if busy_owner:
-                self.assertEqual(clients[1].getresponse().read(), b'local')
+                self.assertEqual(other.getresponse().read(), b'local')
+            elif late_idle:
+                self.assertEqual(self.back.steps, 6)
+                self.assertEqual(json.loads(other.getresponse().read())[1], warm[1])
             self.assertIn(warm[0], ports)
             self.assertNotIn(warm[1], ports)
             self.assertEqual(len(ports), 2)
