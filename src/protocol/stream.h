@@ -102,17 +102,10 @@ static void* XS_StreamNew(XS_ListenerSlot* pSlot, xnetstream* pTcp, xtlsstream* 
 	XS_ServerGeneration* pGeneration;
 	if ( !(pTls ? XS_TlsAcquireConnection(pSlot, pTls, ppRuntime, &pGeneration) :
 		XS_ListenerSlotAcquireConnection(pSlot, 0, ppRuntime, &pGeneration)) ) return NULL;
-	if ( g_XS_StreamBudget.Limit && !XS_ByteBudgetReserve(&g_XS_StreamBudget, 1) ) {
-		XS_GenerationConnectionRelease(pGeneration);
-		return NULL;
-	}
-	bool reserved = !g_XS_StreamBuffers.Limit ||
-		XS_ByteBudgetReserve(&g_XS_StreamBuffers, pGeneration->iStreamBytes);
+	bool reserved = XS_StreamReserve(pGeneration->iStreamBytes);
 	XS_ConnRecord* pRecord = reserved ? xrtCalloc(1, iSize) : NULL;
 	if ( !pRecord ) {
-		if ( reserved && g_XS_StreamBuffers.Limit )
-			(void)XS_ByteBudgetRelease(&g_XS_StreamBuffers, pGeneration->iStreamBytes);
-		if ( g_XS_StreamBudget.Limit ) (void)XS_ByteBudgetRelease(&g_XS_StreamBudget, 1);
+		if ( reserved ) XS_StreamRefund(pGeneration->iStreamBytes, false);
 		XS_GenerationConnectionRelease(pGeneration);
 		return NULL;
 	}
@@ -137,8 +130,7 @@ static void XS_StreamFree(XS_ConnRecord* r)
 	XS_ScriptRuntime* pScript = r->pScript;
 	XS_ServerGeneration* pGeneration = r->pGeneration;
 	xrtFree(r);
-	if ( g_XS_StreamBuffers.Limit ) (void)XS_ByteBudgetRelease(&g_XS_StreamBuffers, pGeneration->iStreamBytes);
-	if ( g_XS_StreamBudget.Limit ) (void)XS_ByteBudgetRelease(&g_XS_StreamBudget, 1);
+	XS_StreamRefund(pGeneration->iStreamBytes, false);
 	XS_ScriptRelease(pScript);
 	XS_GenerationConnectionRelease(pGeneration);
 }

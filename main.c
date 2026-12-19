@@ -516,6 +516,7 @@ int main(int argc, char** argv)
 		goto StopTls;
 	}
 	if ( tApp.RetiredLimit ) g_XS_RetiredLimit = (uint32)tApp.RetiredLimit;
+	xrtAtomic64Init(&g_XS_StreamShortage, 0);
 	XS_ByteBudgetInit(&g_XS_StreamBuffers, (uint64)tApp.StreamBufferLimit);
 	/* 空闲回收和守卫快照也需要流计数，UINT64_MAX 不限制实际接入数量。 */
 	XS_ByteBudgetInit(&g_XS_StreamBudget, !tApp.StreamLimit && (tApp.IdleTrimBytes || g_GuardBus) ?

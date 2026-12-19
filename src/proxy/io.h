@@ -112,24 +112,22 @@ static size_t XS_PWriteLimit(XS_PGroup* g)
 	return limits.SendLimit>XS_PROXY_BUFFER ? limits.SendLimit : XS_PROXY_BUFFER;
 }
 
+static uint64 XS_PBufferCost(XS_PGroup* g)
+{
+	return g_XS_StreamBuffers.Limit ? XS_PROXY_BUFFER+XS_PWriteLimit(g) : 1;
+}
+
 static bool XS_PReserve(XS_PGroup* g)
 {
 	if ( !XS_PAdmit(&g->quota->open,g->maxOpen) ) return false;
-	if ( g_XS_StreamBudget.Limit && !XS_ByteBudgetReserve(&g_XS_StreamBudget,1) ) goto undo;
-	if ( g_XS_StreamBuffers.Limit && !XS_ByteBudgetReserve(&g_XS_StreamBuffers,XS_PROXY_BUFFER+XS_PWriteLimit(g)) ) {
-		if ( g_XS_StreamBudget.Limit ) XS_ByteBudgetRelease(&g_XS_StreamBudget,1);
-		goto undo;
-	}
-	return true;
-undo:
+	if ( XS_StreamReserve(XS_PBufferCost(g)) ) return true;
 	xrtAtomic32FetchSub(&g->quota->open,1,XMEMORY_RELEASE);
 	return false;
 }
 
-static void XS_PRelease(XS_PGroup* g)
+static void XS_PRelease(XS_PGroup* g, bool claimed)
 {
-	if ( g_XS_StreamBudget.Limit ) XS_ByteBudgetRelease(&g_XS_StreamBudget,1);
-	if ( g_XS_StreamBuffers.Limit ) XS_ByteBudgetRelease(&g_XS_StreamBuffers,XS_PROXY_BUFFER+XS_PWriteLimit(g));
+	XS_StreamRefund(XS_PBufferCost(g),claimed);
 	xrtAtomic32FetchSub(&g->quota->open,1,XMEMORY_RELEASE);
 }
 

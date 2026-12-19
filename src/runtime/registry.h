@@ -43,9 +43,49 @@ typedef struct XS_ConnRegistry {
 
 static XS_ByteBudget g_XS_StreamBudget, g_XS_StreamBuffers;
 static XS_ByteBudget g_XS_HttpBodies, g_XS_WsBudget;
+static xatomic64 g_XS_StreamShortage; /* 仅用于请求回收空闲上游，不替代准入计数 */
 static xmutex* g_XS_RegistryLock;
 static XS_ConnRegistry* g_XS_Registries;
 static XS_ConnRegistry* g_XS_Scan;	/* 主线程游标，Unit 在管理锁内修正 */
+
+/* 进程额度由前端和上游共用。一次拒绝只请求腾出当前缺口，并发重试取
+ * 最大缺口，避免一次排队把所有组的连接池清空。仅缺连接名额时用 1 表示。 */
+static bool XS_StreamReserve(uint64 bytes)
+{
+	uint64 limit = g_XS_StreamBuffers.Limit;
+	if ( limit && bytes > limit ) return false;
+	if ( !g_XS_StreamBudget.Limit || XS_ByteBudgetReserve(&g_XS_StreamBudget, 1) ) {
+		if ( !limit || XS_ByteBudgetReserve(&g_XS_StreamBuffers, bytes) ) return true;
+		if ( g_XS_StreamBudget.Limit ) XS_ByteBudgetRelease(&g_XS_StreamBudget, 1);
+	}
+	uint64 available = limit ? limit - xrtAtomic64Load(&g_XS_StreamBuffers.Used, XMEMORY_RELAXED) : 0;
+	uint64 need = limit && bytes > available ? bytes - available : 1;
+	uint64 old = xrtAtomic64Load(&g_XS_StreamShortage, XMEMORY_RELAXED);
+	while ( old < need && !xrtAtomic64CompareExchange(&g_XS_StreamShortage, &old, need,
+		XMEMORY_RELAXED, XMEMORY_RELAXED) ) {}
+	return false;
+}
+
+/* 自然关闭的流和准备逐出的空闲上游共同抵扣缺口。逐出只认领一次，
+ * 传输终态才归还真正的连接和缓冲额度。 */
+static bool XS_StreamCoverShortage(uint64 bytes)
+{
+	uint64 need = xrtAtomic64Load(&g_XS_StreamShortage, XMEMORY_RELAXED);
+	while ( need ) {
+		uint64 left = need > bytes ? need - bytes : 0;
+		if ( xrtAtomic64CompareExchange(&g_XS_StreamShortage, &need, left,
+			XMEMORY_RELAXED, XMEMORY_RELAXED) ) return true;
+	}
+	return false;
+}
+
+static void XS_StreamRefund(uint64 bytes, bool claimed)
+{
+	if ( !g_XS_StreamBudget.Limit && !g_XS_StreamBuffers.Limit ) return;
+	if ( !claimed ) XS_StreamCoverShortage(bytes);
+	if ( g_XS_StreamBuffers.Limit ) XS_ByteBudgetRelease(&g_XS_StreamBuffers, bytes);
+	if ( g_XS_StreamBudget.Limit ) XS_ByteBudgetRelease(&g_XS_StreamBudget, 1);
+}
 
 static void XS_RegistryInterval(XS_ConnRegistry* p, uint64 ms)
 {

@@ -272,6 +272,58 @@ class Proxy(unittest.TestCase):
                 self.assertEqual(self.get('/post', c, method='POST', body=b)[1], b'sample')
             self.assertEqual(self.get('/invalid', c)[0].status, 502)
 
+    def test_idle_link_global_budget(self):
+        # One downstream plus one upstream consumes either process-wide limit.
+        # An idle connection in a different group must yield to the waiting group.
+        self.s['upstreams']['second'] = dict(self.group, queue_timeout=1000)
+        self.group['queue_timeout'] = 1000
+        self.route['upstream'] = 'second'
+        for workers, key, value in [(1, 'stream_limit', 2), (3, 'stream_limit', 2),
+                                    (2, 'stream_buffer_limit', (2 << 20) + (256 << 10))]:
+            self.cfg['engine'] = {'workers': workers, key: value}
+            with self.subTest(workers=workers, limit=key), self.running():
+                with contextlib.closing(self.client()) as c:
+                    for host in ('api.test', 'www.test', 'api.test'):
+                        response, data = self.get('/api/other', c, host)
+                        self.assertEqual(response.status, 200, host)
+                        peer = json.loads(data)[1]
+                        self.assertEqual(json.loads(self.get('/api/again', c, host)[1])[1], peer)
+
+    def test_active_link_global_budget(self):
+        self.cfg['engine'].update(workers=2, stream_limit=3)
+        self.s['upstreams']['second'] = dict(self.group, queue_timeout=1200)
+        self.route['upstream'] = 'second'
+        with self.running():
+            first, second = self.client(), self.client()
+            first.request('GET', '/wait', headers={'Host': 'api.test'})
+            self.assertTrue(self.back.entered.wait(1))
+            second.request('GET', '/api/other', headers={'Host': 'www.test'})
+            # The pending request cannot reclaim an active link.
+            self.assertFalse(select.select([first.sock, second.sock], [], [], .15)[0])
+            self.back.release.set()
+            self.assertEqual(json.loads(first.getresponse().read())[0], '/wait')
+            self.assertEqual(json.loads(second.getresponse().read())[0], '/api/other')
+
+    def test_idle_link_frontend_admission(self):
+        self.cfg['engine'].update(stream_limit=2)
+        with self.running():
+            first = self.client()
+            self.assertEqual(self.get('/empty', first)[0].status, 204)
+            # Only the pool can give back a slot while the first client stays open.
+            deadline = time.monotonic() + 1.5
+            while True:
+                with contextlib.closing(self.client()) as second:
+                    try:
+                        reply, data = self.get('/local.txt', second, 'www.test')
+                    except ConnectionError:
+                        if time.monotonic() >= deadline:
+                            self.fail('idle upstream blocked admission of a local client')
+                        time.sleep(.05)
+                        continue
+                    self.assertEqual((reply.status, data), (200, b'local'))
+                    break
+            self.assertEqual(self.get('/local.txt', first, 'www.test')[1], b'local')
+
     def test_no_queue_cross_site(self):
         self.group.update(max_connections=1, max_waiting=0, max_idle_per_worker=1)
         for workers in (1, 3):

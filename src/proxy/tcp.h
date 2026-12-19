@@ -17,7 +17,7 @@ static void XS_PRelayDrop(XS_PRelay* p)
 	if ( --p->refs ) return;
 	if ( p->wire[1].tcp ) XS_PDrop(p->wire[1]);
 	XS_PDrop(p->wire[0]);
-	XS_PRelease(p->group);
+	XS_PRelease(p->group,false);
 	XS_TcpRecordRelease(p->record);
 	xrtFree(p);
 }
@@ -139,7 +139,7 @@ static bool XS_PRelayAccept(XS_TcpRuntime* rt,XS_ConnRecord* r)
 	else XS_PAbort(p->wire[0]);
 	return true;
 fail:
-	XS_PRelease(g);
+	XS_PRelease(g,false);
 	xrtFree(p);
 	return false;
 }

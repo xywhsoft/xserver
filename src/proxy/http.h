@@ -16,7 +16,7 @@ typedef struct XS_PLink {
 	XS_PTx* tx;
 	uint64 expires, turnEnd;
 	unsigned site, refs, trim, served;
-	bool connected, eof, closed, paused;
+	bool connected, eof, closed, paused, trimClaimed;
 } XS_PLink;
 
 struct XS_PTx {
@@ -199,7 +199,9 @@ static void XS_PUncache(XS_PLink* p)
 static void XS_PIdle(XS_PWatch* w, uint64 now)
 {
 	XS_PLink* p=(XS_PLink*)w;
-	if ( now>=p->expires || XS_GenerationIsRetired(p->group->gen) ||
+	if ( xrtAtomic64Load(&g_XS_StreamShortage,XMEMORY_RELAXED) )
+		p->trimClaimed=XS_StreamCoverShortage(XS_PBufferCost(p->group));
+	if ( p->trimClaimed || now>=p->expires || XS_GenerationIsRetired(p->group->gen) ||
 	     p->trim!=xrtAtomic32Load(&p->group->quota->trim,XMEMORY_RELAXED) ||
 	     (!w->lane->waitHead && xrtAtomic32Load(&p->group->quota->readyCount,XMEMORY_ACQUIRE)) ) {
 		XS_PUncache(p);
@@ -270,7 +272,7 @@ static void XS_PClosed(XS_PLink* p)
 	p->closed=true;
 	XS_PUncache(p);
 	--p->watch.lane->opened;
-	XS_PRelease(p->group);
+	XS_PRelease(p->group,p->trimClaimed);
 	XS_PWakeAvailable(p->watch.lane);
 	if ( p->tx ) XS_PDrive(p->tx);
 	XS_PLinkRelease(p);
@@ -385,7 +387,7 @@ static int XS_PAcquire(XS_PTx* t, uint64 now)
 		p=xrtCalloc(1,sizeof(*p));
 		if ( !p || !XS_GenerationRetain(g->gen) ) {
 			xrtFree(p);
-			XS_PRelease(g);
+			XS_PRelease(g,false);
 			return 503;
 		}
 		p->watch.lane=l;
@@ -395,7 +397,7 @@ static int XS_PAcquire(XS_PTx* t, uint64 now)
 		p->site=t->client->iSite;
 		p->refs=1;
 		if ( !XS_PDial(p,l) ) {
-			XS_PRelease(g);
+			XS_PRelease(g,false);
 			XS_GenerationRelease(g->gen);
 			xrtFree(p);
 			return 502;
