@@ -7,7 +7,21 @@
 #include "src/core/config.h"
 #include "src/core/appnode.h"
 #include "src/runtime/generation.h"
-#include "src/runtime/byte_budget.h"
+
+/* Count sweep attempts and optionally let the next HTTP request win the race. */
+static unsigned registryCas;
+static bool takeNextRequest;
+static bool registry_compare(xatomic32* state, uint32* expected, uint32 value,
+	xmemoryorder success, xmemoryorder failure)
+{
+	++registryCas;
+	if ( takeNextRequest ) xrtAtomic32Store(state, 0, XMEMORY_RELEASE);
+	return xrtAtomic32CompareExchange(state, expected, value, success, failure);
+}
+
+#define xrtAtomic32CompareExchange registry_compare
+#include "src/runtime/registry.h"
+#undef xrtAtomic32CompareExchange
 #define XS_VFS_IMPLEMENTATION
 #include "src/core/xs_vfs.h"
 #define XS_PACK_IMPLEMENTATION
@@ -572,6 +586,41 @@ static void check_lzma_entry_read(void)
 	puts("PASS whole-entry marked/unmarked LZMA, cache CRC, three allocation failures and short reads without leaks");
 }
 
+/* A retired connection without a completed proxy response stays read-only. */
+static void check_proxy_sweep(void)
+{
+	XS_ServerGeneration gen = {0};
+	XS_ConnRegistry reg = {0};
+	XS_ConnRecord conn = {0};
+	conn.pGeneration = &gen;
+	gen.iRetiredAt = 100;
+	xrtAtomic32Init(&gen.tRetired, 0);
+	xrtAtomic32Init(&conn.tApplicationIdle, 0);
+	xrtAtomic32Init(&conn.tProxyIdle, 1);
+	assert(XS_RegistryDue(&reg, &conn, 100) == XS_SWEEP_IDLE);
+	assert(xrtAtomic32Load(&conn.tProxyIdle, XMEMORY_ACQUIRE) == 1);
+
+	xrtAtomic32Store(&gen.tRetired, 2, XMEMORY_RELEASE);
+	xrtAtomic32Store(&conn.tProxyIdle, 0, XMEMORY_RELEASE);
+	registryCas = 0;
+	assert(XS_RegistryDue(&reg, &conn, 101) == XS_SWEEP_IDLE);
+	assert(registryCas == 0);
+
+	xrtAtomic32Store(&conn.tProxyIdle, 1, XMEMORY_RELEASE);
+	assert(XS_RegistryDue(&reg, &conn, 101) == XS_SWEEP_CLOSE);
+	assert(xrtAtomic32Load(&conn.tProxyIdle, XMEMORY_ACQUIRE) == 2);
+	assert(XS_RegistryDue(&reg, &conn, 100 + XS_STREAM_DRAIN_MS) == XS_SWEEP_ABORT);
+	assert(registryCas == 1);
+
+	xrtAtomic32Store(&conn.tProxyIdle, 1, XMEMORY_RELEASE);
+	takeNextRequest = true;
+	assert(XS_RegistryDue(&reg, &conn, 102) == XS_SWEEP_IDLE);
+	takeNextRequest = false;
+	assert(xrtAtomic32Load(&conn.tProxyIdle, XMEMORY_ACQUIRE) == 0);
+	assert(registryCas == 2);
+	puts("PASS retired proxy sweep claims idle connections once and skips busy connections");
+}
+
 static void check_labels(void)
 {
 	const char text[] = "a\xc2\xa2\xe7\xab\x99\xf0\x9f\x8c\x8d";
@@ -599,6 +648,7 @@ int main(void)
 	assert(XS_U64Range(10, 0, 10));
 	assert(!XS_TextValid("a\0b", 3, 3));
 	assert(xrtMemDebugEnable(true));
+	check_proxy_sweep();
 	check_labels();
 	check_window_url();
 	check_config_ownership();

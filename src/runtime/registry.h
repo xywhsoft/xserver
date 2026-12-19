@@ -177,10 +177,11 @@ static XS_SweepMode XS_RegistryDue(XS_ConnRegistry* p, XS_ConnRecord* r, uint64 
 		uint64 age=now>=gen->iRetiredAt ? now-gen->iRetiredAt : 0;
 		if ( p->iRetireMs && age>=p->iRetireMs )
 			return age-p->iRetireMs>=XS_STREAM_DRAIN_MS ? XS_SWEEP_ABORT : XS_SWEEP_CLOSE;
-		/* Race the next HTTP head only at a completed response boundary. */
-		uint32 expected=1;
-		if ( xrtAtomic32CompareExchange(&r->tProxyIdle,&expected,2,
-		     XMEMORY_ACQ_REL,XMEMORY_ACQUIRE) || expected==2 )
+		/* 只有反代响应完成后才与下一个请求争用。普通连接不写入状态，
+		 * 读到空闲后仍须确认 Worker 没有先取走这个请求边界。 */
+		uint32 phase = xrtAtomic32Load(&r->tProxyIdle, XMEMORY_ACQUIRE);
+		if ( (phase == 1 && xrtAtomic32CompareExchange(&r->tProxyIdle, &phase, 2,
+		     XMEMORY_ACQ_REL, XMEMORY_ACQUIRE)) || phase == 2 )
 			return age>=XS_STREAM_DRAIN_MS ? XS_SWEEP_ABORT : XS_SWEEP_CLOSE;
 	}
 	if ( xrtAtomic32Load(&r->tApplicationIdle, XMEMORY_ACQUIRE) ) return XS_SWEEP_IDLE;
