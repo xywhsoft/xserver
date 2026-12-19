@@ -108,6 +108,31 @@ def rejected_fragment(exe, packed):
             assert receive_frame(second) == (2, b'c'*4096)
 
 
+def bounded_growth(exe, packed):
+    # A power-of-two allocation would exceed the remaining process budget.
+    for limit in (513, 6000):
+        with ws_site(exe, packed, process=limit, service=8192, message=8192) as port:
+            with connect_ws(port) as sock:
+                data = b'a'*limit
+                send_frame(sock, 2, data[:-1], final=False)
+                send_frame(sock, 0, data[-1:])
+                assert receive_frame(sock) == (2, data)
+                send_frame(sock, 2, data+b'b')
+                opcode, payload = receive_frame(sock)
+                assert opcode == 8 and int.from_bytes(payload[:2], 'big') == 1013
+
+    # Leave exactly 1904 bytes free in the service budget.
+    with ws_site(exe, packed, process=0, service=6000, message=6000) as port:
+        with connect_ws(port) as first, connect_ws(port) as second:
+            send_frame(first, 2, b'a'*4096, final=False)
+            send_frame(first, 9, b'barrier')
+            assert receive_frame(first) == (10, b'barrier')
+            send_frame(second, 2, b'b'*1904)
+            assert receive_frame(second) == (2, b'b'*1904)
+            send_frame(first, 0)
+            assert receive_frame(first) == (2, b'a'*4096)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--exe', type=Path, required=True)
@@ -116,6 +141,9 @@ def main():
     for packed in (False, True):
         rejected_fragment(exe, packed)
     print('PASS rejected WS fragments release memory before close acknowledgement')
+    for packed in (False, True):
+        bounded_growth(exe, packed)
+    print('PASS WS growth respects actual payload and both memory ceilings')
     with tempfile.TemporaryDirectory(prefix='xs-host-budgets-') as raw:
         site = Path(raw)
         (site/'http.c').write_bytes((ROOT/'release/script/http_main.c').read_bytes())

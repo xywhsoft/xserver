@@ -57,9 +57,12 @@ static int32 race_acquire(ptr data)
 			xrtSleep(0);
 			XS_GenerationConnectionRelease(generation);
 		}
-		if ( XS_ByteBudgetReserve(&shared_budget, 3) ) {
+		uint64 held = i % 2 ? XS_ByteBudgetReserveRange(&shared_budget, 2, 6) :
+			(XS_ByteBudgetReserve(&shared_budget, 3) ? 3 : 0);
+		if ( held ) {
+			assert(held >= 2 && held <= 6);
 			assert(xrtAtomic64Load(&shared_budget.Used, XMEMORY_ACQUIRE) <= shared_budget.Limit);
-			assert(XS_ByteBudgetRelease(&shared_budget, 3));
+			assert(XS_ByteBudgetRelease(&shared_budget, held));
 		}
 	}
 	return 0;
@@ -116,6 +119,12 @@ static void check_lifetimes(void)
 	XS_ByteBudgetInit(&shared_budget, 7);
 	assert(!XS_ByteBudgetReserve(&shared_budget, UINT64_MAX));
 	assert(!XS_ByteBudgetRelease(&shared_budget, 1));
+	assert(XS_ByteBudgetReserveRange(&shared_budget, 4, 3) == 0);
+	assert(XS_ByteBudgetReserveRange(&shared_budget, 2, 4) == 4);
+	assert(!XS_ByteBudgetReserve(&shared_budget, 4));
+	assert(XS_ByteBudgetReserveRange(&shared_budget, 4, 8) == 0);
+	assert(XS_ByteBudgetReserveRange(&shared_budget, 3, UINT64_MAX) == 3);
+	assert(XS_ByteBudgetRelease(&shared_budget, 7));
 	for ( unsigned round = 0; round < 40; round++ ) {
 		XS_ServerInfo server = {0};
 		XS_ServerGeneration* generation = XS_GenerationCreate(&server);

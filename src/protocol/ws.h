@@ -67,12 +67,15 @@ static bool XS_WsConnRetain(XS_WsConn* pConn)
 	return pConn != NULL && xrtRefRetain(&pConn->tReg.iReferences) > 0;
 }
 
-static bool XS_WsReserve(XS_WsRuntime* pRuntime, size_t iBytes)
+/* 两层额度都只要求能容纳当前消息。进程额度较小时退回单代多预留的部分。 */
+static size_t XS_WsReserve(XS_WsRuntime* pRuntime, size_t iMinimum, size_t iPreferred)
 {
-	if ( !XS_ByteBudgetReserve(&pRuntime->tMessageBudget, iBytes) ) return false;
-	if ( !g_XS_WsBudget.Limit || XS_ByteBudgetReserve(&g_XS_WsBudget, iBytes) ) return true;
-	(void)XS_ByteBudgetRelease(&pRuntime->tMessageBudget, iBytes);
-	return false;
+	XS_ByteBudget* service = &pRuntime->tMessageBudget;
+	uint64 granted = XS_ByteBudgetReserveRange(service, iMinimum, iPreferred);
+	if ( !granted || !g_XS_WsBudget.Limit ) return (size_t)granted;
+	uint64 shared = XS_ByteBudgetReserveRange(&g_XS_WsBudget, iMinimum, granted);
+	if ( shared < granted ) (void)XS_ByteBudgetRelease(service, granted - shared);
+	return (size_t)shared;
 }
 
 static void XS_WsRelease(XS_WsRuntime* pRuntime, size_t iBytes)
@@ -472,11 +475,13 @@ static void XS_WsOnMessageData(xwsstream* pStream, xbytesview Data, ptr pData)
 			iNewCap *= 2u;
 		}
 		if ( (uint64)iNewCap > iLimit ) iNewCap = (size_t)iLimit;
-		size_t iReservation = iNewCap - pConn->iMsgCap;
-		if ( !XS_WsReserve(pConn->pRuntime, iReservation) ) {
+		size_t iReservation = XS_WsReserve(pConn->pRuntime,
+			iNeeded - pConn->iMsgCap, iNewCap - pConn->iMsgCap);
+		if ( !iReservation ) {
 			XS_WsRejectMessage(pConn, pStream, 1013, XRT_STR_LITERAL("message memory budget"));
 			goto Done;
 		}
+		iNewCap = pConn->iMsgCap + iReservation;
 		pNew = (unsigned char*)xrtRealloc(pConn->pMsg, iNewCap);
 		if ( pNew == NULL ) {
 			XS_WsRelease(pConn->pRuntime, iReservation);
