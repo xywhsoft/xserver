@@ -51,7 +51,6 @@ extern bool g_XS_VfsDisabled;
 
 /* VFS 契约（xs_vfs.h 已在 main.c 以实现宏包含，这里仅声明） */
 extern bool XS_VfsActive(void);
-extern const unsigned char* XS_VfsReadAll(const char* sRelPath, size_t* pSize);
 extern int XS_VfsLookup(const char* sRelPath);
 extern uint64_t XS_VfsEntrySize(int iEntry);
 extern const unsigned char* XS_VfsEntryData(int iEntry, size_t* pSize);

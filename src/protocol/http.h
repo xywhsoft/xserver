@@ -62,7 +62,6 @@ typedef struct XS_HttpHostHdrs {
 	bool			bScript;
 	xroot			pRoot;		/* 锚定 host 根，所有静态文件操作都在根内解析 */
 	char*			sBlob;		/* 持久分配，随 runtime 释放 */
-	size_t			iBlobSize;
 	xhttpfield		arrFields[XS_HTTP_MAX_EXTRA_FIELDS];
 	uint32			iCount;
 } XS_HttpHostHdrs;
@@ -1741,7 +1740,6 @@ static XS_HttpHostHdrs* XS_HttpHdrCacheBuild(
 		return pHdrs;
 	}
 	pHdrs->sBlob = sBlob;
-	pHdrs->iBlobSize = iUsed;
 	pHdrs->iCount = (uint32)iCount;
 	return pHdrs;
 

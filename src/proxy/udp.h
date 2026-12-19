@@ -9,7 +9,7 @@ typedef struct XS_PMap {
 	XS_PGroup group;
 	XS_PDatagram** buckets;
 	uint32 perIp, maxPacket, rate, used[2];
-	uint64 window, drops;
+	uint64 window;
 	bool wildcard;
 } XS_PMap;
 
@@ -45,7 +45,6 @@ static bool XS_PPacket(XS_PMap* m,const xnetudpmessage* packet,unsigned directio
 	}
 	if ( (packet->Flags&XNET_UDP_MESSAGE_TRUNCATED) || packet->Size>m->maxPacket ||
 	     m->used[direction]>=m->rate ) {
-		++m->drops;
 		return false;
 	}
 	++m->used[direction];
@@ -89,15 +88,13 @@ static void XS_PDatagramReply(xnetudp* udp,const xnetudpmessage* msg,ptr data)
 	XS_PMap* m=d->map;
 	if ( d->closing || XS_GenerationIsRetired(m->group.gen) ||
 	     !xrtNetAddrEqual(&msg->Remote,&m->group.endpoint.addr) || !XS_PPacket(m,msg,1) ) return;
-	xnetresult rc;
 	if ( m->wildcard ) {
 		xnetdgramcontrol control={0};
 		control.Flags=XNET_DGRAM_CONTROL_SOURCE;
 		control.Source=d->local;
 		control.Source.Port=0;
-		rc=xrtNetUdpSendMsg(d->listener,&d->remote,&control,msg->Data,msg->Size);
-	} else rc=xrtNetUdpSendTo(d->listener,&d->remote,msg->Data,msg->Size);
-	if ( rc!=XNET_RESULT_OK ) ++m->drops;
+		(void)xrtNetUdpSendMsg(d->listener,&d->remote,&control,msg->Data,msg->Size);
+	} else (void)xrtNetUdpSendTo(d->listener,&d->remote,msg->Data,msg->Size);
 }
 
 static const xnetudpevents g_PDatagramEvents={
@@ -161,8 +158,8 @@ static void XS_PDatagramSend(XS_PMap* m,xnetudp* udp,const xnetudpmessage* msg)
 {
 	if ( !XS_PPacket(m,msg,0) ) return;
 	XS_PDatagram* d=XS_PMapping(m,udp,msg);
-	if ( !d ) { ++m->drops; return; }
+	if ( !d ) return;
 	d->last=XS_IdleNow();
-	if ( xrtNetUdpSend(d->socket,msg->Data,msg->Size)!=XNET_RESULT_OK ) ++m->drops;
+	(void)xrtNetUdpSend(d->socket,msg->Data,msg->Size);
 }
 #endif

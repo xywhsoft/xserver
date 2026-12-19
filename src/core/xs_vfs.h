@@ -43,9 +43,6 @@ int XS_VfsLookup(const char* sRelPath);
 
 /* 读取条目全部内容：首次访问解压（LZMA）并缓存，之后直接返回缓存视图。
  * 返回借用指针（进程期内有效，勿释放），*pSize 收长度；失败 NULL。 */
-const unsigned char* XS_VfsReadAll(const char* sRelPath, size_t* pSize);
-
-/* 按条目号的缓存读取（HTTP 静态路径用：Lookup 一次 + 命中读内容） */
 const unsigned char* XS_VfsEntryData(int iEntry, size_t* pSize);
 
 /* 条目元信息（Content-Length / 路径核对用） */
@@ -87,7 +84,6 @@ typedef struct XS_VfsHeader {
 
 typedef struct XS_VfsEntry {
 	char* sPath;             /* 规范相对路径（字典序） */
-	uint32_t PathLen;
 	uint8_t  Method;          /* 0=STORE 1=LZMA */
 	uint64_t DataOffset;      /* 相对归档头 */
 	uint32_t CompSize;
@@ -318,7 +314,6 @@ bool XS_VfsBootstrap(void)
 			if ( pE->sPath == NULL ) goto fail;
 			memcpy(pE->sPath, pIndex + iPos, uPathLen);
 			pE->sPath[uPathLen] = 0;
-			pE->PathLen = uPathLen;
 			iPos += uPathLen;
 			pE->Method = pIndex[iPos];
 			if ( pE->Method > 1 ) goto fail;                /* 仅 0=STORE 1=LZMA */
@@ -539,13 +534,6 @@ static const unsigned char* XS_VfsEntryRead(int iEntry, size_t* pSize, bool* pFu
 const unsigned char* XS_VfsEntryData(int iEntry, size_t* pSize)
 {
 	return XS_VfsEntryRead(iEntry, pSize, NULL);
-}
-
-const unsigned char* XS_VfsReadAll(const char* sRelPath, size_t* pSize)
-{
-	int iEntry = XS_VfsLookup(sRelPath);
-	if ( iEntry < 0 ) return NULL;
-	return XS_VfsEntryData(iEntry, pSize);
 }
 
 #endif /* XS_VFS_IMPLEMENTATION */
