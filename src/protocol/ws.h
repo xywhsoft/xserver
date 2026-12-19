@@ -566,15 +566,21 @@ static bool XS_WsGrowMessage(XS_WsConn* c, xwsstream* stream, size_t needed)
 		return true;
 	}
 
-	size_t cap = c->iMsgCap < 4096 ? 4096 : c->iMsgCap;
-	while ( cap < needed ) {
-		if ( cap > SIZE_MAX / 2 ) {
-			cap = needed;
-			break;
+	/* 收齐时只需实际长度。仍要累积时从内联区大小起步，
+	 * 避免刚超过内联区的分片一次占用 4 KiB。 */
+	size_t cap = needed;
+	if ( needed < c->message.limit ) {
+		cap = c->iMsgCap;
+		if ( cap < sizeof(c->message.bytes) ) cap = sizeof(c->message.bytes);
+		while ( cap < needed ) {
+			if ( cap > SIZE_MAX / 2 ) {
+				cap = needed;
+				break;
+			}
+			cap *= 2u;
 		}
-		cap *= 2u;
+		if ( cap > c->message.limit ) cap = c->message.limit;
 	}
-	if ( cap > c->message.limit ) cap = c->message.limit;
 	if ( (!c->pMsg || c->pMsg == local) && c->pCache ) {
 		size_t capacity;
 		/* 一次收齐可直接复用更大的空闲块。还要等后续数据时，

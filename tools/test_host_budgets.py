@@ -274,28 +274,31 @@ void WsOpen(XS_HostInfo* host, xwsstream* ws) {
 
 
 def small_fragments(exe, packed):
-    for process in (0, 1024):
-        with ws_site(exe, packed, process=process, service=1024, message=1024) as port:
+    # Keep 16 messages live at once, both inside and above inline capacity.
+    for size, process in [(64, 0), (64, 1024), (1024, 0), (1024, 16384),
+                          (2048, 0), (2048, 32768)]:
+        budget = size * 16
+        with ws_site(exe, packed, process=process, service=budget, message=budget) as port:
             with contextlib.ExitStack() as stack:
                 peers = [stack.enter_context(connect_ws(port)) for _ in range(16)]
                 for i, peer in enumerate(peers):
-                    send_frame(peer, 2, bytes([i])*64, final=False)
+                    send_frame(peer, 2, bytes([i])*size, final=False)
                     send_frame(peer, 9, b'held')
-                    assert receive_frame(peer) == (10, b'held'), (process, i)
+                    assert receive_frame(peer) == (10, b'held'), (size, process, i)
                 with connect_ws(port) as excess:
                     send_frame(excess, 2, b'x')
                     opcode, data = receive_frame(excess)
                     assert opcode == 8 and int.from_bytes(data[:2], 'big') == 1013
                 for i, peer in reversed(list(enumerate(peers))):
                     send_frame(peer, 0)
-                    assert receive_frame(peer) == (2, bytes([i])*64)
+                    assert receive_frame(peer) == (2, bytes([i])*size)
                     send_frame(peer, 9, b'done')
                     assert receive_frame(peer) == (10, b'done')
                 # Newly available space must cover the whole message,
                 # including its prefix when the accumulator goes to the heap.
                 send_frame(peers[0], 2, b'a'*64, final=False)
-                send_frame(peers[0], 0, b'b'*960)
-                assert receive_frame(peers[0]) == (2, b'a'*64+b'b'*960)
+                send_frame(peers[0], 0, b'b'*(budget-64))
+                assert receive_frame(peers[0]) == (2, b'a'*64+b'b'*(budget-64))
 
     # Alternate a tiny prefix and a larger suffix on a warm worker.
     with ws_site(exe, packed, process=0, service=65536, message=8192) as port:
