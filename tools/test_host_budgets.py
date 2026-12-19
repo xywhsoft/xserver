@@ -85,11 +85,11 @@ def upgrade_ws(sock):
 
 
 @contextlib.contextmanager
-def ws_site(exe, packed, *, process, service, message, source=WS_SOURCE):
+def ws_site(exe, packed, *, process, service, message, source=WS_SOURCE, workers=2):
     with tempfile.TemporaryDirectory(prefix='xs-ws-budgets-') as raw:
         site = Site(exe, Path(raw))
         (site.site/'app.c').write_text(source, encoding='utf-8')
-        site.data = {'engine': {'workers': 2, 'ws_memory_limit': process}, 'services': [
+        site.data = {'engine': {'workers': workers, 'ws_memory_limit': process}, 'services': [
             {'class': 'ws', 'name': 'ws', 'ip': '127.0.0.1', 'port': site.port,
              'ws_message_limit': message, 'ws_memory_limit': service, 'devfile': 'app.c'}]}
         with site.running(packed=packed, ready=False):
@@ -196,6 +196,42 @@ void WsText(XS_HostInfo* host, xwsstream* ws, xstrview text) {
                 assert code == 8 and int.from_bytes(data[:2], 'big') == 1009
 
 
+def cache_pressure(exe, packed):
+    # One worker keeps all reservations and the idle block on the same owner.
+    with ws_site(exe, packed, process=0, service=2048, message=1024, workers=1) as port:
+        with contextlib.ExitStack() as stack:
+            peers = [stack.enter_context(connect_ws(port)) for _ in range(8)]
+            send_frame(peers[0], 2, b'w'*1024)
+            assert receive_frame(peers[0]) == (2, b'w'*1024)
+            for i, c in enumerate(peers):
+                send_frame(c, 2, bytes([i])*256, final=False)
+                send_frame(c, 9, b'held')
+                assert receive_frame(c) == (10, b'held'), i
+            with connect_ws(port) as excess:
+                send_frame(excess, 2, b'x')
+                op, data = receive_frame(excess)
+                assert op == 8 and int.from_bytes(data[:2], 'big') == 1013
+            for i, c in enumerate(peers):
+                send_frame(c, 0)
+                assert receive_frame(c) == (2, bytes([i])*256)
+
+    # A different peer can refill the cache while a heap message is growing.
+    with ws_site(exe, packed, process=0, service=8192, message=6144, workers=1) as port:
+        with connect_ws(port) as first, connect_ws(port) as second:
+            send_frame(first, 2, b'a'*4096, final=False)
+            send_frame(first, 9, b'held')
+            assert receive_frame(first) == (10, b'held')
+            send_frame(second, 2, b'w'*2048)
+            assert receive_frame(second) == (2, b'w'*2048)
+            send_frame(second, 2, b'b'*256, final=False)
+            send_frame(second, 9, b'held')
+            assert receive_frame(second) == (10, b'held')
+            send_frame(first, 0, b'c'*2048)
+            assert receive_frame(first) == (2, b'a'*4096+b'c'*2048)
+            send_frame(second, 0)
+            assert receive_frame(second) == (2, b'b'*256)
+
+
 def small_fragments(exe, packed):
     for process in (0, 1024):
         with ws_site(exe, packed, process=process, service=1024, message=1024) as port:
@@ -254,6 +290,9 @@ def main():
     for packed in (False, True):
         single_frame_growth(exe, packed)
     print('PASS split single-frame messages fit their combined memory budget')
+    for packed in (False, True):
+        cache_pressure(exe, packed)
+    print('PASS WS frees idle worker storage before rejecting active messages')
     for packed in (False, True):
         small_fragments(exe, packed)
     print('PASS small WS fragments share the full budget and survive buffer growth')

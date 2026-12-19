@@ -100,21 +100,36 @@ static bool XS_WsConnRetain(XS_WsConn* pConn)
 	return pConn != NULL && xrtRefRetain(&pConn->tReg.iReferences) > 0;
 }
 
-/* 两层额度都只要求能容纳当前消息。进程额度较小时退回单代多预留的部分。 */
-static size_t XS_WsReserve(XS_WsRuntime* pRuntime, size_t iMinimum, size_t iPreferred)
-{
-	XS_ByteBudget* service = &pRuntime->tMessageBudget;
-	uint64 granted = XS_ByteBudgetReserveRange(service, iMinimum, iPreferred);
-	if ( !granted || !g_XS_WsBudget.Limit ) return (size_t)granted;
-	uint64 shared = XS_ByteBudgetReserveRange(&g_XS_WsBudget, iMinimum, granted);
-	if ( shared < granted ) (void)XS_ByteBudgetRelease(service, granted - shared);
-	return (size_t)shared;
-}
-
 static void XS_WsRelease(XS_WsRuntime* pRuntime, size_t iBytes)
 {
 	(void)XS_ByteBudgetRelease(&pRuntime->tMessageBudget, iBytes);
 	if ( g_XS_WsBudget.Limit ) (void)XS_ByteBudgetRelease(&g_XS_WsBudget, iBytes);
+}
+
+/* 仅由缓存所属 Worker 或已排空的代执行。 */
+static void XS_WsClearCache(XS_WsRuntime* rt, XS_WsCache* cache)
+{
+	if ( !cache->data ) return;
+	xrtFree(cache->data);
+	XS_WsRelease(rt, cache->capacity);
+	cache->data = NULL;
+	cache->capacity = 0;
+}
+
+/* 两层额度都只要求能容纳当前消息。进程额度较小时退回单代多预留的部分。 */
+static size_t XS_WsReserve(XS_WsConn* c, size_t iMinimum, size_t iPreferred)
+{
+	XS_ByteBudget* service = &c->pRuntime->tMessageBudget;
+	uint64 granted = XS_ByteBudgetReserveRange(service, iMinimum, iPreferred);
+	/* 短分片走内联区，堆消息扩容时也可能有另一连接刚交还的空闲块。 */
+	if ( !granted && c->pCache && c->pCache->data ) {
+		XS_WsClearCache(c->pRuntime, c->pCache);
+		granted = XS_ByteBudgetReserveRange(service, iMinimum, iPreferred);
+	}
+	if ( !granted || !g_XS_WsBudget.Limit ) return (size_t)granted;
+	uint64 shared = XS_ByteBudgetReserveRange(&g_XS_WsBudget, iMinimum, granted);
+	if ( shared < granted ) (void)XS_ByteBudgetRelease(service, granted - shared);
+	return (size_t)shared;
 }
 
 static void XS_WsMessageFree(XS_WsConn* pConn)
@@ -513,7 +528,7 @@ static bool XS_WsGrowMessage(XS_WsConn* c, xwsstream* stream, size_t needed)
 	unsigned char* local = c->message.bytes;
 	if ( needed <= sizeof(c->message.bytes) ) {
 		size_t extra = needed - c->iMsgCap;
-		if ( !XS_WsReserve(rt, extra, extra) ) {
+		if ( !XS_WsReserve(c, extra, extra) ) {
 			XS_WsRejectMessage(c, stream, 1013, XRT_STR_LITERAL("message memory budget"));
 			return false;
 		}
@@ -545,7 +560,7 @@ static bool XS_WsGrowMessage(XS_WsConn* c, xwsstream* stream, size_t needed)
 		cap *= 2u;
 	}
 	if ( cap > c->message.limit ) cap = c->message.limit;
-	size_t extra = XS_WsReserve(rt, needed - c->iMsgCap, cap - c->iMsgCap);
+	size_t extra = XS_WsReserve(c, needed - c->iMsgCap, cap - c->iMsgCap);
 	if ( !extra ) {
 		XS_WsRejectMessage(c, stream, 1013, XRT_STR_LITERAL("message memory budget"));
 		return false;
@@ -953,12 +968,8 @@ static void XS_WsUnit(void* data)
 	if ( pRuntime == NULL ) {
 		return;
 	}
-	for ( uint32 i = 0; i < pRuntime->iCacheCount; ++i ) {
-		XS_WsCache* cache = &pRuntime->pCaches[i];
-		if ( !cache->data ) continue;
-		xrtFree(cache->data);
-		XS_WsRelease(pRuntime, cache->capacity);
-	}
+	for ( uint32 i = 0; i < pRuntime->iCacheCount; ++i )
+		XS_WsClearCache(pRuntime, &pRuntime->pCaches[i]);
 	xrtFree(pRuntime->pCaches);
 	xrtFree(pRuntime->sProtocol);
 	XS_TlsTableUnit(&pRuntime->tTls);
