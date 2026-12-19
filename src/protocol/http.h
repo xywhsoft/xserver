@@ -75,7 +75,6 @@ typedef struct XS_HttpRecord {
 	xhttp1head		tHead;
 	xhttp1body		tBody;		/* 探测 chunked 边界后重置，交给回调 */
 	xhttp1bodyplan		tPlan;
-	xhttpfield		arrTrailers[XS_HTTP_MAX_TRAILERS];
 	size_t			iBodyReserved;
 	unsigned char*		pHeadData;	/* pin 住 Head 借用的原始字节，覆盖 body 等待期 */
 	size_t			iHeadCapacity;
@@ -231,24 +230,27 @@ static bool XS_HttpPinHead(XS_HttpRecord* pRec, xhttp1errorinfo* pErr)
 {
 	xhttp1head* h = &pRec->tHead;
 	size_t iBytes = h->Bytes, count = h->FieldCount;
-	size_t fields = count * sizeof(xhttpfield);
 	const xnetbuf* pBuf = XS_HttpBuffer(pRec);
 	xnetspan span;
 
-	/* 解析时用栈上字段表。只把实际字段与头部字节一起保留，供跨回调使用。 */
-	if ( !pBuf || !iBytes || count > XS_HTTP_MAX_FIELDS || iBytes > SIZE_MAX - fields ) return false;
-	if ( pRec->iHeadCapacity < fields + iBytes ) {
-		unsigned char* data = xrtRealloc(pRec->pHeadData, fields + iBytes);
+	/* 仅分块请求在实际头字段与原始字节之间预留 trailer 表。
+	 * 这三段随同一块对齐的内存跨回调存活，复制时只读取已解析的字段。 */
+	if ( !pBuf || !iBytes || count > XS_HTTP_MAX_FIELDS ) return false;
+	size_t trailers = (h->Flags & XHTTP1_CHUNKED) ? XS_HTTP_MAX_TRAILERS : 0;
+	size_t table = (count + trailers) * sizeof(xhttpfield);
+	if ( iBytes > SIZE_MAX - table ) return false;
+	if ( pRec->iHeadCapacity < table + iBytes ) {
+		unsigned char* data = xrtRealloc(pRec->pHeadData, table + iBytes);
 		if ( !data ) return false;
 		pRec->pHeadData = data;
-		pRec->iHeadCapacity = fields + iBytes;
+		pRec->iHeadCapacity = table + iBytes;
 	}
-	unsigned char* data = pRec->pHeadData + fields;
+	unsigned char* data = pRec->pHeadData + table;
 	xhttpfield* saved = (xhttpfield*)pRec->pHeadData;
 	if ( xrtNetBufFront(pBuf, &span) && span.Size >= iBytes ) {
 		const char* dst = (const char*)data;
 		memcpy(data, span.Data, iBytes);
-		memcpy(saved, h->Fields, fields);
+		memcpy(saved, h->Fields, count * sizeof(*saved));
 		h->Fields = saved;
 		h->FieldCapacity = count;
 		bool ok = XS_HttpPinView(&h->Method, span.Data, dst, iBytes) &&
@@ -931,6 +933,14 @@ static int XS_HttpProbeChunked(XS_HttpRecord* r, size_t avail)
 	return avail == limit ? 413 : 0;
 }
 
+static bool XS_HttpInitBody(XS_HttpRecord* r, const xhttp1bodylimits* limits)
+{
+	bool chunked = r->tPlan.Mode == XHTTP1_BODY_CHUNKED;
+	xhttpfield* trailers = chunked ? r->tHead.Fields + r->tHead.FieldCount : NULL;
+	return xrtHttp1BodyInit(&r->tBody, &r->tPlan, trailers,
+		chunked ? XS_HTTP_MAX_TRAILERS : 0, limits);
+}
+
 /* 只给当前请求记账。定长在头部完成时全额预留，分块等待时含未闭合的
  * trailer，完成时严格截到首条消息末尾，不能计入同批到达的下一条请求。 */
 static int XS_HttpBodyReady(XS_HttpRecord* r, size_t* wire)
@@ -948,8 +958,7 @@ static int XS_HttpBodyReady(XS_HttpRecord* r, size_t* wire)
 		ready = XS_HttpProbeChunked(r, avail);
 		if ( ready > 1 ) return ready;
 		*wire = ready ? (size_t)r->tBody.WireBytes : avail;
-		if ( ready && !xrtHttp1BodyInit(&r->tBody, &r->tPlan, r->arrTrailers,
-			XS_HTTP_MAX_TRAILERS, &r->pRuntime->tBodyLimits) ) return 500;
+		if ( ready && !XS_HttpInitBody(r, &r->pRuntime->tBodyLimits) ) return 500;
 	}
 	if ( g_XS_HttpBodies.Limit && *wire > r->iBodyReserved ) {
 		if ( !XS_ByteBudgetReserve(&g_XS_HttpBodies, *wire - r->iBodyReserved) ) return 503;
@@ -1308,8 +1317,7 @@ static int XS_HttpBegin(XS_HttpRecord* r)
 	xhttp1bodylimits limits=rt->tBodyLimits;
 	if ( r->route && r->route->bodyLimit ) limits.MaxBody=r->route->bodyLimit;
 	if ( r->tPlan.Mode == XHTTP1_BODY_FIXED && r->tPlan.Length > limits.MaxBody ) return 413;
-	if ( !xrtHttp1BodyInit(&r->tBody, &r->tPlan, r->arrTrailers, XS_HTTP_MAX_TRAILERS,
-		&limits) ) return 400;
+	if ( !XS_HttpInitBody(r, &limits) ) return 400;
 	if ( r->route && r->tPlan.Mode!=XHTTP1_BODY_NONE ) {
 		if ( r->route->stream && g_XS_HttpBodies.Limit ) {
 			size_t window=r->tPlan.Mode==XHTTP1_BODY_FIXED && r->tPlan.Length<XS_PROXY_WINDOW ?

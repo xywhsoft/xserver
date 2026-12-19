@@ -375,6 +375,40 @@ class Proxy(unittest.TestCase):
             self.assertIn(b'\r\n\r\n' + SMALL_BODY + b'HTTP/1.1 200', packet)
             self.assertTrue(packet.endswith(b'local'))
 
+    def test_trailer_storage(self):
+        def fields(count):
+            return b''.join(b'X-End-%d: yes\r\n' % i for i in range(count))
+
+        class Trailers(Backend):
+            def do_GET(self):
+                if self.path not in ('/eight', '/nine'):
+                    return super().do_GET()
+                self.wfile.write(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n'
+                                 b'2\r\nok\r\n0\r\n' + fields(8 if self.path == '/eight' else 9) + b'\r\n')
+
+        self.back.RequestHandlerClass = Trailers
+        self.cfg['engine']['workers'] = 1
+        self.route.update(stream_request=True)
+        with self.running():
+            c = self.client()
+            for _ in range(3):
+                self.assertEqual(self.get('/eight', c)[1], b'ok')
+                self.assertEqual(self.get('/empty', c)[0].status, 204)
+            with self.assertRaises(http.client.IncompleteRead):
+                self.get('/nine', c)
+            for path, host in [(b'/post', b'api.test'), (b'/api/post', b'www.test')]:
+                prefix = (b'POST ' + path + b' HTTP/1.1\r\nHost: ' + host +
+                          b'\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n')
+                with connect(self.front) as s, s.makefile('rb') as r:
+                    s.sendall(prefix + fields(8) + b'\r\nGET /empty HTTP/1.1\r\nHost: api.test\r\n\r\n')
+                    self.assertIn(b'200 OK', r.readline())
+                    self.assertEqual(http.client.parse_headers(r)['Content-Length'], '2')
+                    self.assertEqual(r.read(2), b'ok')
+                    self.assertIn(b'204 No Content', r.readline())
+                    http.client.parse_headers(r)
+                    s.sendall(prefix + fields(9) + b'\r\n')
+                    self.assertIn(b'400 ', r.readline())
+
     def test_pipeline(self):
         with self.running(), connect(self.front) as s:
             s.sendall(b'GET /chunks HTTP/1.1\r\nHost: api.test\r\n\r\n'
