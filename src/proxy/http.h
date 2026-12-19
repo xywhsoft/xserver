@@ -34,7 +34,6 @@ struct XS_PTx {
 	XS_POutput request, response;
 	xhttp1bodyplan plan;
 	xhttp1body reader;
-	xhttpfield trailers[XS_HTTP_MAX_TRAILERS];
 	uint64 start, lastRead, lastUpload, lastWrite;
 	size_t queuedDown, queuedUp, bufferedBody;
 	int error;
@@ -515,7 +514,7 @@ static int XS_PReadHead(XS_PTx* t)
 		xrtAtomic64Store(&t->client->tReadDeadline,0,XMEMORY_RELEASE);
 	}
 	if ( !XS_PResponseHead(&t->response.bytes,&h,t->plan,t->closeClient,t->client->route,p->peer) ||
-	     !xrtHttp1BodyInit(&t->reader,&t->plan,t->trailers,XS_HTTP_MAX_TRAILERS,NULL) ) return -1;
+	     !xrtHttp1BodyInit(&t->reader,&t->plan,NULL,0,NULL) ) return -1;
 	t->responseDone=xrtHttp1BodyDone(&t->reader) || t->plan.Mode==XHTTP1_BODY_NONE;
 	return XS_PConsume(p->wire,h.Bytes) ? 1 : -1;
 }
@@ -670,6 +669,7 @@ static void XS_PFinish(XS_PTx* t)
 			"HTTP/1.1 %d Proxy Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",t->error);
 		(void)XS_HttpSend(&r->tReg,response,(size_t)n);
 	}
+	xrtFree(t->reader.Trailers);
 	xrtStrBufFree(&t->request.bytes);
 	xrtStrBufFree(&t->response.bytes);
 	xrtFree(t);

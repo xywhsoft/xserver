@@ -184,9 +184,22 @@ static int XS_PBody(XS_PWire src, xhttp1body* body, xhttp1bodyplan plan,
 		xhttp1errorinfo err;
 		xhttp1bodystatus status=xrtHttp1BodyRead(body,(xbytesview){bytes+consumed,n-consumed},
 			eof && n==avail,&used,&data,&err);
-		if ( status==XHTTP1_BODY_ERROR || status==XHTTP1_BODY_FIELDS || used>n-consumed )
+		if ( status==XHTTP1_BODY_ERROR || used>n-consumed )
 			return status==XHTTP1_BODY_ERROR && err.Code==XHTTP1_ERROR_BODY_TOO_LARGE ? -2 : -1;
 		consumed+=used;
+		if ( status==XHTTP1_BODY_FIELDS ) {
+			/* Chunked requests already have pinned storage. Only an upstream
+			 * response with actual trailers needs a table owned by PFinish.
+			 * XRT leaves the full trailer block unconsumed for the retry. */
+			if ( body->TrailerCapacity || !body->TrailerCount ||
+			     body->TrailerCount>XS_HTTP_MAX_TRAILERS ) return -1;
+			xhttpfield* fields=xrtMalloc(body->TrailerCount*sizeof(*fields));
+			if ( !fields || !xrtHttp1BodyTrailers(body,fields,body->TrailerCount) ) {
+				xrtFree(fields);
+				return -1;
+			}
+			continue;
+		}
 		if ( status==XHTTP1_BODY_DATA && data.Size ) {
 			if ( data.Size>consumed-payload ) return -1;
 			if ( data.Data!=bytes+payload ) memmove(bytes+payload,data.Data,data.Size);
