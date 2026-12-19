@@ -108,9 +108,6 @@ static char* XS_AcmeDupN(const char* sText, size_t iSize)
 #include <xrt/acme_dns.h>
 #include <xrt/acme_dns_ali.h>
 
-/* 与 core/api.h 的契约声明一致（config.h 先于 api.h 包含）。 */
-XRT_API bool xsTlsRefresh(const char* sServerName, char* sErr, size_t iErrCap);
-
 /* ---------------- 小工具 ---------------- */
 
 static char* XS_AcmeDup(const char* sText)

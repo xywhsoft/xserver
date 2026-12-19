@@ -30,6 +30,8 @@ static void XS_ServersDrain(XS_App* pApp)
 	uint32 i;
 
 	XS_ReloadQuiesce();
+	/* 禁止刷新进入提交区，等已进入的读者退出后再撤销槽位。 */
+	XS_TopologyStopAccepting();
 	for ( i = 0; i < pApp->ServerCount; i++ ) {
 		XS_ServerInfo* pServer = pApp->Servers[i];
 
@@ -47,7 +49,6 @@ static void XS_ServersDrain(XS_App* pApp)
 			XS_ScriptQuiesceHost(pServer->DefaultHost);
 		}
 	}
-	XS_TopologyStopAccepting();
 }
 
 static void XS_ShutdownServers(XS_App* pApp)

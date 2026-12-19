@@ -561,7 +561,6 @@ typedef struct XS_TlsEntry {
 typedef struct XS_TlsTable {
 	XS_TlsEntry*		pEntries;	/* 热替换时整体换指向（原子语义见 Refresh） */
 	uint32			iCount;
-	xmutex*			pLock;		/* Select（worker 线程）与 Refresh（任意线程）互斥 */
 } XS_TlsTable;
 
 /* 与 HTTP/WS 共用 xrt authority 规则匹配 SNI（xbytesview 非零结尾）。 */
@@ -585,34 +584,21 @@ static bool XS_TlsNameMatch(const char* sHostList, xbytesview tName)
 	return false;
 }
 
-static bool XS_TlsSelect(ptr pContext, const xtlsserverrequest* pRequest, xtlsserverchoice* pChoice)
+/* 调用者持有槽锁，返回前将身份引用交给 XRT 持有。 */
+static bool XS_TlsSelect(const XS_TlsTable* pTable, const xtlsserverrequest* pRequest, xtlsserverchoice* pChoice)
 {
-	XS_TlsTable* pTable = (XS_TlsTable*)pContext;
-	bool bFound = false;
 	uint32 i;
 
-	if ( pTable->pLock != NULL ) {
-		xrtMutexLock(pTable->pLock);
-	}
 	if ( pRequest->ServerName.Size > 0 ) {
 		for ( i = 0; i < pTable->iCount; i++ ) {
 			if ( pTable->pEntries[i].pHost->Host != NULL &&
 			     XS_TlsNameMatch(pTable->pEntries[i].pHost->Host, pRequest->ServerName) ) {
-				pChoice->Identity = pTable->pEntries[i].pIdentity;
-				bFound = true;
-				break;
+				return xrtTlsServerChoiceSetIdentityV1(pChoice, pTable->pEntries[i].pIdentity);
 			}
 		}
 	}
-	/* 无匹配：回落第一项（优先 DefaultHost，否则为首个可用 vhost 身份）。 */
-	if ( !bFound && pTable->iCount > 0 ) {
-		pChoice->Identity = pTable->pEntries[0].pIdentity;
-		bFound = true;
-	}
-	if ( pTable->pLock != NULL ) {
-		xrtMutexUnlock(pTable->pLock);
-	}
-	return bFound;
+	/* 未匹配 SNI 时优先默认站点，否则使用首个可用身份。 */
+	return pTable->iCount && xrtTlsServerChoiceSetIdentityV1(pChoice, pTable->pEntries[0].pIdentity);
 }
 
 /* listener 跨 generation 复用时，TLS selector 也必须经稳定槽位取当前表。 */
@@ -686,10 +672,7 @@ static bool XS_TlsTableBuild(XS_ServerInfo* pServer, XS_TlsTable* pTable, char* 
 		return false;
 	}
 	pTable->pEntries = (XS_TlsEntry*)xrtCalloc(1, iEntriesBytes);
-	pTable->pLock = pTable->pEntries != NULL ? xrtMutexCreate() : NULL;
-	if ( pTable->pEntries == NULL || pTable->pLock == NULL ) {
-		xrtFree(pTable->pEntries);
-		pTable->pEntries = NULL;
+	if ( pTable->pEntries == NULL ) {
 		snprintf(sErr, iErrCap, "out of memory");
 		return false;
 	}
@@ -703,12 +686,8 @@ static bool XS_TlsTableBuild(XS_ServerInfo* pServer, XS_TlsTable* pTable, char* 
 	if ( pServer->DefaultHost->Enabled && pServer->DefaultHost->TlsCert != NULL ) {
 		pTable->pEntries[pTable->iCount].pHost = pServer->DefaultHost;
 		pTable->pEntries[pTable->iCount].pIdentity = XS_TlsLoadHost(pServer->DefaultHost, sErr, iErrCap);
-		if ( pTable->pEntries[pTable->iCount].pIdentity == NULL && sErr[0] != '\0' ) {
-			return false;
-		}
-		if ( pTable->pEntries[pTable->iCount].pIdentity != NULL ) {
-			pTable->iCount++;
-		}
+		if ( !pTable->pEntries[pTable->iCount].pIdentity ) return false;
+		pTable->iCount++;
 	}
 	for ( i = 0; i < pServer->HostCount; i++ ) {
 		if ( !pServer->Hosts[i]->Enabled ) continue;
@@ -723,12 +702,8 @@ static bool XS_TlsTableBuild(XS_ServerInfo* pServer, XS_TlsTable* pTable, char* 
 		}
 		pTable->pEntries[pTable->iCount].pHost = pServer->Hosts[i];
 		pTable->pEntries[pTable->iCount].pIdentity = XS_TlsLoadHost(pServer->Hosts[i], sErr, iErrCap);
-		if ( pTable->pEntries[pTable->iCount].pIdentity == NULL && sErr[0] != '\0' ) {
-			return false;
-		}
-		if ( pTable->pEntries[pTable->iCount].pIdentity != NULL ) {
-			pTable->iCount++;
-		}
+		if ( !pTable->pEntries[pTable->iCount].pIdentity ) return false;
+		pTable->iCount++;
 	}
 	return true;
 }
@@ -741,10 +716,6 @@ static void XS_TlsTableUnit(XS_TlsTable* pTable)
 		if ( pTable->pEntries[i].pIdentity != NULL ) {
 			xrtTlsIdentityRelease(pTable->pEntries[i].pIdentity);
 		}
-	}
-	if ( pTable->pLock != NULL ) {
-		xrtMutexDestroy(pTable->pLock);
-		pTable->pLock = NULL;
 	}
 	xrtFree(pTable->pEntries);
 	memset(pTable, 0, sizeof(*pTable));
