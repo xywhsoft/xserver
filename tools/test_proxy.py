@@ -1690,6 +1690,11 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
         self.full.update(stream_request=True)
         self.group.update(write_idle_timeout=5, access_log=True)
         with self.running(), connect(self.front) as s, s.makefile('rb') as f:
+            # Start the backend handler before the 5 ms upload deadline.
+            # Keep the same downstream socket so the worker can reuse this link.
+            s.sendall(b'GET /empty HTTP/1.1\r\nHost: api.test\r\n\r\n')
+            self.assertIn(b'204 No Content', f.readline())
+            http.client.parse_headers(f)
             s.sendall(b'POST /slow HTTP/1.1\r\nHost: api.test\r\nContent-Length: 2\r\n\r\na')
             self.assertTrue(self.back.entered.wait(2))
             time.sleep(.012)
