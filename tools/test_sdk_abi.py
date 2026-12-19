@@ -11,7 +11,7 @@ BASELINE = ROOT/'tools/sdk_abi_x64.json'
 FIELDS = {
     'XS_ReloadResult': 'Id State Revision Target Message',
     'XS_HostInfo': 'Enabled Name Host Path DevLang DevFile TlsCA TlsCert TlsKey State Runtime Server Custom DevInc DevLib RuntimeLock',
-    'XS_ServerInfo': 'Enabled Class Name IP Port TLS PortTLS IPTLS Backlog RecvLimit DefaultHost HostCount Hosts State Runtime Engine Custom Generation ConfigOwner PortBound',
+    'XS_ServerInfo': 'Enabled Class Name IP Port TLS PortTLS IPTLS Backlog RecvLimit DefaultHost HostCount Hosts State Runtime Engine Custom Generation ConfigOwner PortBound PortAuto',
     'XS_HttpReq': 'tcp tls head body host server',
     'XS_StreamConn': 'tcp tls',
 }

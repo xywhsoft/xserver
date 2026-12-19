@@ -45,6 +45,7 @@
   "XS_ServerInfo.Generation": 120,
   "XS_ServerInfo.ConfigOwner": 128,
   "XS_ServerInfo.PortBound": 136,
+  "XS_ServerInfo.PortAuto": 138,
   "XS_HttpReq.size": 48,
   "XS_HttpReq.tcp": 0,
   "XS_HttpReq.tls": 8,

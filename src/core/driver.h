@@ -208,6 +208,8 @@ static bool XS_ServerPrepare(XS_ServerInfo* s, bool bindEndpoint, bool initial, 
 		XS_ServerDriverUnit(s);
 		return false;
 	}
+	/* 复用监听器的候选也必须在脚本 Init 前看到实际端口。 */
+	if ( d.Start ) s->PortBound = s->Port;
 	s->State = XS_RUN_STARTING;
 	return true;
 }

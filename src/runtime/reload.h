@@ -559,6 +559,50 @@ static void XS_ReloadQuiesce(void)
 	}
 }
 
+/* 在线换代直接继承同名服务的端口。仅删除、停用等情况需要查历史。
+ * 仅控制线程访问，提交后才记录，容量按一份最大拓扑限制。 */
+typedef struct XS_PortHistory {
+	char* sName;
+	uint16 iPort;
+} XS_PortHistory;
+
+static XS_PortHistory g_XS_PortHistory[XS_CONFIG_SERVERS_LIMIT];
+static uint32 g_XS_PortCount, g_XS_PortNext;
+
+static void XS_ReloadResolvePort(const XS_ServerInfo* pOld, XS_ServerInfo* pNew)
+{
+	if ( !pNew->Enabled || !pNew->PortAuto ) return;
+	if ( pOld && pOld->PortAuto && pOld->PortBound ) {
+		pNew->Port = pOld->PortBound;
+		return;
+	}
+	for ( uint32 i = 0; i < g_XS_PortCount; ++i ) {
+		if ( !strcmp(g_XS_PortHistory[i].sName, pNew->Name) ) {
+			pNew->Port = g_XS_PortHistory[i].iPort;
+			return;
+		}
+	}
+}
+
+static void XS_ReloadRememberPort(const XS_ServerInfo* s)
+{
+	if ( !s->PortAuto || !s->PortBound ) return;
+	for ( uint32 i = 0; i < g_XS_PortCount; ++i ) {
+		if ( !strcmp(g_XS_PortHistory[i].sName, s->Name) ) {
+			g_XS_PortHistory[i].iPort = s->PortBound;
+			return;
+		}
+	}
+	char* name = xrtStrDup(s->Name);
+	if ( !name ) return;
+	XS_PortHistory* entry = &g_XS_PortHistory[g_XS_PortNext];
+	xrtFree(entry->sName);
+	entry->sName = name;
+	entry->iPort = s->PortBound;
+	g_XS_PortNext = (g_XS_PortNext + 1) % XS_CONFIG_SERVERS_LIMIT;
+	if ( g_XS_PortCount < XS_CONFIG_SERVERS_LIMIT ) ++g_XS_PortCount;
+}
+
 static void XS_ReloadRuntimeUnit(void)
 {
 	XS_ReloadQuiesce();
@@ -568,6 +612,11 @@ static void XS_ReloadRuntimeUnit(void)
 	if ( g_XS_Reload.pLock != NULL ) xrtMutexDestroy(g_XS_Reload.pLock);
 	xrtFree(g_XS_Reload.sConfigPath);
 	memset(&g_XS_Reload, 0, sizeof(g_XS_Reload));
+	for ( uint32 i = 0; i < g_XS_PortCount; ++i ) {
+		xrtFree(g_XS_PortHistory[i].sName);
+		g_XS_PortHistory[i].sName = NULL;
+	}
+	g_XS_PortCount = g_XS_PortNext = 0;
 }
 
 static bool XS_StrEq(const char* a, const char* b)
@@ -603,7 +652,8 @@ static bool XS_ServerConfigEquals(XS_ServerInfo* pA, XS_ServerInfo* pB)
 	if ( strcmp(pA->Class, pB->Class) != 0 || !XS_StrEq(pA->Name, pB->Name) ||
 	     pA->Enabled != pB->Enabled ||
 	     !XS_StrEq(pA->IP, pB->IP) || !XS_StrEq(pA->IPTLS, pB->IPTLS) ||
-	     pA->Port != pB->Port || pA->TLS != pB->TLS || pA->PortTLS != pB->PortTLS ||
+	     pA->PortAuto != pB->PortAuto || pA->Port != pB->Port ||
+	     pA->TLS != pB->TLS || pA->PortTLS != pB->PortTLS ||
 	     pA->Backlog != pB->Backlog || pA->RecvLimit != pB->RecvLimit ||
 	     pA->HostCount != pB->HostCount ||
 	     !XS_HostConfigEquals(pA->DefaultHost, pB->DefaultHost) ||
@@ -630,15 +680,6 @@ static const char* XS_ServerTlsBindIp(const XS_ServerInfo* pServer)
 	return (pServer->IP == NULL || pServer->IP[0] == '\0') ? "0.0.0.0" : pServer->IP;
 }
 
-/* 端点比较用的监听端口：port 0 自动分配的 server，老代 Port 在绑定时已回写
- * 实际端口而重解析的候选仍是 0，须经粘滞表解析到同一端口才算同端点
- * （表键 = server 名；固定端口原样返回，未登记的 0 只与 0 相等）。 */
-static uint16 XS_ServerEndpointPort(const XS_ServerInfo* pServer)
-{
-	if ( pServer->Port != 0 ) return pServer->Port;
-	return XS_PortStickyGet(pServer->Name);
-}
-
 static bool XS_ServerEndpointEquals(
 	const XS_ServerInfo* pA,
 	bool bTlsA,
@@ -647,20 +688,20 @@ static bool XS_ServerEndpointEquals(
 {
 	const char* sIpA = bTlsA ? XS_ServerTlsBindIp(pA) : pA->IP;
 	const char* sIpB = bTlsB ? XS_ServerTlsBindIp(pB) : pB->IP;
-	uint16 iPortA = bTlsA ? pA->PortTLS : XS_ServerEndpointPort(pA);
-	uint16 iPortB = bTlsB ? pB->PortTLS : XS_ServerEndpointPort(pB);
+	uint16 iPortA = bTlsA ? pA->PortTLS : pA->Port;
+	uint16 iPortB = bTlsB ? pB->PortTLS : pB->Port;
 
 	return iPortA == iPortB && XS_BindIpEquals(sIpA, sIpB);
 }
 
 /* listener 创建后固化的部分必须一致，其他配置可经稳定槽位换整个 generation。
- * 端口经 XS_ServerEndpointPort 解析：port0 粘滞候选与老代回写端口可比。 */
+ * 调用前已为自动端口候选解析出旧代端口。 */
 static bool XS_ServerCanHandoffEndpoint(XS_ServerInfo* pOld, XS_ServerInfo* pNew)
 {
 	return pOld->Enabled && pNew->Enabled &&
 	       strcmp(pOld->Class, pNew->Class) == 0 && strcmp(pOld->Class, "custom") != 0 &&
 	       XS_BindIpEquals(pOld->IP, pNew->IP) &&
-	       XS_ServerEndpointPort(pOld) == XS_ServerEndpointPort(pNew) &&
+	       pOld->Port == pNew->Port &&
 	       pOld->TLS == pNew->TLS && pOld->Backlog == pNew->Backlog &&
 	       pOld->RecvLimit == pNew->RecvLimit &&
 	       (strcmp(pOld->Class,"udp") ||
@@ -872,6 +913,7 @@ static bool XS_ReloadServerNow(XS_App* pApp, const char* sName)
 		XS_ReloadSetError("custom server has no online terminal lease boundary");
 		goto Done;
 	}
+	XS_ReloadResolvePort(pOld, pNew);
 	bHandoff = XS_ServerCanHandoffEndpoint(pOld, pNew);
 	if ( XS_ServerIsApp(pOld) && XS_ServerIsApp(pNew) )
 		XS_AppWindowDiffNote(pOld, pNew);
@@ -935,6 +977,7 @@ static bool XS_ReloadServerNow(XS_App* pApp, const char* sName)
 		XS_ReloadDiscardCandidate(pNew);
 		goto Done;
 	}
+	if ( !bHandoff ) XS_ReloadRememberPort(pOld);
 	XS_ServerDriverStop(pOld);
 	XS_GuardPublish(pApp);
 	(void)XS_GcRetireServer(pOld, true);
@@ -1013,6 +1056,7 @@ static bool XS_ReloadAllAtomicNow(XS_App* pApp)
 		bool bCustom = strcmp(pWanted->Class, "custom") == 0;
 
 		pPlan[i].pOld = pOld;
+		XS_ReloadResolvePort(pOld, pWanted);
 		/* 活跃服务即使配置相等也可能更换了磁盘脚本。仅复用未运行或不可热更的服务。 */
 		if ( pOld && (bCustom || (!pWanted->Enabled && !pOld->Enabled)) &&
 		     XS_ServerConfigEquals(pOld, pWanted) ) {
@@ -1162,6 +1206,7 @@ static bool XS_ReloadAllAtomicNow(XS_App* pApp)
 	/* 拓扑已切到完整新 revision；旧 listener 此后只停止接入，连接自然排空。 */
 	for ( i = 0; i < iCurrent; i++ ) {
 		if ( pOldAction[i] != XS_OLD_REUSE ) {
+			if ( pOldAction[i] != XS_OLD_HANDOFF ) XS_ReloadRememberPort(pCurrent[i]);
 			XS_ServerDriverStop(pCurrent[i]);
 			(void)XS_GcRetireServer(pCurrent[i], true);
 		}

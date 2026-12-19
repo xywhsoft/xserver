@@ -317,7 +317,6 @@ static bool XS_RudpStartEx(XS_ServerInfo* server, bool startEndpoint, char* erro
 	r->Transport = t; t->Engine = server->Engine;
 	t->Started = xrtPromiseCreate(&started, NULL);
 	if ( t->Started == NULL ) { snprintf(error, capacity, "xrudp startup promise allocation failed"); goto Done; }
-	if ( server->Port == 0 ) server->Port = XS_PortStickyGet(server->Name);
 	if ( !xrtNetAddrParse(&t->Local, server->IP ? server->IP : "0.0.0.0", server->Port) ) {
 		snprintf(error, capacity, "xrudp address parse failed"); goto Done;
 	}
@@ -344,7 +343,6 @@ static bool XS_RudpStartEx(XS_ServerInfo* server, bool startEndpoint, char* erro
 	}
 	if ( t->StartResult != XRUDP_OK ) { snprintf(error, capacity, "xrudp bind failed (reason %u)", (unsigned)t->StartResult); goto Done; }
 	server->Port = server->PortBound = t->Local.Port;
-	XS_PortStickySet(server->Name, server->Port);
 	ok = true;
 Done:
 	xrtSecureZero(privateKey, sizeof(privateKey));

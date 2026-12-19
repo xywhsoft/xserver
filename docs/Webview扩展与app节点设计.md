@@ -125,7 +125,7 @@ while ( !g_XS_Stop ) xrtSleep(100);    （不变）
 - 语义：`port: 0` = OS 自动分配临时端口。**v1 仅 `class: "app"` 允许**（校验：其他类报 `port 0 (auto) is only supported for class 'app'`）。多实例（双击两次）天然不冲突。
 - 机制：0 直接透传既有路径（`src/protocol/http.h` `xrtNetAddrParse` → 监听创建，内核原子分配）；成功后 `xrtNetListenerLocal()`（`xrt_decl.h:20195`）回读，`xnetaddr.Port`（开放结构体，主机字节序）即实际端口。**禁止**"探测→关闭→再绑定"（TOCTOU 竞态）。全程零 xrt 改动。
 - 回填：`XS_ServerInfo` 增运行期字段 `PortBound`（不动配置快照——`pServer` 有 `ConfigOwner` 借用关系）。启动日志（`http.h` 的 listen 成功/失败行）改打实际端口。前端拼 URL 用 `PortBound`（时序成立：绑定发生在 Assemble 内部，早于 FrontendReady）。脚本经运行期信息读到实际端口。
-- 热重载粘滞：reload/topology 运行时维护 per-service-name 粘滞表（`name → 已解析端口`，存活期跨 generation，reload-all 换代不得重建）。候选构建：配置 port==0 且粘滞表有值 → 显式绑粘滞端口（端点不变，走既有"稳定槽位转交"，已开窗口无感知）；无值 → bind(0) 并登记；粘滞端口被占 → 候选失败按既有 reload 失败清理。不落盘；跨重启稳定请配固定端口。
+- 同名自动端口服务换代时直接继承旧代的实际端口，交接前回填 `Port` 和 `PortBound`，脚本初始化时即可读取。删除或停用等变更提交后，控制线程按完整名称记录端口历史，最多保留 `XS_CONFIG_SERVERS_LIMIT` 个名称。重新启用时优先绑定历史端口，被占用则候选失败。历史不落盘，跨重启稳定请配固定端口。
 - `PortTLS` v1 不放开（app 为本地回环明文）。
 
 ## 9. 平台与变体降级矩阵

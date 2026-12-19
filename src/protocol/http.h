@@ -1787,43 +1787,6 @@ static void XS_HttpHdrCacheUnit(XS_HttpRuntime* pRuntime)
 	pRuntime->iHdrCacheCount = 0;
 }
 
-/* ---- 端口 0 粘滞表（设计 §8）：按服务名记录 OS 分配端口，跨 generation
- * 存活（reload-all 换代不重建），进程生命周期内有效、不落盘。写入只发生在
- * 装配/候选构建路径（主线程或 reload 控制线程，串行），无需加锁。 ---- */
-#define XS_PORT_STICKY_MAX 32
-typedef struct XS_PortStickyEntry {
-	char			sName[64];
-	uint16			iPort;
-} XS_PortStickyEntry;
-static XS_PortStickyEntry g_tPortSticky[XS_PORT_STICKY_MAX];
-static uint32 g_iPortStickyCount;
-
-static uint16 XS_PortStickyGet(const char* sName)
-{
-	uint32 i;
-
-	for ( i = 0; i < g_iPortStickyCount; i++ ) {
-		if ( strcmp(g_tPortSticky[i].sName, sName) == 0 )
-			return g_tPortSticky[i].iPort;
-	}
-	return 0;
-}
-
-static void XS_PortStickySet(const char* sName, uint16 iPort)
-{
-	uint32 i;
-
-	for ( i = 0; i < g_iPortStickyCount; i++ ) {
-		if ( strcmp(g_tPortSticky[i].sName, sName) != 0 ) continue;
-		g_tPortSticky[i].iPort = iPort;
-		return;
-	}
-	if ( i >= XS_PORT_STICKY_MAX ) return;	/* 超额：不再粘滞（无碍正确性） */
-	snprintf(g_tPortSticky[i].sName, sizeof g_tPortSticky[0].sName, "%s", sName);
-	g_tPortSticky[i].iPort = iPort;
-	g_iPortStickyCount++;
-}
-
 static bool XS_HttpStartEx(
 	XS_ServerInfo* pServer,
 	bool bStartEndpoint,
@@ -1843,7 +1806,6 @@ static bool XS_HttpStartEx(
 		snprintf(sErr, iErrCap, "out of memory");
 		return false;
 	}
-	bool bAutoPort;
 
 	pRuntime->pServer = pServer;
 	pRuntime->pDefaultHost = pServer->DefaultHost;
@@ -1871,15 +1833,6 @@ static bool XS_HttpStartEx(
 	if ( !bHasRequestProc && !pRuntime->proxy.count ) {
 		/* 无 RequestProc：纯静态服务（设计 §5.3：static 也走 fallback） */
 		printf("[xs] http server '%s' static-only mode\n", pServer->Name);
-	}
-	/* 端口 0 自动分配（仅 app 类经配置校验放行）：粘滞优先——
-	 * reload 候选绑定本服务上一次解析出的端口，端点标识不变，
-	 * 走既有稳定槽位转交而非换端点排空（已开窗口不断线）。 */
-	bAutoPort = (pServer->Port == 0);
-	if ( bAutoPort ) {
-		uint16 iSticky = XS_PortStickyGet(pServer->Name);
-
-		if ( iSticky != 0 ) pServer->Port = iSticky;
 	}
 	if ( !xrtNetAddrParse(&tAddr, pServer->IP ? pServer->IP : "0.0.0.0", pServer->Port) ) {
 		snprintf(sErr, iErrCap, "http server '%s' addr parse failed", pServer->Name);
@@ -2014,18 +1967,14 @@ static bool XS_HttpStartEx(
 				pServer->Name);
 			return false;
 		}
-		/* 回读实际端口：自动分配时回写 Port 并登记粘滞（端点标识、
-		 * 脚本视图、前端 URL 与日志全部自然一致）。 */
-		{
+		/* 固定端口与粘滞端口已知，只有 bind(0) 需要向系统查询。 */
+		if ( !pServer->Port ) {
 			xnetaddr tLocal;
-
-			if ( xrtNetListenerLocal(pListener, &tLocal) && tLocal.Port != 0 ) {
-				pServer->PortBound = tLocal.Port;
-				if ( bAutoPort ) {
-					pServer->Port = tLocal.Port;
-					XS_PortStickySet(pServer->Name, tLocal.Port);
-				}
+			if ( !xrtNetListenerLocal(pListener, &tLocal) || !tLocal.Port ) {
+				snprintf(sErr, iErrCap, "http server '%s' cannot query bound port", pServer->Name);
+				return false;
 			}
+			pServer->Port = tLocal.Port;
 		}
 	}
 	if ( bStartEndpoint && pServer->TLS ) {

@@ -233,7 +233,7 @@ def write_app_config(path: Path, marker: int, title: str) -> None:
         "services": [{
             "enabled": True,
             "class": "app",
-            "name": "main",
+            "name": "长服务名-" + "a" * 64,
             "port": 0,
             "app_marker": marker,
             "host_default": {
@@ -259,6 +259,13 @@ def port0_case(source_exe: Path) -> None:
         shutil.copy2(source_exe, exe)
         shutil.copytree(ROOT / "release" / "script", app / "script")
         shutil.copytree(ROOT / "release" / "wwwroot", app / "wwwroot")
+        script = app / "script/http_main.c"
+        source = script.read_text(encoding="utf-8")
+        mark = 'xrtValueObjectSetNew(pObj, XRT_STR_LITERAL("port"),'
+        assert source.count(mark) == 1
+        source = source.replace(mark, 'xrtValueObjectSetNew(pObj, XRT_STR_LITERAL("bound"), '
+                                'xrtValueInt(pReq->server->PortBound));\n\t\t\t' + mark)
+        script.write_text(source, encoding="utf-8")
         write_app_config(app / "xs.json", 0, "port0-sticky")
 
         env = dict(os.environ)
@@ -285,9 +292,13 @@ def port0_case(source_exe: Path) -> None:
                 assert port is not None, text[-3000:]
                 # 脚本视图看到的必须是回写后的实际端口
                 status, body = http_get(port, "/json")
-                assert status == 200 and json.loads(body)["port"] == port, body
+                assert status == 200 and json.loads(body)["port"] == json.loads(body)["bound"] == port, body
                 status, body = http_get(port, "/text")
                 assert status == 200 and body == "xs3 http ok", body
+
+                result = wait_reload(port, submit_reload(port, "/reload"))
+                assert result["status"] == "succeeded", result
+                assert json.loads(http_get(port, "/json")[1])["bound"] == port
 
                 # 改 marker（触发真实换代）+ 改 window.title（固化字段变更提示）
                 write_app_config(app / "xs.json", 1, "port0-sticky-v2")
@@ -297,14 +308,13 @@ def port0_case(source_exe: Path) -> None:
 
                 # 粘滞：reload 后同端口继续服务，脚本端口视图不变
                 status, body = http_get(port, "/json")
-                assert status == 200 and json.loads(body)["port"] == port, body
+                assert status == 200 and json.loads(body)["port"] == json.loads(body)["bound"] == port, body
                 status, body = http_get(port, "/text")
                 assert status == 200 and body == "xs3 http ok", body
 
                 text = log_path.read_text(encoding="utf-8", errors="replace")
                 assert "window fields changed; restart required to apply" in text, text[-3000:]
-                # 候选按“先 bind 再转交”设计会再次打印 bound（同端口、REUSEADDR），
-                # 粘滞的正确断言是所有 bound 行都为同一端口（端点未漂移）
+                # 同端点复用监听器，端口不应漂移。
                 bound_lines = [l for l in text.splitlines() if "http bound on 127.0.0.1:" in l]
                 assert bound_lines and all(l.rstrip().endswith(f":{port}") for l in bound_lines), bound_lines
             finally:

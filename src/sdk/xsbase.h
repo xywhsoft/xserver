@@ -132,6 +132,7 @@ typedef struct XS_ServerInfo {
 	uint16			PortBound;	/* 实际监听端口：绑定成功后回填（固定端口=Port；
 						 * port:0 自动分配=OS 分配值，同时回写 Port，
 						 * 端点标识与脚本视图天然一致；0=尚未绑定） */
+	bool			PortAuto;	/* 配置指定 port:0，由系统分配 */
 } XS_ServerInfo;
 
 /* ============================================================

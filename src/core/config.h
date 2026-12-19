@@ -482,6 +482,7 @@ static bool XS_ConfigParseServer(xvalue* pObj, XS_ServerInfo* pServer, char* sEr
 			return false;
 		}
 		pServer->Port = (uint16)iVal;
+		pServer->PortAuto = (iVal == 0);
 		if ( pServer->TLS ) {
 			const char* sPlainIp;
 			const char* sTlsIp;
