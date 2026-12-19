@@ -4769,7 +4769,7 @@
     },
     "lib/xrtshim/xrt/promote.h": {
       "generated": true,
-      "sha256": "c7eabee9b2b3d42df21746c3cb6b773ed5f0bc4809be8dc6d910a0e721e8f39f"
+      "sha256": "64a866c2fb27cda59f1249a4255eec378eed34d9853dc0652a922e8211fd8c08"
     },
     "lib/xrtshim/xrt/proxy.h": {
       "generated": true,
@@ -5033,7 +5033,7 @@
     },
     "src/script/import_xrt.inc": {
       "generated": true,
-      "sha256": "548a4552e6372e3d4347cef64ae0b1f7f9547b37568f908a91ab8c8351495e91"
+      "sha256": "c0a3ab445b1ab5c8d7bf7be8c9e4456b3222af18fda2a1024d5bd33f2a02972e"
     },
     "src/script/import_xrudp.inc": {
       "generated": true,

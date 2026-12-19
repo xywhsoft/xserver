@@ -864,6 +864,19 @@ def check(exe: Path, names: list[str]) -> None:
             raise RuntimeError(f"--version output unexpected ({version.returncode}):\n"
                                f"{version.stdout}{version.stderr}")
         print(f"PASS version banner + --version: {expected_list}", flush=True)
+        debug = "XRT memory debug: on" in version.stdout
+        assert debug or "XRT memory debug: off" in version.stdout
+        for symbol in ("xrtMemDebugSnapshot", "xrtMallocAt", "xrtMemDebugReport"):
+            source = ('#include <xsbase.h>\n#include <stdlib.h>\n'
+                      + ('' if debug else f'extern void {symbol}(void);\n')
+                      + f'void* volatile addr = (void*){symbol};\n'
+                      + 'void ServiceInit(XS_HostInfo* h){(void)h;exit(addr ? 0 : 5);}\n')
+            proc = invoke(exe, source, directory, symbol)
+            if debug:
+                assert proc.returncode == 0, proc.stdout + proc.stderr
+            else:
+                assert proc.returncode == 1 and f"undefined symbol '{symbol}'" in proc.stdout + proc.stderr, proc.stdout + proc.stderr
+        print(f"PASS XRT memory debug exports (enabled={debug})", flush=True)
         absent = {
             "graphqlite": ("graphqlite.h", "extern int sqlite3_graphqlite_init(void*, void*, void*);",
                            "sqlite3_graphqlite_init(0, 0, 0)"),

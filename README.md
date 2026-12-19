@@ -57,7 +57,8 @@ Windows（需要 GCC、windres、Python 3.10+）：
 
 ```bat
 build.bat
-build.bat sqlite
+build.bat xs sqlite
+build.bat xsd sqlite
 build.bat xtp
 build.bat sqlite xtp
 build.bat sqlite xtp xllm
@@ -65,11 +66,20 @@ build.bat graphqlite sqlite-vec
 build.bat all
 ```
 
-Linux 使用相同参数，例如 `bash build.sh sqlite xtp xllm xsmtp`；需要 GCC 与 Python 3.10+。不传参数只包含固定的 xrt/libtcc 等基础能力。参数顺序无关、重复自动去重、名称不区分大小写，未知库名报错退出，不会悄悄生成错误变体。
+默认构建正式版 **`xs`**，编译时关闭 XRT 内存调试。把 `xsd` 放在扩展名之前，或加 `--memory-debug`，可构建带分配跟踪、释放隔离队列和故障注入的 **`xsd`**。两种版本可并存。
+
+| 用途 | Windows | Linux |
+| --- | --- | --- |
+| 正式版 | `build.bat` 生成 `release/xs.exe` 和 `release/xsw.exe` | `bash build.sh` 生成 `release/xs` |
+| 内存调试版 | `build.bat xsd` 生成 `release/xsd.exe` 和 `release/xsdw.exe` | `bash build.sh xsd` 生成 `release/xsd` |
+
+`xs --version` 和 `xsd --version` 显示实际开关。主脚本和嵌套 TCC 可用 `#if XS_MEMORY_DEBUG` 判断是否可调用 `xrtMemDebug*`。构建记录中的 `build_options.memory_debug` 标识此选项，发布脚本会拒绝内存调试版。两种版本都可以用 `--debug-symbols` 单独保存符号文件。
+
+Linux 使用相同参数，例如 `bash build.sh sqlite xtp xllm xsmtp`；需要 GCC 与 Python 3.10+。不传参数只包含固定的 xrt/libtcc 等基础能力。扩展参数顺序无关、重复自动去重、名称不区分大小写，未知库名报错退出，不会悄悄生成错误变体。
 
 当前提供 31 个可选扩展，其中 xrt 扩展共 25 个。`build.bat all` 全部启用。单选 `graphqlite` 或 `sqlite-vec` 会自动携带 SQLite，组合构建也只编译一份 SQLite。两者在使用的数据库连接上显式启用。**xruntime 是 xlang 专属扩展，不进入 xs。** 更新 XRT 快照使用 `python tools/sync_xrt.py --source ../xrt`，上游模块清单同时控制源码、SDK、导出及生产依赖。
 
-`build.bat --list-extensions` 查看可选库；`build.bat sqlite xtp --dry-run` 查看实际构建命令。产物默认仍为 `release/xs.exe` 或 `release/xs`，可用 `--output` 指定其他位置。构建中间文件按平台和库组合隔离到 `.build/`，生成的资源不需要提交到源码目录。
+`build.bat --list-extensions` 查看可选库；`build.bat sqlite xtp --dry-run` 查看实际构建命令。产物默认仍为 `release/xs.exe` 或 `release/xs`，可用 `--output` 指定其他位置。构建中间文件按平台、内存调试开关和库组合隔离到 `.build/`，生成的资源不需要提交到源码目录。
 
 启用后，脚本直接 `#include <sqlite3.h>` / `#include <xtp.h>` / `#include <xllm.h>`，无需再定义 `XTP_IMPLEMENTATION`。脚本可用 `XS_USE_SQLITE`、`XS_USE_XTP`、`XS_USE_XLLM` 判断当前宿主能力，嵌套 `xsCreateTCC()` 环境也一致。
 

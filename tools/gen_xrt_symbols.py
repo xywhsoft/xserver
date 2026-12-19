@@ -44,8 +44,23 @@ def main() -> int:
     with OUTPUT.open("w", encoding="utf-8", newline="\n") as fp:
         fp.write("/* 由 tools/gen_xrt_symbols.py 生成，勿手改。xrt 锁定版本见 lib/xrt_version.txt */\n")
         fp.write(f"/* xrt commit: {version} | 登记公共函数 {len(unique)} 个 */\n")
+        locations = {"xrtMallocAt", "xrtCallocAt", "xrtReallocAt", "xrtFreeAt", "xrtMemDupAt"}
+        guard = None
         for name in unique:
+            feature = None
+            if name == "xrtMemDebugReport":
+                feature = "XRT_FEATURE_MEMORY_DEBUG_REPORT"
+            elif name.startswith("xrtMemDebug") or name in locations:
+                feature = "XRT_FEATURE_MEMORY_DEBUG"
+            if feature != guard:
+                if guard:
+                    fp.write("#endif\n")
+                if feature:
+                    fp.write(f"#if defined({feature})\n")
+                guard = feature
             fp.write(f"XS_XRT_SYMBOL({name})\n")
+        if guard:
+            fp.write("#endif\n")
     print(f"generated {OUTPUT} ({len(unique)} symbols)")
     return 0
 

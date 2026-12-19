@@ -118,6 +118,34 @@ class ExtensionTests(unittest.TestCase):
             self.assertFalse(directory.exists())
             self.assertFalse(output.exists())
 
+    def test_memory_debug_targets(self):
+        plans = {}
+        suffix = ".exe" if os.name == "nt" else ""
+        for target in ("", "xs", "xsd", "--memory-debug"):
+            with contextlib.redirect_stdout(io.StringIO()) as stdout:
+                args = ([target] if target else []) + ["sqlite", "--dry-run", "--debug-symbols"]
+                self.assertEqual(build.main(args), 0)
+            debug = target in ("xsd", "--memory-debug")
+            name = "xsd" if debug else "xs"
+            plans[target] = stdout.getvalue()
+            commands = [line for line in plans[target].splitlines() if " -c " in line]
+            self.assertTrue(commands)
+            for command in commands:
+                self.assertIn(f"-DXS_MEMORY_DEBUG={int(debug)}", command)
+                self.assertEqual("-DXRT_EXCLUDE_MEMORY_DEBUG=1" in command, not debug)
+                self.assertIn("-g1", command)
+            self.assertIn(str(ROOT / "release" / (name + suffix)), plans[target])
+            self.assertIn(str(Path("link-stage") / (name + suffix)), plans[target])
+            if os.name == "nt":
+                self.assertIn(name + "w.exe", plans[target])
+        self.assertEqual(plans[""], plans["xs"])
+        self.assertEqual(plans["--memory-debug"], plans["xsd"])
+        self.assertNotEqual(plans["xs"].splitlines()[1], plans["xsd"].splitlines()[1])
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(build.main(["xsd", "--dry-run", "--output", "xs" + suffix]), 1)
+            with self.assertRaises(SystemExit):
+                build.main(["xs", "--memory-debug", "--dry-run"])
+
     def test_empty_build_has_no_optional_objects_or_macros(self):
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):

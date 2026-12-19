@@ -10,8 +10,18 @@
 #define XRT_MODULE_ALL
 #endif
 
+#ifndef XS_MEMORY_DEBUG
+#define XS_MEMORY_DEBUG 0
+#endif
+#if !XS_MEMORY_DEBUG && !defined(XRT_EXCLUDE_MEMORY_DEBUG)
+#define XRT_EXCLUDE_MEMORY_DEBUG 1
+#endif
+
 #define XRT_IMPLEMENTATION
 #include "lib/xrt.h"
+#if XS_MEMORY_DEBUG != defined(XRT_FEATURE_MEMORY_DEBUG)
+#error "XRT memory debug mode does not match the selected xs target"
+#endif
 
 #include <stdio.h>
 #include <string.h>
@@ -256,6 +266,7 @@ static void XS_PrintVersion(void)
 {
 	printf("[xs] XServer %s (commit %s, %s, %s)\n",
 		XS_VERSION_STRING, XS_BUILD_COMMIT, XS_BUILD_DATE, XS_BUILD_PLATFORM);
+	printf("[xs] XRT memory debug: %s\n", XS_MEMORY_DEBUG ? "on" : "off");
 	if ( XS_EXTENSION_COUNT > 0 ) {
 		unsigned int iIndex;
 

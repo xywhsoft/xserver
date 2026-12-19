@@ -82,6 +82,8 @@ def verify_metadata(binary: Path, *, source_hash: str, platform: str,
         raise RuntimeError(f"binary hash mismatch for {binary.name}; rebuild before packaging")
     if record.get("platform") != platform or record.get("extensions") != extensions:
         raise RuntimeError(f"build variant mismatch for {binary.name}; rebuild the all variant")
+    if record.get("build_options", {}).get("memory_debug"):
+        raise RuntimeError(f"memory debug build cannot be released: {binary.name}")
     banner = record.get("banner", "")
     if not isinstance(banner, str) or f"(commit {commit}," not in banner:
         raise RuntimeError(f"version banner mismatch for {binary.name}")

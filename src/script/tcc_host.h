@@ -230,6 +230,11 @@ static TCCState* XS_TccCreate(void)
 	tcc_add_symbol(pTcc, "setenv", (const void*)setenv);
 	tcc_add_symbol(pTcc, "unsetenv", (const void*)unsetenv);
 #endif
+#ifdef XRT_FEATURE_MEMORY_DEBUG
+	tcc_define_symbol(pTcc, "XS_MEMORY_DEBUG", "1");
+#else
+	tcc_define_symbol(pTcc, "XS_MEMORY_DEBUG", "0");
+#endif
 	XS_TccAddExtensions(pTcc);
 	return pTcc;
 }

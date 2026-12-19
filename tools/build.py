@@ -97,13 +97,22 @@ def build(args: argparse.Namespace, selected: dict) -> Path:
     # Large extension sets otherwise exceed Windows compiler/linker path limits.
     if len(variant) > 80:
         variant = "extensions-" + hashlib.sha256(variant.encode("utf-8")).hexdigest()[:32]
-    directory = args.build_dir.resolve() / platform / variant
-    output = (args.output or ROOT / "release" / ("xs" + suffix)).resolve()
+    memory_debug = getattr(args, "memory_debug", False)
+    target = "xsd" if memory_debug else "xs"
+    gui = target + "w.exe"
+    directory = args.build_dir.resolve() / platform
+    if memory_debug:
+        directory /= target
+    directory /= variant
+    output = (args.output or ROOT / "release" / (target + suffix)).resolve()
+    other = "xs" if memory_debug else "xsd"
+    if output.name.lower() in {other + suffix, "xsw.exe", "xsdw.exe"}:
+        raise ValueError(f"reserved output name for another variant: {output.name}")
     packer = directory / ("vfs_pack" + suffix)
     resources = directory / "tcc_builtin_resources.c"
-    linked = directory / ("xs" + suffix)
+    linked = directory / (target + suffix)
     source_hash = source_digest(ROOT) if not args.dry_run else ""
-    print(f"[build] platform={platform} extensions={', '.join(selected) or '(none)'}",
+    print(f"[build] target={target} platform={platform} extensions={', '.join(selected) or '(none)'}",
           flush=True)
     print(f"[build] directory={directory}", flush=True)
     if not args.dry_run:
@@ -131,6 +140,9 @@ def build(args: argparse.Namespace, selected: dict) -> Path:
 
     flags = ["-I", str(ROOT / "lib"), "-I", str(ROOT / "tcc"),
              "-I", str(ROOT), "-I", str(directory), "-DCONFIG_TCC_BUILTIN_VFS"]
+    flags.append(f"-DXS_MEMORY_DEBUG={int(memory_debug)}")
+    if not memory_debug:
+        flags.append("-DXRT_EXCLUDE_MEMORY_DEBUG=1")
     flags += [f"-D{entry['macro']}=1" for entry in selected.values()]
     # 特性宏：宿主编译也拉起扩展的完整声明闭包（unity TU 经 sources[].defines 同源）
     for entry in selected.values():
@@ -152,6 +164,8 @@ def build(args: argparse.Namespace, selected: dict) -> Path:
         triplet = "<compiler-triplet>" if args.dry_run else linux_tcc_triplet(args.cc)
         flags.append(f'-DCONFIG_TRIPLET="{triplet}"')
     objects: list[str] = []
+    build_options = {"memory_debug": memory_debug, "compiler": args.cc,
+                     "cflags": getattr(args, "cflag", []), "link_extra": args.link_extra or ""}
     symbols = getattr(args, "debug_symbols", False)
     if symbols:
         flags.append("-g1")
@@ -201,18 +215,18 @@ def build(args: argparse.Namespace, selected: dict) -> Path:
     if args.link_extra:
         libraries += shlex.split(args.link_extra)
     if args.dry_run:
-        staged = directory / "link-stage" / ("xs" + suffix)
+        staged = directory / "link-stage" / (target + suffix)
         strip_flags = [] if symbols else ["-s"]
         run([args.cc, *objects, "-O2", *strip_flags, "-o", str(staged), *libraries], True)
         if platform == "windows":
-            # GUI 子系统变体：同一批 objects 重链为无控制台的 xsw.exe
-            staged_gui = directory / "link-stage" / "xsw.exe"
+            # GUI 子系统变体：同一批 objects 重链为无控制台的 xsw.exe 或 xsdw.exe
+            staged_gui = directory / "link-stage" / gui
             run([args.cc, *objects, "-O2", *strip_flags, "-mwindows",
                  "-o", str(staged_gui), *libraries], True)
     else:
         # Even --output=<variant>/xs is protected from a failed linker.
         with tempfile.TemporaryDirectory(prefix="xs-link-", dir=directory) as temp:
-            staged = Path(temp) / ("xs" + suffix)
+            staged = Path(temp) / (target + suffix)
             link(args.cc, objects, libraries, staged, symbols)
             debug = split_symbols(args.cc, staged, directory) if symbols else {}
             if source_digest(ROOT) != source_hash:
@@ -223,19 +237,17 @@ def build(args: argparse.Namespace, selected: dict) -> Path:
                 text=True, encoding="utf-8", errors="replace").strip()
             write_metadata(output, source_hash=source_hash, commit=commit,
                            platform=platform, extensions=list(selected), banner=banner,
-                           build_options={"compiler": args.cc, "cflags": getattr(args, "cflag", []),
-                                          "link_extra": args.link_extra or "", **debug})
+                           build_options={**build_options, **debug})
             if platform == "windows":
-                staged_gui = Path(temp) / "xsw.exe"
+                staged_gui = Path(temp) / gui
                 link(args.cc, objects, ["-mwindows", *libraries], staged_gui, symbols)
                 debug = split_symbols(args.cc, staged_gui, directory) if symbols else {}
-                publish(staged_gui, output.with_name("xsw.exe"))
-                write_metadata(output.with_name("xsw.exe"), source_hash=source_hash,
+                publish(staged_gui, output.with_name(gui))
+                write_metadata(output.with_name(gui), source_hash=source_hash,
                                commit=commit, platform=platform,
                                extensions=list(selected), banner=banner,
-                               build_options={"compiler": args.cc, "cflags": getattr(args, "cflag", []),
-                                              "link_extra": args.link_extra or "", **debug})
-                print(f"[build] built {output.with_name('xsw.exe')}", flush=True)
+                               build_options={**build_options, **debug})
+                print(f"[build] built {output.with_name(gui)}", flush=True)
     print(f"[build] {'would publish' if args.dry_run else 'built'} {output}", flush=True)
     return output
 
@@ -244,14 +256,16 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Build xs with any combination of optional extension libraries.",
         epilog="Examples: build.bat sqlite xtp | bash build.sh xtp sqlite")
-    parser.add_argument("extensions", nargs="*", metavar="LIB")
+    parser.add_argument("extensions", nargs="*", metavar="LIB", help="optional xs or xsd target followed by libraries")
     parser.add_argument("--list-extensions", action="store_true", help="list registered libraries")
     parser.add_argument("--dry-run", action="store_true", help="print commands without writing/building")
+    parser.add_argument("--memory-debug", action="store_true",
+                        help="build xsd with XRT memory diagnostics (default: xs without them)")
     parser.add_argument("--debug-symbols", action="store_true",
                         help="archive matching host DWARF symbols under the build directory")
     parser.add_argument("--build-dir", type=Path, default=ROOT / ".build",
                         help="artifact root; platform/extension variants are isolated below it")
-    parser.add_argument("--output", type=Path, help="output executable (default: release/xs[.exe])")
+    parser.add_argument("--output", type=Path, help="output executable (default: release/xs[.exe] or release/xsd[.exe])")
     parser.add_argument("--cc", default="gcc", help="C compiler executable (default: gcc)")
     parser.add_argument("--cflag", action="append", default=[],
                         help="extra compiler argument (repeat --cflag=-DNAME=value to tune host policy)")
@@ -261,6 +275,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--link-extra", default="", help="extra flags appended to the final link")
     args = parser.parse_intermixed_args(argv)
     try:
+        if args.extensions and args.extensions[0] in ("xs", "xsd"):
+            target = args.extensions.pop(0)
+            if target == "xs" and args.memory_debug:
+                parser.error("xs and --memory-debug conflict, use xsd")
+            args.memory_debug = target == "xsd"
+        if any(re.match(r"-[DU](XS_MEMORY_DEBUG|XRT_(EXCLUDE|FEATURE|MODULE)_MEMORY_DEBUG)", flag)
+               for flag in args.cflag):
+            parser.error("select xs or xsd instead of overriding memory debug macros")
         registry = load_registry()
         selected = select_extensions(args.extensions, registry)
     except (ValueError, OSError) as error:

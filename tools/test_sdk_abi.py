@@ -58,10 +58,16 @@ def main():
         assert actual == expected, {key:(expected.get(key), value) for key,value in actual.items() if expected.get(key) != value}
         print('PASS native SDK ABI:', len(actual), 'sizes, offsets and enum values')
         if args.exe:
+            banner = subprocess.check_output([str(args.exe.resolve()), '--version'], text=True)
+            debug = 'XRT memory debug: on' in banner
+            assert debug or 'XRT memory debug: off' in banner
             assertions = '#include <xsbase.h>\n#include <stddef.h>\n'
+            assertions += (f'#if !defined(XS_MEMORY_DEBUG) || XS_MEMORY_DEBUG != {int(debug)}\n'
+                           '#error inconsistent memory debug flag\n#endif\n')
             for index, (key, expression) in enumerate(expressions_.items()):
                 assertions += f'typedef char abi_check_{index}[({expression})=={expected[key]}?1:-1];\n'
-            nested = assertions+'int abi_probe(void){return 731;}\n'
+            probe = 'if (!xrtMemDebugEnabled()) return 0;' if debug else ''
+            nested = assertions+'int abi_probe(void){'+probe+'return 731;}\n'
             outer = assertions+'#include <stdio.h>\n#include <stdlib.h>\n'
             outer += 'void ServiceInit(XS_HostInfo* host){(void)host;TCCState* t=xsCreateTCC();\n'
             outer += 'if(!t || tcc_compile_string(t,'+json.dumps(nested)+')<0 || tcc_relocate(t)<0)exit(12);\n'

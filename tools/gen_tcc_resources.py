@@ -155,6 +155,15 @@ def c_bytes(data: bytes) -> str:
     )
 
 
+def sdk_declarations(data: bytes) -> bytes:
+    """Expose exactly the memory diagnostics exported by the selected host."""
+    marker = b"#undef XRT_EXCLUDE_MEMORY_DEBUG"
+    if data.count(marker) != 1:
+        raise ValueError("unexpected XRT declaration header, check memory debug guards")
+    return (b"#if !XS_MEMORY_DEBUG && !defined(XRT_EXCLUDE_MEMORY_DEBUG)\n"
+            b"#define XRT_EXCLUDE_MEMORY_DEBUG 1\n#endif\n" + data.replace(marker, b""))
+
+
 def generate(selected: dict | None = None, *, output: Path = OUTPUT,
              pack_tool: Path = PACK_TOOL, force_store: bool = False,
              sysroot: Path | None = None) -> int:
@@ -178,6 +187,8 @@ def generate(selected: dict | None = None, *, output: Path = OUTPUT,
     with tempfile.TemporaryDirectory(prefix="xs-vfs-", dir=output.parent) as temp:
         for index, (virtual, source) in enumerate(items):
             data = source.read_bytes()
+            if virtual == "xs/xrt_decl.h":
+                data = sdk_declarations(data)
             packed: bytes | None = None
             method = "TCC_BUILTIN_RESOURCE_STORE"
             if not force_store and len(data) > MIN_COMPRESS_SIZE:

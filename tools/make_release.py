@@ -29,6 +29,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 from xs_extensions import load_registry  # noqa: E402
+from gen_tcc_resources import sdk_declarations  # noqa: E402
 from build_provenance import source_digest, verify_metadata  # noqa: E402
 
 VARIANTS = {
@@ -131,6 +132,9 @@ def build_variant(name: str, meta: dict, when: str, record: dict, out_dir: Path)
                 info.external_attr = (stat.S_IFREG | 0o755) << 16
                 zf.writestr(info, source.read_bytes(),
                             compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+                continue
+            if target == f"{staging}/sdk/xrt_decl.h":
+                zf.writestr(target, sdk_declarations(source.read_bytes()))
                 continue
             zf.write(source, target)
 

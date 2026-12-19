@@ -1,5 +1,9 @@
 release/xs
 release/xs.exe
+release/xsd
+release/xsd.exe
+release/xsdw.exe
+release/xsd*.build.json
 release/xsw.exe
 release/xsw.log
 release/xs_smoke.log

@@ -45,6 +45,9 @@ def main():
         metadata = json.loads(exe.with_name(exe.name+'.build.json').read_text(encoding='utf-8'))
         assert hashlib.sha256(exe.read_bytes()).hexdigest() == metadata['binary_sha256'], 'executable hash differs from its receipt'
         assert source_hash == metadata['source_sha256'], 'build inputs changed; rebuild the candidate'
+        debug = metadata['build_options']['memory_debug']
+        banner = subprocess.check_output([str(exe), '--version'], text=True)
+        assert ('XRT memory debug: on' if debug else 'XRT memory debug: off') in banner
         extensions = metadata['extensions']
         commands += [['tools/test_sdk_abi.py','--cc',args.cc,'--exe',str(exe)],
                      ['tools/test_extensions_runtime.py','--exe',str(exe),*extensions]]

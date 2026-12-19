@@ -29,6 +29,13 @@ class ProvenanceTests(unittest.TestCase):
         self.assertEqual(record['build_options'], options)
         self.assertEqual(verify_metadata(self.binary, **self.options)['build_options'], options)
 
+    def test_memory_debug_build_is_not_a_release(self):
+        write_metadata(self.binary, commit="abcdef0",
+                       banner="[xs] XServer 1.0.0 (commit abcdef0, 2026-10-10, linux)",
+                       build_options={"memory_debug": True}, **self.options)
+        with self.assertRaisesRegex(RuntimeError, "memory debug"):
+            verify_metadata(self.binary, **self.options)
+
     def test_stale_source_is_rejected(self):
         with self.assertRaisesRegex(RuntimeError, "stale source"):
             verify_metadata(self.binary, **{**self.options, "source_hash": "b" * 64})
