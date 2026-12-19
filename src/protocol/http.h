@@ -187,12 +187,12 @@ static size_t XS_HttpAvail(XS_HttpRecord* pRec)
 	return pBuf ? xrtNetBufSize(pBuf) : 0;
 }
 
-static xhttp1status XS_HttpParseHead(XS_HttpRecord* pRec, xhttp1errorinfo* pErr)
+static xhttp1status XS_HttpParseHead(XS_HttpRecord* pRec, size_t avail, xhttp1errorinfo* pErr)
 {
 	/* 连续输入可直接借用到 PinHead。仅有跨块输入时才需逐行定位和合并。 */
 	const xnetbuf* buf = XS_HttpBuffer(pRec);
 	xnetspan span;
-	if ( xrtNetBufFront(buf, &span) && span.Size == xrtNetBufSize(buf) ) {
+	if ( xrtNetBufFront(buf, &span) && span.Size == avail ) {
 		return xrtHttp1RequestParse((xbytesview){span.Data, span.Size},
 			&pRec->tHead, &pRec->pRuntime->tLimits, pErr);
 	}
@@ -1254,7 +1254,7 @@ static bool XS_HttpYield(XS_HttpRecord* r)
 #include "../proxy/http.h"
 
 /* 返回值与 XS_HttpBodyReady 相同。临时字段表只在解析和固定头部时使用。 */
-static int XS_HttpBegin(XS_HttpRecord* r)
+static int XS_HttpBegin(XS_HttpRecord* r, size_t avail)
 {
 	XS_HttpRuntime* rt = r->pRuntime;
 	xhttpfield fields[XS_HTTP_MAX_FIELDS];
@@ -1263,11 +1263,12 @@ static int XS_HttpBegin(XS_HttpRecord* r)
 	r->iSite = 0;
 	r->tReg.pHost = r->pHost = rt->pDefaultHost;
 	xrtHttp1HeadInit(&r->tHead, fields, XS_HTTP_MAX_FIELDS);
-	xhttp1status status = XS_HttpParseHead(r, &err);
+	xhttp1status status = XS_HttpParseHead(r, avail, &err);
 	if ( status != XHTTP1_READY || !XS_HttpPinHead(r, &err) ) {
 		r->tHead.Fields = NULL;
 		r->tHead.FieldCount = r->tHead.FieldCapacity = 0;
-		if ( status == XHTTP1_MORE ) return XS_HttpAvail(r) >= rt->iReceiveLimit ? 431 : 0;
+		/* 解析时已填满请求头上限，继续等待也不可能形成合法请求。 */
+		if ( status == XHTTP1_MORE ) return avail >= rt->tLimits.MaxHead ? 431 : 0;
 		if ( status == XHTTP1_ERROR ) return XS_HttpHeadErrorStatus(err.Code);
 		return status == XHTTP1_FIELDS ? 431 : 500;
 	}
@@ -1314,7 +1315,8 @@ static void XS_HttpProcess(XS_HttpRecord* pRec)
 		size_t wire = 0;
 		int status = 1;
 		if ( pRec->iPhase == XS_HTTP_HEAD ) {
-			if ( !XS_HttpAvail(pRec) ) return;
+			size_t avail = XS_HttpAvail(pRec);
+			if ( !avail ) return;
 			if ( xrtAtomic32Load(&pRec->tReg.tProxyIdle,XMEMORY_ACQUIRE) ) {
 				uint32 phase=xrtAtomic32Exchange(&pRec->tReg.tProxyIdle,0,XMEMORY_ACQ_REL);
 				if ( phase==2 || XS_GenerationIsRetired(pRuntime->pGeneration) ) {
@@ -1327,7 +1329,7 @@ static void XS_HttpProcess(XS_HttpRecord* pRec)
 				requests = 0;
 			}
 			++requests;
-			status = XS_HttpBegin(pRec);
+			status = XS_HttpBegin(pRec, avail);
 			if ( status == 1 ) {
 				pRec->iPhase = XS_HTTP_BODY;
 				if ( deadline ) xrtAtomic64Store(&pRec->tReadDeadline, 0, XMEMORY_RELEASE);

@@ -189,7 +189,31 @@ def body_budget(port, secure, cfg, config):
     print("PASS HTTP/TLS body budget, split trailer, pipelining, disconnect and cross-generation recovery")
 
 
-def retire_deadlines(exe, packed):
+def head_boundary(port, tls, limit):
+    # The last LF completes the head exactly at the limit, with the body
+    # and another request already queued. Only the head counts.
+    body = b"x" * 4096
+    prefix = fixed(len(body))[:-2] + b"X-Pad: "
+    head = prefix + b"a" * (limit - len(prefix) - 4) + b"\r\n\r\n"
+    partial = REQUEST[:-2] + b"X-Pad: "
+    partial += b"b" * (limit - len(partial))
+    for split in (False, True):
+        with connect(port, tls) as sock, sock.makefile("rb") as reader:
+            def send(data):
+                if split:
+                    sock.sendall(REQUEST + data[:limit - 1])
+                    response(reader, 200, BODY)
+                    data = data[limit - 1:]
+                sock.sendall(data)
+
+            send(head + body + REQUEST)
+            response(reader, 200, body)
+            response(reader, 200, BODY)
+            send(partial)
+            response(reader, 431)
+
+
+def head_limits_and_retirement(exe, packed):
     # Keep both clients open after close_notify. The retiring generation
     # must still enforce the earlier HTTP deadlines and release its body.
     from test_guard import Site
@@ -201,11 +225,14 @@ def retire_deadlines(exe, packed):
         while secure == site.port:
             secure = free_port()
         site.service.update(tls=True, ip_tls="127.0.0.1", port_tls=secure,
-                            idle_timeout=0, retire_timeout=200, header_timeout=900, body_timeout=900)
+                            idle_timeout=0, retire_timeout=200, header_timeout=900, body_timeout=900,
+                            header_limit=512)
         site.service["host_default"].update(tls_cert="tls/xtps_cert.pem", tls_key="tls/xtps_key.pem")
         site.data = {"engine": {"workers": 2, "http_body_limit": LIMIT}, "services": [site.service]}
         with site.running(packed=packed, ready=False):
             site.wait("[xs] running")
+            for target, tls in ((site.port, False), (secure, True)):
+                head_boundary(target, tls, site.service["header_limit"])
             with connect(secure, True) as head, connect(secure, True) as body:
                 start = time.monotonic()
                 for sock, prefix in ((head, REQUEST[:-2]), (body, fixed(LIMIT) + b"x")):
@@ -300,8 +327,8 @@ def main():
     parser.add_argument("--exe", type=Path, required=True)
     args = parser.parse_args()
     for packed in (False, True):
-        retire_deadlines(args.exe.resolve(), packed)
-    print("PASS retiring TLS streams retain HTTP header and body deadlines")
+        head_limits_and_retirement(args.exe.resolve(), packed)
+    print("PASS HTTP/TLS head limits and retiring TLS header and body deadlines")
     port, secure = free_port(), free_port()
     while secure == port:
         secure = free_port()
