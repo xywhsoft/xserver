@@ -509,7 +509,11 @@ static int XS_PReadHead(XS_PTx* t)
 	t->received=true;
 	t->closeBackend=(h.Flags&XHTTP1_CONNECTION_CLOSE) || t->plan.Mode==XHTTP1_BODY_CLOSE ||
 		h.Version==XHTTP_VERSION_1_0 || !t->sent;
-	if ( !t->sent ) t->closeClient=true;
+	if ( !t->sent ) {
+		t->closeClient=true;
+		/* A final response ends the upload, even when the backend rejected it early. */
+		xrtAtomic64Store(&t->client->tReadDeadline,0,XMEMORY_RELEASE);
+	}
 	if ( !XS_PResponseHead(&t->response.bytes,&h,t->plan,t->closeClient,t->client->route,p->peer) ||
 	     !xrtHttp1BodyInit(&t->reader,&t->plan,t->trailers,XS_HTTP_MAX_TRAILERS,NULL) ) return -1;
 	t->responseDone=xrtHttp1BodyDone(&t->reader) || t->plan.Mode==XHTTP1_BODY_NONE;
@@ -553,8 +557,20 @@ static int XS_PStep(XS_PTx* t)
 			if ( rc>0 ) { t->lastUpload=XS_IdleNow(); return 1; }
 			XS_HttpPause(r);
 		} else if ( !t->requestDone ) {
+			/* Start the service deadline only when the reader actually needs more
+			 * input. Upload progress renews write_idle_timeout, never body_timeout. */
+			uint64 ms=r->route->stream ? r->pRuntime->iBodyMs : 0;
+			uint64 deadline=ms ? xrtAtomic64Load(&r->tReadDeadline,XMEMORY_RELAXED) : 0;
+			if ( deadline && XS_IdleNow()>=deadline ) {
+				t->downstreamError=true;
+				return 408;
+			}
 			rc=XS_PBody(down,&r->tBody,r->tPlan,&t->request,r->bEnd,&t->requestDone);
 			if ( rc<0 ) return rc==-2 ? 413 : 400;
+			if ( deadline && t->requestDone )
+				xrtAtomic64Store(&r->tReadDeadline,0,XMEMORY_RELEASE);
+			else if ( !rc && ms && !deadline )
+				xrtAtomic64Store(&r->tReadDeadline,XS_IdleNow()+ms,XMEMORY_RELEASE);
 			if ( rc>0 ) { t->lastUpload=XS_IdleNow(); return 1; }
 			if ( r->bPaused ) {
 				r->bPaused=false;
@@ -642,6 +658,7 @@ static void XS_PFinish(XS_PTx* t)
 	bool abortClient=t->downstreamError;
 	bool close=t->closeClient || t->error || r->bEnd || XS_GenerationIsRetired(g->gen);
 	r->proxy=NULL;
+	if ( !t->requestDone && r->pRuntime->iBodyMs ) xrtAtomic64Store(&r->tReadDeadline,0,XMEMORY_RELEASE);
 	XS_PUnwatch(&t->watch);
 	XS_PLeaveWait(t);
 	XS_PReport(t);

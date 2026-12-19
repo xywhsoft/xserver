@@ -1049,6 +1049,53 @@ class Proxy(unittest.TestCase):
                     self.assertTrue(f.read(len(payload)) == payload, 'upload data changed')
                     self.assertIn(b'204 No Content', f.readline())
 
+    def test_stream_body_deadline(self):
+        class EarlyReply(Backend):
+            def do_POST(self):
+                if self.path != '/early':
+                    return super().do_POST()
+                self.wfile.write(b'HTTP/1.1 413 Rejected\r\nContent-Length: 4\r\n\r\nno')
+                self.server.release.wait(3)
+                self.wfile.write(b'pe')
+                self.close_connection = True
+
+        self.back.RequestHandlerClass = EarlyReply
+        self.cfg['engine'].update(workers=1, http_body_limit=16384)
+        self.s.update(body_timeout=300)
+        self.full.update(stream_request=True)
+        self.group.update(max_connections=1, max_waiting=0, write_idle_timeout=2500)
+        with self.running():
+            for framing in (b'Content-Length: 4096\r\n\r\n',
+                            b'Transfer-Encoding: chunked\r\n\r\n1000\r\n'):
+                with connect(self.front) as s:
+                    s.sendall(b'POST /post HTTP/1.1\r\nHost: api.test\r\n' + framing + b'a')
+                    start = time.monotonic()
+                    s.settimeout(.05)
+                    while time.monotonic() - start < 1.5:
+                        try:
+                            try:
+                                assert not s.recv(1), 'partial upload got a response'
+                                break
+                            except socket.timeout:
+                                s.sendall(b'b')
+                        except ConnectionError:
+                            break
+                    else:
+                        self.fail('streaming upload extended body_timeout')
+                    self.assertGreater(time.monotonic() - start, .18)
+                # Return the upstream slot and the full budget before the next upload.
+                payload = b'd' * 16384
+                self.assertEqual(self.get('/post', method='POST', body=payload)[1], payload)
+
+            with connect(self.front) as s, s.makefile('rb') as r:
+                s.sendall(b'POST /early HTTP/1.1\r\nHost: api.test\r\nContent-Length: 4096\r\n\r\na')
+                self.assertIn(b'413 Rejected', r.readline())
+                http.client.parse_headers(r)
+                self.assertEqual(r.read(2), b'no')
+                time.sleep(.5)
+                self.back.release.set()
+                self.assertEqual(r.read(2), b'pe')
+
     def test_upload_timeout(self):
         class StopReading(Backend):
             def do_POST(self):
