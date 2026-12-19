@@ -251,6 +251,12 @@ static uint32 XS_RegistryPoll(XS_SweepMode mode)
 			p->pCursor = r->pNext;
 			XS_SweepMode due = mode == XS_SWEEP_IDLE ? XS_RegistryDue(p, r, now) : mode;
 			if ( due == XS_SWEEP_IDLE ) continue;
+			/* 登记锁保护传输句柄。仅跳过已经开始排空的正常关闭。
+			 * Worker 尚未开始关闭时仍可重试，到期中止和 WS 始终继续。 */
+			if ( due == XS_SWEEP_CLOSE && !p->procWsRef ) {
+				if ( r->pTcp && xrtNetStreamState(r->pTcp) == XNET_STREAM_CLOSING ) continue;
+				if ( r->pTls && xrtTlsStreamState(r->pTls) == XTLS_STREAM_CLOSING ) continue;
+			}
 			struct Target* t = &batch[n++];
 			t->abort = due == XS_SWEEP_ABORT || p->procWsRef != NULL;
 			t->ws = p->procWsRef ? p->procWsRef(r) : NULL;

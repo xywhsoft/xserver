@@ -19,12 +19,23 @@ static bool registry_compare(xatomic32* state, uint32* expected, uint32 value,
 	return xrtAtomic32CompareExchange(state, expected, value, success, failure);
 }
 
+/* Opaque transport tokens are never dereferenced. Count failed retain attempts. */
+static unsigned sweepTcpRefs, sweepTlsRefs;
+static bool sweepDraining;
+#define xrtNetStreamRef(s) (++sweepTcpRefs, (xnetstream*)NULL)
+#define xrtTlsStreamRef(s) (++sweepTlsRefs, (xtlsstream*)NULL)
+#define xrtNetStreamState(s) (sweepDraining ? XNET_STREAM_CLOSING : XNET_STREAM_OPEN)
+#define xrtTlsStreamState(s) (sweepDraining ? XTLS_STREAM_CLOSING : XTLS_STREAM_OPEN)
 static uint64 registryNow;
 #define XS_IdleNow() registryNow
 #define xrtAtomic32CompareExchange registry_compare
 #include "src/runtime/registry.h"
 #undef xrtAtomic32CompareExchange
 #undef XS_IdleNow
+#undef xrtNetStreamRef
+#undef xrtTlsStreamRef
+#undef xrtNetStreamState
+#undef xrtTlsStreamState
 #define XS_VFS_IMPLEMENTATION
 #include "src/core/xs_vfs.h"
 #define XS_PACK_IMPLEMENTATION
@@ -711,6 +722,48 @@ static void check_retire_schedule(uint64 idle)
 	g_XS_RegistryLock = NULL;
 }
 
+/* A failed retain does not suppress retries. Once the worker is draining,
+ * skip duplicate Close attempts, but still acquire references for Abort. */
+static void check_closing_sweep(void)
+{
+	XS_ServerGeneration gen = {0};
+	XS_ConnRegistry reg;
+	XS_ConnRecord tcp = {0}, tls = {0};
+	g_XS_RegistryLock = xrtMutexCreate();
+	assert(g_XS_RegistryLock && XS_RegistryInit(&reg));
+	reg.iRetireMs = 40;
+	XS_RegistryWatch(&reg, NULL);
+	registryNow = 1000;
+	xrtAtomic32Init(&gen.tRetired, 0);
+	tcp.pGeneration = tls.pGeneration = &gen;
+	tcp.pTcp = (void*)&tcp;
+	tls.pTls = (void*)&tls;
+	assert(XS_RegistryAdd(&reg, &tcp) && XS_RegistryAdd(&reg, &tls));
+	XS_RegistryStopAccepting(&reg);
+	gen.iRetiredAt = registryNow;
+	xrtAtomic32Store(&gen.tRetired, 2, XMEMORY_RELEASE);
+
+	registryNow += 40;
+	sweepDraining = false;
+	sweepTcpRefs = sweepTlsRefs = 0;
+	for ( unsigned i = 0; i < 2; ++i, registryNow += 10 )
+		assert(XS_RegistryPoll(XS_SWEEP_IDLE) == 10);
+	assert(sweepTcpRefs == 2 && sweepTlsRefs == 2);
+	sweepDraining = true;
+	for ( ; registryNow < 1040 + XS_STREAM_DRAIN_MS; registryNow += 10 )
+		assert(XS_RegistryPoll(XS_SWEEP_IDLE) == 10);
+	assert(sweepTcpRefs == 2 && sweepTlsRefs == 2);
+	assert(XS_RegistryPoll(XS_SWEEP_IDLE) == 10);
+	assert(sweepTcpRefs == 3 && sweepTlsRefs == 3);
+
+	XS_RegistryRemove(&reg, &tcp);
+	XS_RegistryRemove(&reg, &tls);
+	XS_RegistryUnit(&reg);
+	xrtMutexDestroy(g_XS_RegistryLock);
+	g_XS_RegistryLock = NULL;
+	puts("PASS draining TCP and TLS streams skip repeated Close but still escalate to Abort");
+}
+
 static void check_labels(void)
 {
 	const char text[] = "a\xc2\xa2\xe7\xab\x99\xf0\x9f\x8c\x8d";
@@ -740,6 +793,7 @@ int main(void)
 	assert(xrtMemDebugEnable(true));
 	check_proxy_sweep();
 	check_drain_deadlines();
+	check_closing_sweep();
 	check_retire_schedule(0);
 	check_retire_schedule(120000);
 	puts("PASS retirement sweep activates after stop and closes all batches at the deadline");
