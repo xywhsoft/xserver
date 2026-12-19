@@ -743,6 +743,21 @@ static size_t XS_PUploadWindow(const XS_HttpRecord* r)
 		(size_t)r->tPlan.Length : XS_PROXY_WINDOW;
 }
 
+/* EOF while waiting for an upstream can make a streaming upload impossible.
+ * Probe a private reader once. A complete request still needs the original
+ * reader and all its bytes when the link becomes writable. */
+static int XS_PUploadEnd(XS_HttpRecord* r)
+{
+	size_t avail=XS_HttpAvail(r);
+	if ( r->tPlan.Mode==XHTTP1_BODY_FIXED ) return avail<r->tPlan.Length ? 400 : 0;
+	xhttp1body probe;
+	xhttpfield trailers[XS_HTTP_MAX_TRAILERS];
+	if ( !xrtHttp1BodyInit(&probe,&r->tPlan,trailers,XS_HTTP_MAX_TRAILERS,&r->tBody.Limits) ) return 500;
+	int ready=XS_HttpProbeChunked(r,&probe,avail,SIZE_MAX);
+	if ( !ready ) return 400;
+	return ready==1 ? 0 : ready;
+}
+
 /* For a validated body the allowance is its exact wire length. Stop
  * extending the buffer once extra bytes arrive, including pipelined data.
  * End-of-input alone is a half-close and does not cancel the transaction. */
@@ -926,6 +941,10 @@ static void XS_PDrive(XS_PTx* t)
 		if ( t->draining ) {
 			rc=t->downstreamError || !XS_PPending(down) ? 2 : 0;
 			break;
+		}
+		if ( r->bEnd && t->watchBytes && !t->wrote && !t->received && !t->error && r->route->stream ) {
+			t->watchBytes=0;
+			t->error=XS_PUploadEnd(r);
 		}
 		if ( !t->link && !t->error ) t->error=XS_PAcquire(t,XS_IdleNow());
 		rc=t->error ? 0 : XS_PStep(t);

@@ -902,11 +902,9 @@ cleanup:
 
 /* 探针只推进 Reader。限制读取窗口，未完成的 trailer 从原偏移重试。
  * 返回 1=完整，0=待续，其他值为应答状态。 */
-static int XS_HttpProbeChunked(XS_HttpRecord* r, size_t avail)
+static int XS_HttpProbeChunked(XS_HttpRecord* r, xhttp1body* body, size_t avail, size_t limit)
 {
 	unsigned char chunk[XS_HTTP_BODY_WINDOW];
-	xhttp1body* body = &r->tBody;
-	size_t limit = r->pRuntime->iReceiveLimit;
 	if ( avail > limit ) avail = limit;
 	if ( body->WireBytes > avail ) return 400;
 	while ( body->WireBytes < avail ) {
@@ -957,7 +955,7 @@ static int XS_HttpBodyReady(XS_HttpRecord* r, size_t* wire)
 		*wire = (size_t)r->tPlan.Length;
 		ready = avail >= *wire;
 	} else {
-		ready = XS_HttpProbeChunked(r, avail);
+		ready = XS_HttpProbeChunked(r, &r->tBody, avail, r->pRuntime->iReceiveLimit);
 		if ( ready > 1 ) return ready;
 		*wire = ready ? (size_t)r->tBody.WireBytes : avail;
 		if ( ready && !XS_HttpInitBody(r, &r->pRuntime->tBodyLimits) ) return 500;

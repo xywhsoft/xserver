@@ -1009,6 +1009,50 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
             (b'Content-Length: 32768', data),
             (b'Transfer-Encoding: chunked', b'8000\r\n' + data + b'\r\n0\r\nX-T: end\r\n\r\n')])
 
+    def test_stream_waiting_eof(self):
+        self.full.update(stream_request=True, body_limit=16384)
+        self.cfg['engine'].update(workers=1, http_body_limit=16384)
+        self.group.update(max_connections=1, max_waiting=1, queue_timeout=2400)
+        prefix = b'POST /post HTTP/1.1\r\nHost: api.test\r\nExpect: 100-continue\r\n'
+        fixed = b'Content-Length: 16384\r\n\r\n'
+        chunked = b'Transfer-Encoding: chunked\r\n\r\n'
+        for packed in (False, True):
+            self.back.entered.clear()
+            self.back.release.clear()
+            with self.subTest(packed=packed), self.running(packed=packed):
+                first = self.client()
+                first.request('GET', '/wait', headers={'Host': 'api.test'})
+                self.assertTrue(self.back.entered.wait(1))
+                try:
+                    # Each upload needs the full body budget and the only queue slot.
+                    # EOF before the last byte must release both while /wait is busy.
+                    for body, status in ((fixed, 400), (fixed + b'part', 400),
+                                         (chunked + b'8\r\npart', 400),
+                                         (chunked + b'1\r\nx\r\n0\r\nX-T: end\r\n', 400),
+                                         (chunked + b'4001\r\n', 413)):
+                        with connect(self.front) as s, s.makefile('rb') as r:
+                            s.sendall(prefix + body)
+                            self.assertIn(b'100 Continue', r.readline())
+                            self.assertEqual(r.readline(), b'\r\n')
+                            self.assertEqual(self.get('/excess')[0].status, 503)
+                            s.settimeout(1)
+                            s.shutdown(socket.SHUT_WR)
+                            self.assertEqual(int(r.readline().split()[1]), status)
+                    # A complete, half-closed upload must still wait and be sent intact.
+                    with connect(self.front) as s, s.makefile('rb') as r:
+                        s.sendall(prefix + chunked + b'2\r\nok\r\n0\r\nX-T: end\r\n\r\n')
+                        self.assertIn(b'100 Continue', r.readline())
+                        self.assertEqual(r.readline(), b'\r\n')
+                        s.shutdown(socket.SHUT_WR)
+                        self.assertEqual(self.get('/excess')[0].status, 503)
+                        self.back.release.set()
+                        first.getresponse().read()
+                        self.assertIn(b'200 OK', r.readline())
+                        self.assertEqual(http.client.parse_headers(r)['Content-Length'], '2')
+                        self.assertEqual(r.read(2), b'ok')
+                finally:
+                    self.back.release.set()
+
     def test_stream_waiting_reset(self):
         self.full.update(stream_request=True)
         self.exercise_upload_waiting_reset(16384, [
