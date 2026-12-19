@@ -892,6 +892,41 @@ class Proxy(unittest.TestCase):
                 b.sendto(b'fresh', new)
                 self.assertEqual(client.recv(1024), b'fresh')
 
+    def test_udp_idle_boundary(self):
+        # Exercise the gap between the configured deadline and the next
+        # 25 ms sweep. A late reply must not extend or revive the old mapping.
+        with socket.socket(type=socket.SOCK_DGRAM) as back, socket.socket(type=socket.SOCK_DGRAM) as client:
+            back.bind(('127.0.0.1', 0))
+            back.settimeout(1)
+            client.settimeout(1)
+            p = port(True)
+            opts = {'endpoint': f'udp://127.0.0.1:{back.getsockname()[1]}',
+                    'max_connections': 1, 'max_per_ip': 1, 'idle_timeout': 54}
+            self.cfg['services'] = [{'class': 'udp', 'name': 'grams', 'ip': '127.0.0.1',
+                                     'port': p, 'proxy': opts}]
+            with self.running():
+                client.connect(('127.0.0.1', p))
+                client.send(b'start')
+                _, peer = back.recvfrom(64)
+                peers = {peer}
+                for _ in range(5):
+                    time.sleep(.058)
+                    # Only one mapping is allowed. Preserve the burst across
+                    # asynchronous close, without relying on OS port allocation.
+                    for data in (b'first', b'next', b'end'):
+                        client.send(data)
+                    data, peer = back.recvfrom(64)
+                    self.assertEqual(data, b'first')
+                    peers.add(peer)
+                    for data in (b'next', b'end'):
+                        self.assertEqual(back.recvfrom(64), (data, peer))
+                    back.sendto(b'live', peer)
+                    self.assertEqual(client.recv(64), b'live')
+                self.assertGreater(len(peers), 1)
+                time.sleep(.058)
+                back.sendto(b'late', peer)
+                self.assertFalse(select.select([client], [], [], .12)[0], 'expired UDP reply forwarded')
+
     def test_udp_limits(self):
         with socket.socket(type=socket.SOCK_DGRAM) as back, socket.socket(type=socket.SOCK_DGRAM) as a:
             back.bind(('127.0.0.1', 0))
