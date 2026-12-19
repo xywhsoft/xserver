@@ -35,7 +35,7 @@ typedef struct XS_ConnRegistry {
 	uint32			iInterval, iRetireInterval;
 	bool			bScanning;
 	XS_ConnRecord*		pCursor;
-	bool			(*procExpired)(XS_ConnRecord*, uint64);
+	bool			(*procExpired)(XS_ConnRecord*, uint64 now, uint64* last);
 	xwsstream*		(*procWsRef)(XS_ConnRecord*);
 	struct XS_ConnRegistry*	pNext;
 	struct XS_ConnRegistry** ppLink;
@@ -204,9 +204,10 @@ static XS_SweepMode XS_RegistryDue(XS_ConnRegistry* p, XS_ConnRecord* r, uint64 
 		}
 	}
 	if ( xrtAtomic32Load(&r->tApplicationIdle, XMEMORY_ACQUIRE) ) return due;
-	if ( p->procExpired && p->procExpired(r, now) ) return XS_SWEEP_ABORT;
+	/* 协议可用传输进度补充本轮的活动时间，不回写或覆盖 Worker 的新时间。 */
+	uint64 last = p->iIdleMs ? xrtAtomic64Load(&r->tLastActive, XMEMORY_RELAXED) : 0;
+	if ( p->procExpired && p->procExpired(r, now, &last) ) return XS_SWEEP_ABORT;
 	if ( !p->iIdleMs ) return due;
-	uint64 last = xrtAtomic64Load(&r->tLastActive, XMEMORY_RELAXED);
 	if ( !last ) {
 		(void)xrtAtomic64CompareExchange(&r->tLastActive, &last, now, XMEMORY_RELAXED, XMEMORY_RELAXED);
 		return due;

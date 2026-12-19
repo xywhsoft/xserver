@@ -1133,7 +1133,7 @@ static bool XS_HttpPostTurn(XS_HttpRecord* r, xnettaskproc proc)
 #if defined(_WIN32) && defined(SIO_TCP_INFO)
 enum {
 	XS_SEND_UNCHECKED, XS_SEND_SAMPLING, XS_SEND_BASELINE,
-	XS_SEND_CHECKING, XS_SEND_PROGRESS, XS_SEND_STALLED
+	XS_SEND_CHECKING, XS_SEND_RESTART, XS_SEND_STALLED
 };
 
 /* IOCP 大块写完成之前，XRT 的 SentBytes 可能不变。只有连续两次扫描
@@ -1151,10 +1151,11 @@ static void XS_HttpCheckSend(xnetworker* worker, ptr data)
 		if ( socket && WSAIoctl((SOCKET)xrtNetSocketNative(socket), SIO_TCP_INFO,
 		     &version, sizeof(version), &info, sizeof(info), &size, NULL, NULL) == 0 &&
 		     size >= sizeof(info) ) {
-			/* 窗口关闭时重复发出的探测字节不能延长发送期限。 */
+			/* 从首个有效样本开始观察完整的停滞周期，不能把采样前的时间
+			 * 算作没有进度。后续窗口探测的重传字节不算进度。 */
 			uint32 retrans = (uint32)info.BytesRetrans - r->iWireRetrans;
-			if ( !first && info.BytesOut > r->iWireSent &&
-			     info.BytesOut - r->iWireSent > retrans ) result = XS_SEND_PROGRESS;
+			if ( first || (info.BytesOut > r->iWireSent &&
+			     info.BytesOut - r->iWireSent > retrans) ) result = XS_SEND_RESTART;
 			r->iWireSent = info.BytesOut;
 			r->iWireRetrans = (uint32)info.BytesRetrans;
 		}
@@ -1171,7 +1172,7 @@ static bool XS_HttpSendStalled(XS_HttpRecord* r, uint64 now, bool due)
 	bool same = state != XS_SEND_UNCHECKED && r->iProbeSent == r->iSent;
 	if ( same ) {
 		if ( state == XS_SEND_STALLED ) return due;
-		if ( state == XS_SEND_PROGRESS ) {
+		if ( state == XS_SEND_RESTART ) {
 			r->iBlockedSince = now;
 			xrtAtomic32Store(&r->tSendProbe, XS_SEND_BASELINE, XMEMORY_RELEASE);
 			return false;
@@ -1186,31 +1187,40 @@ static bool XS_HttpSendStalled(XS_HttpRecord* r, uint64 now, bool due)
 }
 #endif
 
-/* 发送期限只看实际写出字节，收包或继续排队均不能推迟。 */
-static bool XS_HttpExpired(XS_ConnRecord* reg, uint64 now)
+/* 发送期限只看实际写出字节。长响应可能在两次 LowWater 之间一直有进度，
+ * 空闲期限也要计入这段活动，不能仅凭上次入队时间截断响应。 */
+static bool XS_HttpExpired(XS_ConnRecord* reg, uint64 now, uint64* last)
 {
 	XS_HttpRecord* r = (XS_HttpRecord*)reg;
 	uint64 deadline = xrtAtomic64Load(&r->tReadDeadline, XMEMORY_ACQUIRE);
 	if ( deadline && now >= deadline ) return true;
-	if ( !r->pRuntime->iSendMs ) return false;
+	uint64 send = r->pRuntime->iSendMs, idle = reg->pRegistry->iIdleMs;
+	if ( !send && !idle ) return false;
 	size_t pending = reg->pTcp ? xrtNetStreamPending(reg->pTcp) : xrtTlsStreamPending(reg->pTls);
 	if ( !pending ) {
-		r->iBlockedSince = 0;
+		if ( r->iBlockedSince ) r->iBlockedSince = 0;
 		return false;
 	}
 	xnetstreamstats stats;
 	if ( !xrtNetStreamStats(XS_HttpTransport(reg), &stats) ) return false;
-	if ( !r->iBlockedSince || stats.SentBytes != r->iSent ) {
+	bool fresh = !r->iBlockedSince || stats.SentBytes != r->iSent;
+	if ( fresh ) {
 		r->iSent = stats.SentBytes;
 		r->iBlockedSince = now;
+	}
+	if ( *last < r->iBlockedSince ) *last = r->iBlockedSince;
+	if ( fresh ) return false;
+	bool due = send && now - r->iBlockedSince >= send;
+#if defined(_WIN32) && defined(SIO_TCP_INFO)
+	bool idleDue = idle && now > *last && now - *last > idle;
+	if ( !XS_HttpSendStalled(r, now, due || idleDue) ) {
+		/* 等待 Worker 的采样结果时只推迟普通空闲关闭，不推迟最终中止。 */
+		if ( idleDue && (r->iBlockedSince == now || now - *last - idle < XS_STREAM_DRAIN_MS) )
+			*last = now;
 		return false;
 	}
-	bool due = now - r->iBlockedSince >= r->pRuntime->iSendMs;
-#if defined(_WIN32) && defined(SIO_TCP_INFO)
-	return XS_HttpSendStalled(r, now, due);
-#else
-	return due;
 #endif
+	return due;
 }
 
 static void XS_HttpContinue(xnetworker* worker, ptr data)
@@ -1387,6 +1397,7 @@ static void XS_HttpResumeFile(XS_HttpRecord* pRec)
 	iPump = XS_HttpPumpFileData(pRec);
 	if ( iPump == 0 ) return;
 	bool bClose = iPump < 0 || pRec->bSendClose;
+	if ( iPump > 0 ) XS_RegistryTouch(&pRec->tReg);
 	XS_HttpFileStateReset(pRec);
 	XS_HttpFinishRequestNow(pRec, bClose);
 	if ( bClose ) return;
@@ -1882,7 +1893,8 @@ static bool XS_HttpStartEx(
 	XS_RegistryInterval(&pRuntime->tRegistry.iInterval, pRuntime->iHeaderMs);
 	XS_RegistryInterval(&pRuntime->tRegistry.iInterval, pRuntime->iBodyMs);
 	XS_RegistryInterval(&pRuntime->tRegistry.iInterval, pRuntime->iSendMs);
-	if ( pRuntime->tRegistry.iInterval ) pRuntime->tRegistry.procExpired = XS_HttpExpired;
+	if ( pRuntime->tRegistry.iInterval || pRuntime->tRegistry.iIdleMs )
+		pRuntime->tRegistry.procExpired = XS_HttpExpired;
 	if ( !XS_HttpHdrCacheBuildAll(pRuntime, pServer, sErr, iErrCap) ) {
 		if ( sErr[0] == '\0' ) {
 			snprintf(sErr, iErrCap, "http static site cache allocation failed");

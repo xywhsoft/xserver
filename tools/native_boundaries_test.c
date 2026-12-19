@@ -825,6 +825,13 @@ static void check_proxy_sweep(void)
 	puts("PASS retired proxy sweep claims idle connections once and skips busy connections");
 }
 
+static bool active_writer(XS_ConnRecord* record, uint64 now, uint64* last)
+{
+	assert(*last == xrtAtomic64Load(&record->tLastActive, XMEMORY_RELAXED));
+	*last = now;
+	return false;
+}
+
 static void check_drain_deadlines(void)
 {
 	XS_ServerGeneration gen = {0};
@@ -841,6 +848,15 @@ static void check_drain_deadlines(void)
 	/* A later retirement must not restart an existing idle grace period. */
 	assert(XS_RegistryDue(&reg, &conn, 139 + XS_STREAM_DRAIN_MS) == XS_SWEEP_CLOSE);
 	assert(XS_RegistryDue(&reg, &conn, 140 + XS_STREAM_DRAIN_MS) == XS_SWEEP_ABORT);
+	/* Write progress suppresses idle only for this scan. It cannot undo
+	 * retirement or overwrite a concurrent worker timestamp. */
+	reg.procExpired = active_writer;
+	assert(XS_RegistryDue(&reg, &conn, 1199) == XS_SWEEP_IDLE);
+	assert(XS_RegistryDue(&reg, &conn, 1200) == XS_SWEEP_CLOSE);
+	assert(XS_RegistryDue(&reg, &conn, 1200 + XS_STREAM_DRAIN_MS) == XS_SWEEP_ABORT);
+	assert(xrtAtomic64Load(&conn.tLastActive, XMEMORY_RELAXED) == 100);
+	reg.procExpired = NULL;
+	assert(XS_RegistryDue(&reg, &conn, 1199) == XS_SWEEP_CLOSE);
 	/* Application-owned streams ignore idle, but not retirement. */
 	xrtAtomic32Store(&conn.tApplicationIdle, 1, XMEMORY_RELEASE);
 	assert(XS_RegistryDue(&reg, &conn, 1199) == XS_SWEEP_IDLE);
@@ -856,9 +872,9 @@ static void check_drain_deadlines(void)
 
 static unsigned sweepVisits, sweepCloses;
 
-static bool count_expiry(XS_ConnRecord* record, uint64 now)
+static bool count_expiry(XS_ConnRecord* record, uint64 now, uint64* last)
 {
-	(void)record;
+	assert(*last == xrtAtomic64Load(&record->tLastActive, XMEMORY_RELAXED));
 	assert(now == registryNow);
 	++sweepVisits;
 	return false;

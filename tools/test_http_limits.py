@@ -62,6 +62,42 @@ def file_pipeline(sock, paced=False):
     check_pipeline(sock, 1)
 
 
+def file_idle(exe, packed):
+    # A slow, steady reader can go several idle periods without a low-water
+    # callback. Exercise the disk and VFS send paths, with and without a
+    # separate send deadline, then verify that idle keep-alive still expires.
+    from test_guard import Site
+    with tempfile.TemporaryDirectory(prefix="xs-file-idle-") as raw:
+        site = Site(exe, Path(raw))
+        shutil.copyfile(ROOT/"release/script/http_main.c", site.site/"app.c")
+        shutil.copytree(ROOT/"release/tls", site.site/"tls")
+        (site.site/"web/file.bin").write_bytes(b"f" * (8 << 20))
+        secure = free_port()
+        while secure == site.port:
+            secure = free_port()
+        site.service.update(tls=True, ip_tls="127.0.0.1", port_tls=secure,
+                            idle_timeout=400, send_timeout=500 if packed else 0)
+        site.service["host_default"].update(tls_cert="tls/xtps_cert.pem", tls_key="tls/xtps_key.pem")
+        site.data = {"engine": {"workers": 2}, "services": [site.service]}
+        with site.running(packed=packed, ready=False):
+            site.wait("[xs] running")
+            for target, tls in ((site.port, False), (secure, True)):
+                with connect(target, tls, paced=True) as sock:
+                    file_pipeline(sock, paced=True)
+                    sock.settimeout(2)
+                    assert sock.recv(1) == b"", "idle keep-alive survived the download"
+            if not packed:
+                # With no send_timeout, mere backlog must not count as activity.
+                # The old generation must drain even if neither client reads again.
+                with connect(site.port, slow=True) as plain, connect(secure, True, slow=True) as tls:
+                    for sock in (plain, tls):
+                        sock.sendall(b"GET /file.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        assert sock.recv(1) == b"H"
+                    assert reload_all(site.port)["status"] == "succeeded"
+                    site.wait("generation finalized: server 'http' (connections=0)", timeout=9)
+        assert site.proc.returncode == 0, site.log()[-1000:]
+
+
 def trickle(sock, prefix):
     start = time.monotonic()
     sock.sendall(prefix)
@@ -329,6 +365,9 @@ def main():
     for packed in (False, True):
         head_limits_and_retirement(args.exe.resolve(), packed)
     print("PASS HTTP/TLS head limits and retiring TLS header and body deadlines")
+    for packed in (False, True):
+        file_idle(args.exe.resolve(), packed)
+    print("PASS HTTP/TLS idle during paced disk and VFS downloads and after drain")
     port, secure = free_port(), free_port()
     while secure == port:
         secure = free_port()
