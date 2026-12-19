@@ -116,10 +116,10 @@ static void XS_WsRelease(XS_WsRuntime* pRuntime, size_t iBytes)
 
 /* 只有所属 Worker 发布缓冲。读者独占槽位后才读取指针，取出前禁止重新发布。
  * 跨线程回收和本地复用竞争同一个槽位，失败时不等待。 */
-static unsigned char* XS_WsTakeCache(XS_WsCache* cache, size_t* capacity)
+static unsigned char* XS_WsTakeCache(XS_WsCache* cache, size_t limit, size_t* capacity)
 {
 	uint32 cap = xrtAtomic32Load(&cache->capacity, XMEMORY_RELAXED);
-	if ( !cap || cap == UINT32_MAX || !xrtAtomic32CompareExchange(&cache->capacity,
+	if ( !cap || cap > limit || cap == UINT32_MAX || !xrtAtomic32CompareExchange(&cache->capacity,
 	     &cap, UINT32_MAX, XMEMORY_ACQUIRE, XMEMORY_RELAXED) ) return NULL;
 	unsigned char* data = cache->data;
 	cache->data = NULL;
@@ -131,7 +131,7 @@ static unsigned char* XS_WsTakeCache(XS_WsCache* cache, size_t* capacity)
 static bool XS_WsClearCache(XS_WsRuntime* rt, XS_WsCache* cache)
 {
 	size_t capacity;
-	unsigned char* data = XS_WsTakeCache(cache, &capacity);
+	unsigned char* data = XS_WsTakeCache(cache, SIZE_MAX, &capacity);
 	if ( !data ) return false;
 	xrtFree(data);
 	XS_WsRelease(rt, capacity);
@@ -566,9 +566,21 @@ static bool XS_WsGrowMessage(XS_WsConn* c, xwsstream* stream, size_t needed)
 		return true;
 	}
 
+	size_t cap = c->iMsgCap < 4096 ? 4096 : c->iMsgCap;
+	while ( cap < needed ) {
+		if ( cap > SIZE_MAX / 2 ) {
+			cap = needed;
+			break;
+		}
+		cap *= 2u;
+	}
+	if ( cap > c->message.limit ) cap = c->message.limit;
 	if ( (!c->pMsg || c->pMsg == local) && c->pCache ) {
 		size_t capacity;
-		unsigned char* cached = XS_WsTakeCache(c->pCache, &capacity);
+		/* 一次收齐可直接复用更大的空闲块。还要等后续数据时，
+		 * 借用的容量不能超过本次从头扩容的目标。 */
+		size_t limit = needed == c->message.limit ? SIZE_MAX : cap;
+		unsigned char* cached = XS_WsTakeCache(c->pCache, limit, &capacity);
 		if ( cached ) {
 			/* 缓存只接收超过内联容量的堆缓冲，整块已计费。 */
 			if ( c->iMsgCap ) {
@@ -581,15 +593,6 @@ static bool XS_WsGrowMessage(XS_WsConn* c, xwsstream* stream, size_t needed)
 		}
 	}
 
-	size_t cap = c->iMsgCap < 4096 ? 4096 : c->iMsgCap;
-	while ( cap < needed ) {
-		if ( cap > SIZE_MAX / 2 ) {
-			cap = needed;
-			break;
-		}
-		cap *= 2u;
-	}
-	if ( cap > c->message.limit ) cap = c->message.limit;
 	size_t extra = XS_WsReserve(c, needed - c->iMsgCap, cap - c->iMsgCap);
 	if ( !extra ) {
 		XS_WsRejectMessage(c, stream, 1013, XRT_STR_LITERAL("message memory budget"));

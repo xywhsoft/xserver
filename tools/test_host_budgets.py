@@ -306,6 +306,33 @@ def small_fragments(exe, packed):
                 assert receive_frame(c) == (2, b'x'*n+b'y'*(8192-n))
 
 
+def warm_incomplete_messages(exe, packed):
+    # A peer delaying the last byte must not retain a previous, larger
+    # heap block and crowd out messages that fit in the service budget.
+    for single, warm, count in [(True, 4096, 8), (False, 8192, 4)]:
+        with ws_site(exe, packed, process=0, service=warm*2, message=warm, workers=1) as port:
+            with contextlib.ExitStack() as stack:
+                peers = [stack.enter_context(connect_ws(port)) for _ in range(count)]
+                send_frame(peers[0], 2, b'w'*warm)
+                assert receive_frame(peers[0]) == (2, b'w'*warm)
+                payloads = [bytes([i])*1024 for i in range(count)]
+                frames = [encoded_frame(2, data, final=single) for data in payloads]
+                for c, frame in zip(peers, frames):
+                    c.sendall(frame[:-1] if single else frame)
+                    if not single:
+                        send_frame(c, 9, b'held')
+                        assert receive_frame(c) == (10, b'held')
+                if single:
+                    assert not select.select(peers, [], [], .05)[0], 'premature WS response'
+                for c, data, frame in zip(peers, payloads, frames):
+                    if single:
+                        c.sendall(frame[-1:])
+                    else:
+                        send_frame(c, 0, b'end'*1024)
+                        data += b'end'*1024
+                    assert receive_frame(c) == (2, data)
+
+
 def single_frame_growth(exe, packed):
     # Split TCP delivery of a single frame. No message can finish until
     # its last byte arrives, so all these allocations must coexist.
@@ -331,6 +358,9 @@ def main():
     for packed in (False, True):
         single_frame_growth(exe, packed)
     print('PASS split single-frame messages fit their combined memory budget')
+    for packed in (False, True):
+        warm_incomplete_messages(exe, packed)
+    print('PASS pending WS messages skip oversized idle buffers')
     for packed in (False, True):
         cache_pressure(exe, packed)
     print('PASS WS frees idle worker storage before rejecting active messages')
