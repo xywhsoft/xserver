@@ -579,6 +579,32 @@ class Proxy(unittest.TestCase):
         self.assertIn('status=503 phase=queue', log)
         return ports
 
+    def test_tls_connect_deadline(self):
+        # A handshake finishing between the deadline and the timer sweep
+        # must never let the HTTP request reach the upstream.
+        delivered = threading.Event()
+
+        class LateHandshake(Backend):
+            def handle(self):
+                time.sleep(.008)
+                try:
+                    self.connection.do_handshake()
+                except OSError:
+                    return
+                super().handle()
+
+            def do_GET(self):
+                delivered.set()
+                super().do_GET()
+
+        self.use_https_backend(defer_handshake=True)
+        self.back.RequestHandlerClass = LateHandshake
+        self.group.update(connect_timeout=5, max_idle_per_worker=0)
+        with self.running():
+            for _ in range(8):
+                self.assertEqual(self.get('/empty')[0].status, 504)
+        self.assertFalse(delivered.is_set())
+
     def test_timeouts(self):
         self.group.update(max_connections=1, max_waiting=1, queue_timeout=100,
                           response_header_timeout=650)

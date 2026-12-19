@@ -329,15 +329,26 @@ static void XS_PReturn(XS_PTx* t, bool reuse)
 	XS_PLinkRelease(p);
 }
 
+static bool XS_PConnectExpired(const XS_PTx* t, uint64 now)
+{
+	return now>=t->start && now-t->start>=t->watch.lane->group->connectMs;
+}
+
 /* Stream callbacks own one link reference, the transaction owns another.
  * Close can run inside send/abort. Do not touch the transaction after drive. */
 static void XS_POpened(XS_PLink* p)
 {
-	/* A slow dial or TLS handshake must not spend the entire reuse turn. */
-	p->turnEnd=XS_IdleNow()+XS_PROXY_TICK_MS;
-	p->connected=true;
-	if ( p->tx ) XS_PDrive(p->tx);
-	else XS_PAbort(p->wire);
+	XS_PTx* t=p->tx;
+	if ( !t ) { XS_PAbort(p->wire); return; }
+	uint64 now=XS_IdleNow();
+	/* An Open arriving before the next sweep must still meet the deadline.
+	 * Leave connected clear on timeout so an unsent GET can retry. */
+	if ( XS_PConnectExpired(t,now) ) t->error=504;
+	else {
+		p->turnEnd=now+XS_PROXY_TICK_MS;
+		p->connected=true;
+	}
+	XS_PDrive(t);
 }
 
 static void XS_PReadable(XS_PLink* p, bool eof)
@@ -350,8 +361,10 @@ static void XS_PReadable(XS_PLink* p, bool eof)
 	}
 }
 
-static void XS_PClosed(XS_PLink* p)
+static void XS_PClosed(XS_PLink* p, xnetresult rc)
 {
+	if ( !p->connected && p->tx && !p->tx->error &&
+	     (rc==XNET_RESULT_TIMEOUT || XS_PConnectExpired(p->tx,XS_IdleNow())) ) p->tx->error=504;
 	p->closed=true;
 	XS_PUncache(p);
 	--p->watch.lane->opened;
@@ -380,8 +393,8 @@ static void XS_PTcpDrain(xnetstream* s,ptr d)
 static void XS_PTcpLow(xnetstream* s,size_t n,ptr d) { (void)n; XS_PTcpDrain(s,d); }
 static void XS_PTcpClose(xnetstream* s,xnetresult rc,const xerror* e,ptr d)
 {
-	(void)s; (void)rc; (void)e;
-	XS_PClosed(d);
+	(void)s; (void)e;
+	XS_PClosed(d,rc);
 }
 
 static const xnetstreamevents g_PEvents={
@@ -398,8 +411,8 @@ static void XS_PTlsEnd(xtlsstream* s,ptr d) { (void)s; XS_PReadable(d,true); }
 static void XS_PTlsDrain(xtlsstream* s,ptr d) { (void)s; XS_PTcpDrain(NULL,d); }
 static void XS_PTlsClose(xtlsstream* s,xnetresult rc,const xerror* e,ptr d)
 {
-	(void)s; (void)rc; (void)e;
-	XS_PClosed(d);
+	(void)s; (void)e;
+	XS_PClosed(d,rc);
 }
 
 static const xtlsstreamevents g_PTlsEvents={
@@ -562,7 +575,7 @@ static void XS_PTick(XS_PWatch* w, uint64 now)
 		if ( t->waitPrev && w->lane->waitHead!=t && now-t->start<g->waitMs ) return;
 		if ( w->lane->waitHead==t && now>=t->start+XS_PROXY_TICK_MS ) XS_PJoinReady(w->lane);
 	} else if ( t->link && !t->link->connected ) {
-		if ( now-t->start>=g->connectMs ) t->error=504;
+		if ( XS_PConnectExpired(t,now) ) t->error=504;
 		else return;
 	} else {
 		if ( XS_PWriteStalled(XS_PClient(t->client),&t->queuedDown,&t->lastWrite,now,g->writeMs) ) {
