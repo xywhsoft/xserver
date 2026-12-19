@@ -91,7 +91,7 @@ typedef struct XS_HttpRecord {
 	uint32			iWireRetrans;
 #endif
 	bool			bQueued, bClosed, bEnd, bPaused, bDriving, bReadAgain;
-	bool			bWriteFailed;	/* 响应开始后任一写失败：禁止复用连接 */
+	bool			bKeepAlive;	/* 完整请求允许复用，响应写失败立即撤销 */
 	/* 静态文件发送状态。TCP 持有文件和偏移；TLS 额外持有一个小的
 	 * 可重用明文块。状态随连接记录存活，Close 终态可统一回收。 */
 	xfile			hSendFile;
@@ -266,7 +266,7 @@ typedef struct XS_HttpResp {
 	uint16		iStatus;
 	const char*	sContentType;
 	uint64		iContentLength;
-	xhttpfield	arrExtra[8];	/* 追加响应头（借用视图，随本次调用存活） */
+	xhttpfield	arrExtra[XS_HTTP_MAX_EXTRA_FIELDS];	/* 追加响应头（借用视图，随本次调用存活） */
 	size_t		iExtraCount;
 	bool		bHeadOnly;
 } XS_HttpResp;
@@ -275,7 +275,7 @@ static bool XS_HttpRespond(XS_HttpRecord* pRec, XS_HttpResp* pResp)
 {
 	unsigned char arrHead[2048];
 	unsigned char* pHead = arrHead;
-	xhttpfield arrFields[16];
+	xhttpfield arrFields[XS_HTTP_MAX_EXTRA_FIELDS + 3];
 	size_t iFieldCount = 0;
 	size_t i;
 	xstrview tReason;
@@ -293,12 +293,15 @@ static bool XS_HttpRespond(XS_HttpRecord* pRec, XS_HttpResp* pResp)
 		arrFields[iFieldCount].Value = xrtStrView(pResp->sContentType);
 		iFieldCount++;
 	}
-	for ( i = 0; i < pResp->iExtraCount && iFieldCount < 16; i++ ) {
+	for ( i = 0; i < pResp->iExtraCount; i++ ) {
 		arrFields[iFieldCount++] = pResp->arrExtra[i];
 	}
 	tReason = xrtHttpStatusText(pResp->iStatus);
 	eVersion = pRec->tHead.Version == XHTTP_VERSION_1_0 ?
 		XHTTP_VERSION_1_0 : XHTTP_VERSION_1_1;
+	if ( eVersion == XHTTP_VERSION_1_0 && pRec->bKeepAlive ) {
+		arrFields[iFieldCount++] = (xhttpfield){XRT_STR_LITERAL("Connection"), XRT_STR_LITERAL("keep-alive")};
+	}
 	if ( !xrtHttp1ResponseWrite(eVersion, pResp->iStatus, tReason,
 		arrFields, iFieldCount, NULL, 0, &iSize) ) {
 		return false;
@@ -573,10 +576,10 @@ static void XS_HttpErrorPage(XS_HttpRecord* pRec, uint16 iStatus)
 						tResp.iExtraCount = pSite->iCount;
 					}
 					if ( !XS_HttpRespond(pRec, &tResp) ) {
-						pRec->bWriteFailed = true;
+						pRec->bKeepAlive = false;
 					} else if ( !bHeadOnly && tInfo.Size > 0 ) {
 						if ( !XS_HttpSendFileData(pRec, hFile, NULL, tInfo.Size) ) {
-							pRec->bWriteFailed = true;
+							pRec->bKeepAlive = false;
 						}
 						hFile = NULL;	/* SendFileData 无论成败都接管 */
 					}
@@ -597,7 +600,7 @@ static void XS_HttpErrorPage(XS_HttpRecord* pRec, uint16 iStatus)
 	if ( !XS_HttpRespond(pRec, &tResp) ||
 	     (!tResp.bHeadOnly &&
 	      XS_HttpSend(&pRec->tReg, arrBody, (size_t)iLen) != XNET_RESULT_OK) ) {
-		pRec->bWriteFailed = true;
+		pRec->bKeepAlive = false;
 	}
 }
 
@@ -614,9 +617,9 @@ static void XS_HttpServeFile(XS_HttpRecord* pRec, const char* sName, uint64 iSiz
 	memcpy(tResp.arrExtra, pSite->arrFields, sizeof(xhttpfield) * pSite->iCount);
 	tResp.iExtraCount = pSite->iCount;
 	if ( !XS_HttpRespond(pRec, &tResp) ) {
-		pRec->bWriteFailed = true;
+		pRec->bKeepAlive = false;
 	} else if ( !tResp.bHeadOnly && iSize ) {
-		if ( !XS_HttpSendFileData(pRec, hFile, pMem, iSize) ) pRec->bWriteFailed = true;
+		if ( !XS_HttpSendFileData(pRec, hFile, pMem, iSize) ) pRec->bKeepAlive = false;
 		return;
 	}
 	if ( hFile ) xrtClose(hFile);
@@ -961,7 +964,7 @@ static void XS_HttpFinishRequestNow(XS_HttpRecord* pRec, bool bClose)
 	pRec->pHost = NULL;
 	pRec->tReg.pHost = NULL;
 	pRec->iPhase = bClose ? XS_HTTP_CLOSING : XS_HTTP_HEAD;
-	pRec->bWriteFailed = false;
+	pRec->bKeepAlive = false;
 	/* 普通请求复用小 header 缓冲；偶发的大 Header 不保留到长连接终态。 */
 	if ( pRec->iHeadCapacity > XS_HTTP_HEAD_RETAIN_LIMIT ) {
 		xrtFree(pRec->pHeadData);
@@ -1104,12 +1107,14 @@ static bool XS_HttpDispatch(XS_HttpRecord* pRec, size_t wire)
 		XS_HttpFinishRequest(pRec, true);
 		return false;
 	}
+	/* HTTP/1.0 只有显式协商后才能复用。XRT 已处理版本默认值与 close 优先级。 */
+	pRec->bKeepAlive = (pRec->tHead.Flags & XHTTP1_KEEP_ALIVE) != 0;
 	if ( eResult == XS_FALLBACK ) {
 		if ( pRuntime->proxy.sites && pRuntime->proxy.sites[pRec->iSite].count && !pRec->pHost->Path )
 			XS_HttpErrorPage(pRec,404);
 		else XS_HttpStatic(pRec);
 	}
-	bClose = pRec->bWriteFailed || (pRec->tHead.Flags & XHTTP1_CONNECTION_CLOSE) != 0;
+	bClose = !pRec->bKeepAlive;
 	XS_HttpFinishRequest(pRec, bClose);
 	return !bClose && pRec->iPhase != XS_HTTP_FILE;
 }

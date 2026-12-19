@@ -189,8 +189,25 @@ def body_budget(port, secure, cfg, config):
     print("PASS HTTP/TLS body budget, split trailer, pipelining, disconnect and cross-generation recovery")
 
 
+def http10_persistence(port, tls):
+    head = b"HEAD /file.bin HTTP/1.0\r\n"
+    with connect(port, tls) as sock, sock.makefile("rb") as reader:
+        sock.sendall(head + b"\r\n" + REQUEST)
+        assert reader.readline().startswith(b"HTTP/1.0 200 ")
+        assert int(http.client.parse_headers(reader)["Content-Length"]) == 8 << 20
+        assert reader.read(1) == b"", "HTTP/1.0 reused without a keep-alive request"
+    with connect(port, tls) as sock, sock.makefile("rb") as reader:
+        sock.sendall(head + b"Connection: keep-alive\r\n\r\n" + head + b"\r\n")
+        assert reader.readline().startswith(b"HTTP/1.0 200 ")
+        assert http.client.parse_headers(reader)["Connection"] == "keep-alive"
+        assert reader.readline().startswith(b"HTTP/1.0 200 ")
+        http.client.parse_headers(reader)
+        assert reader.read(1) == b""
+
+
 def exercise(port, secure, cfg, config):
     for tls, target in [(False, port), (True, secure)]:
+        http10_persistence(target, tls)
         for prefix in (b"GET /text HTTP/1.1\r\nHost: ",
                        b"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\nx",
                        b"POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n64\r\nx"):
