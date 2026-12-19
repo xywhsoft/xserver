@@ -815,6 +815,29 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
                 self.assertEqual(self.get('/empty')[0].status, 504)
         self.assertFalse(delivered.is_set())
 
+    def test_fragmented_response_head(self):
+        # The first partial head must not set the scan offset for the next
+        # one. Split CRLFs and finish the final head together with the body.
+        class SplitHead(Backend):
+            disable_nagle_algorithm = True
+
+            def do_GET(self):
+                parts = (b'HTTP/1.1 103 Early Hints\r\nX-Hint: ' + b'x' * 1024,
+                         b'\r\n\r', b'\nHTTP/1.1 200 OK\r\nX-Pad: ' + b'a' * 4000,
+                         b'b' * 4000 + b'\r', b'\nContent-Length: 4\r\n\r', b'\nbody')
+                for part in parts:
+                    self.wfile.write(part)
+                    time.sleep(.01)
+
+        self.back.RequestHandlerClass = SplitHead
+        with self.running():
+            c = self.client()
+            for _ in range(2):
+                res, body = self.get('/split', c)
+                self.assertEqual((res.status, body), (200, b'body'))
+                self.assertIsNone(res.getheader('X-Hint'))
+                self.assertEqual(res.getheader('X-Pad'), 'a' * 4000 + 'b' * 4000)
+
     def test_final_header_deadline(self):
         # Neither informational responses nor a partial final header
         # can extend the deadline for the complete final header.

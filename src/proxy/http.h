@@ -2,6 +2,7 @@
 #define XS_PROXY_HTTP_H
 
 #include "http_fields.h"
+#include "response_head.h"
 #include "dns.h"
 
 typedef enum { XS_P_WAIT_NONE, XS_P_WAIT_DNS, XS_P_WAIT_SLOT } XS_PWaitKind;
@@ -33,6 +34,7 @@ struct XS_PTx {
 	int status;
 	uint64 created, acquired, first, uploaded, downloaded;
 	XS_POutput request, response;
+	XS_PHeadScan headScan;
 	xhttp1bodyplan plan;
 	xhttp1body reader;
 	uint64 start, lastRead, lastUpload, lastWrite;
@@ -738,16 +740,10 @@ static int XS_PReadHead(XS_PTx* t)
 	if ( !t->first ) t->first=now;
 	unsigned char bytes[XS_PROXY_HEAD];
 	if ( n>sizeof(bytes) ) n=sizeof(bytes);
-	cbytes view=XS_PSnapshot(b,bytes,n,false);
-	if ( !view ) return -1;
 	xhttp1head h;
 	xhttpfield fields[96];
-	xhttp1limits limits;
-	xhttp1errorinfo err;
-	xrtHttp1LimitsInit(&limits);
-	limits.MaxHead=sizeof(bytes);
 	xrtHttp1HeadInit(&h,fields,96);
-	xhttp1status rc=xrtHttp1ResponseParse((xbytesview){view,n},&h,&limits,&err);
+	xhttp1status rc=XS_PParseHead(b,n,&t->headScan,bytes,&h);
 	if ( rc==XHTTP1_MORE ) return n==sizeof(bytes) || p->eof || !XS_PReadMore(p->wire) ? -1 : 0;
 	if ( rc==XHTTP1_READY ) t->status=h.Status;
 	if ( rc==XHTTP1_READY && h.Status==101 ) {
@@ -761,7 +757,10 @@ static int XS_PReadHead(XS_PTx* t)
 	}
 	if ( rc!=XHTTP1_READY || (h.Flags&XHTTP1_TRANSFER_OTHER) ||
 	     !xrtHttp1ResponseBodyPlan(&h,t->client->tHead.Method,&t->plan) ) return -1;
-	if ( h.Status<200 ) return XS_PConsume(p->wire,h.Bytes) ? 1 : -1;
+	if ( h.Status<200 ) {
+		t->headScan=(XS_PHeadScan){0};
+		return XS_PConsume(p->wire,h.Bytes) ? 1 : -1;
+	}
 	t->received=true;
 	t->closeBackend=(h.Flags&XHTTP1_CONNECTION_CLOSE) || t->plan.Mode==XHTTP1_BODY_CLOSE ||
 		h.Version==XHTTP_VERSION_1_0 || !t->sent;
@@ -938,6 +937,7 @@ static bool XS_PRetry(XS_PTx* t)
 	XS_PReturn(t,false);
 	t->error=0;
 	t->peer=NULL;
+	t->headScan=(XS_PHeadScan){0};
 	t->start=XS_IdleNow();
 	return true;
 }

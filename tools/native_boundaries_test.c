@@ -212,6 +212,81 @@ static void check_head_probe(void)
 	puts("PASS contiguous and fragmented request heads, incremental resume and pipeline isolation");
 }
 
+/* Test real network blocks. Count bytes passed to the copying and parsing
+ * APIs, including repeat wakes with no new input. */
+static size_t responseCopied, responseParsed;
+#define xrtNetBufPeek(b,i,p,n) (responseCopied+=(n),xrtNetBufPeek(b,i,p,n))
+#define xrtHttp1ResponseParse(v,h,l,e) (responseParsed+=(v).Size,xrtHttp1ResponseParse(v,h,l,e))
+#include "src/proxy/response_head.h"
+#undef xrtHttp1ResponseParse
+#undef xrtNetBufPeek
+
+static void check_response_head(void)
+{
+	static const char response[] = "HTTP/1.1 200 OK\r\nX-Test: example\r\nContent-Length: 4\r\n\r\n";
+	static const char body[] = "body";
+	unsigned char scratch[XS_PROXY_HEAD];
+	xhttp1head head;
+	xhttpfield fields[4];
+	xnetbuf buf;
+	size_t n = sizeof(response)-1;
+	for ( size_t split=1;split<=n;++split ) {
+		XS_PHeadScan scan = {0};
+		assert(xrtNetBufInit(&buf,NULL));
+		assert(xrtNetBufAppendBorrow(&buf,response,split));
+		if ( split<n ) assert(xrtNetBufAppendBorrow(&buf,response+split,n-split));
+		assert(xrtNetBufAppendBorrow(&buf,body,4));
+		xrtHttp1HeadInit(&head,fields,4);
+		responseCopied=0;
+		assert(XS_PParseHead(&buf,n+4,&scan,scratch,&head)==XHTTP1_READY);
+		assert(head.Status==200 && head.Bytes==n && head.FieldCount==2);
+		assert(head.Fields[0].Value.Size==7 && !memcmp(head.Fields[0].Value.Data,"example",7));
+		if ( split==n ) assert(!responseCopied);
+		assert(xrtNetBufConsume(&buf,n)==n && xrtNetBufSize(&buf)==4);
+		xrtNetBufClear(&buf);
+	}
+
+	/* A bad line can be rejected before the final empty line. The
+	 * incremental path must surface it on the same byte as xrt. */
+	static const char partial[] = "HTTP/1.1 200 OK\r\nX-Partial: abcdefghijklmnopqrstuvwxyz";
+	for ( int i=0;i<2;++i ) {
+		XS_PHeadScan cursor = {0};
+		assert(xrtNetBufInit(&buf,NULL));
+		assert(xrtNetBufAppendBorrow(&buf,partial,sizeof(partial)-1));
+		xrtHttp1HeadInit(&head,fields,4);
+		assert(XS_PParseHead(&buf,xrtNetBufSize(&buf),&cursor,scratch,&head)==XHTTP1_MORE);
+		assert(xrtNetBufAppendBorrow(&buf,i ? "\rX" : "\n",i ? 2 : 1));
+		assert(XS_PParseHead(&buf,xrtNetBufSize(&buf),&cursor,scratch,&head)==XHTTP1_ERROR);
+		xrtNetBufClear(&buf);
+	}
+
+	/* Long fields arriving in many small segments must not be reprocessed
+	 * in full for every segment or opposite-direction wake. */
+	static const char prefix[] = "HTTP/1.1 204 No Content\r\nX-Pad: ";
+	unsigned char wire[8192];
+	memcpy(wire,prefix,sizeof(prefix)-1);
+	memset(wire+sizeof(prefix)-1,'a',sizeof(wire)-sizeof(prefix)-3);
+	memcpy(wire+sizeof(wire)-4,"\r\n\r\n",4);
+	assert(xrtNetBufInit(&buf,NULL));
+	XS_PHeadScan scan = {0};
+	responseCopied=responseParsed=0;
+	for ( size_t off=0;off<sizeof(wire);off+=64 ) {
+		assert(xrtNetBufAppendBorrow(&buf,wire+off,64));
+		size_t size=off+64;
+		xrtHttp1HeadInit(&head,fields,4);
+		xhttp1status status=XS_PParseHead(&buf,size,&scan,scratch,&head);
+		if ( size==sizeof(wire) ) {
+			assert(status==XHTTP1_READY && head.Status==204 && head.Bytes==size);
+		} else {
+			assert(status==XHTTP1_MORE);
+			assert(XS_PParseHead(&buf,size,&scan,scratch,&head)==XHTTP1_MORE);
+		}
+	}
+	assert(responseCopied<=2*sizeof(wire) && responseParsed<=2*sizeof(wire));
+	xrtNetBufClear(&buf);
+	puts("PASS proxy response heads borrow contiguous input and skip repeated partial prefixes");
+}
+
 static size_t chunkCopied;
 
 static size_t chunk_peek(const xnetbuf* buf, size_t start, void* out, size_t n)
@@ -1110,6 +1185,7 @@ int main(void)
 	assert(xrtMemDebugEnable(true));
 	check_generation_log();
 	check_head_probe();
+	check_response_head();
 	check_chunked_probe();
 	check_proxy_rotation();
 	check_proxy_pipe();

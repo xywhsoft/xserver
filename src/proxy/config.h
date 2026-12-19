@@ -5,7 +5,6 @@
 
 /* All borrowed strings belong to this generation's immutable configuration.
  * Same-name generations share admission counters and wake notifications. */
-#define XS_PROXY_HEAD 32768u
 #define XS_PROXY_TICK_MS 25u
 #define XS_PROXY_LOCAL_BURST 8u
 
