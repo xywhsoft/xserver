@@ -252,6 +252,19 @@ def probe_after_dump(s):
         started = int(re.search(r'\[guard\] (\d+) pid=\d+ target=healthy ', trace)[1])
         assert started - dumped >= 180, trace
 
+    # Both requests start in the same pass. Capturing a response mismatch
+    # for the first must not count as a timeout on the healthy peer.
+    s.guard['diagnostics']['on_hang'] = 'off'
+    s.guard['probes']['targets'][0] = dict(service='http', type='http', body='mismatch')
+    with s.running():
+        s.wait('incident=probe_failure')
+        s.wait('probe ok service=healthy')
+        trace = s.log()
+        assert 'probe failed service=http reason=protocol' in trace
+        assert 'probe failed service=healthy' not in trace
+        assert trace.count('incident=probe_failure') == 1
+        assert len(s.pids()) == 1
+
 
 def relative_config(s):
     # The executable, working directory and config directory are all distinct.

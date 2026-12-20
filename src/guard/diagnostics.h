@@ -343,6 +343,8 @@ static void XS_GIncident(XS_GSupervisor* g, const char* reason, int target, int 
 	const xprocessstatus* status)
 {
 	static unsigned serial;
+	uint64 started=XS_IdleNow();
+	bool paused=false;
 	char base[XS_PATH_BYTES_LIMIT+128], path[sizeof(base)+8];
 	snprintf(base,sizeof(base),"%s/xs-incident-%llu-%llu-%u",
 		g_GuardPlan.directory,G_U(XS_GUnixMs()),G_U(g->pid),++serial);
@@ -360,13 +362,19 @@ static void XS_GIncident(XS_GSupervisor* g, const char* reason, int target, int 
 		/* An attached debugger may suspend every thread. Cancel interrupted
 		 * network turns and allow the child to process queued acknowledgements. */
 		g->resumeAt=XS_IdleNow()+200;
-		for ( unsigned i=0; i<g_GuardPlan.count; ++i ) {
-			XS_GProbe* probe=&g->probes[i];
-			if ( probe->deadline ) XS_GProbeClose(probe);
-			if ( g_GuardPlan.target[i].kind==G_PROGRESS )
-				probe->next=g->resumeAt+g_GuardPlan.probeInterval;
-		}
+		paused=true;
 	}
 	XS_GPrune();
+	/* Snapshot I/O can also keep the supervisor from checking a reply.
+	 * Discard attempts that expired during collection and retry normally.
+	 * Without a dump, timeouts predating collection still count. */
+	uint64 finished=XS_IdleNow();
+	for ( unsigned i=0; i<g_GuardPlan.count; ++i ) {
+		XS_GProbe* probe=&g->probes[i];
+		if ( probe->deadline && (paused || (started<probe->deadline && probe->deadline<=finished)) )
+			XS_GProbeClose(probe);
+		if ( paused && g_GuardPlan.target[i].kind==G_PROGRESS )
+			probe->next=g->resumeAt+g_GuardPlan.probeInterval;
+	}
 }
 #endif
