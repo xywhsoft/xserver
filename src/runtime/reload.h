@@ -263,6 +263,22 @@ static bool XS_ReloadCheckRetirement(uint32 iRetiring)
 	return false;
 }
 
+static bool XS_ReloadCanPrepareLocked(const XS_ReloadIntent* pIntent)
+{
+	return !g_XS_Reload.bStopping && g_XS_Reload.pActive == pIntent && !pIntent->bSuperseded;
+}
+
+/* 仅控制线程在准备阶段调用。释放短锁后才进入编译、预绑定或回滚。 */
+static bool XS_ReloadCanPrepare(void)
+{
+	bool bOk;
+
+	xrtMutexLock(g_XS_Reload.pLock);
+	bOk = XS_ReloadCanPrepareLocked(g_XS_ReloadCurrent);
+	xrtMutexUnlock(g_XS_Reload.pLock);
+	return bOk;
+}
+
 /* 所有可失败的编译、校验和 endpoint 预绑定完成后才越过此线性点。
  * 此后新期望状态排在本 intent 之后，不再取消已经开始产生副作用的 Init。 */
 static bool XS_ReloadStageBegin(uint32 iRetiring)
@@ -272,8 +288,7 @@ static bool XS_ReloadStageBegin(uint32 iRetiring)
 
 	if ( pIntent == NULL || g_XS_Reload.pLock == NULL ) return false;
 	xrtMutexLock(g_XS_Reload.pLock);
-	if ( !g_XS_Reload.bStopping && g_XS_Reload.pActive == pIntent &&
-	     !pIntent->bSuperseded && XS_ReloadCheckRetirement(iRetiring) ) {
+	if ( XS_ReloadCanPrepareLocked(pIntent) && XS_ReloadCheckRetirement(iRetiring) ) {
 		pIntent->bStaging = true;
 		bOk = true;
 	}
@@ -537,11 +552,8 @@ static void XS_ReloadQuiesce(void)
 	xrtMutexLock(g_XS_Reload.pLock);
 	if ( !g_XS_Reload.bStopping ) {
 		g_XS_Reload.bAccepting = false;
+		/* 停机取消准备中的任务。只有新请求覆盖才标记 bSuperseded。 */
 		g_XS_Reload.bStopping = true;
-		if ( g_XS_Reload.pActive != NULL && !g_XS_Reload.pActive->bCommitted &&
-		     !g_XS_Reload.pActive->bStaging ) {
-			g_XS_Reload.pActive->bSuperseded = true;
-		}
 	}
 	pPending = g_XS_Reload.pPendingHead;
 	g_XS_Reload.pPendingHead = NULL;
@@ -935,10 +947,12 @@ static bool XS_ReloadServerNow(XS_App* pApp, const char* sName)
 	tFresh.Servers[i] = NULL;
 	pNew->Engine = pApp->Engine;
 	sErr[0] = '\0';
-	if ( !XS_ServerPrepare(pNew, !bHandoff, false, sErr, sizeof(sErr)) ) {
-		printf("[xs] server reload '%s': candidate failed: %s; old generation unchanged\n",
-			sName, sErr);
-		XS_ReloadSetError(sErr);
+	if ( !XS_ServerPrepare(pNew, !bHandoff, XS_ReloadCanPrepare, sErr, sizeof(sErr)) ) {
+		if ( XS_ReloadCanPrepare() ) {
+			printf("[xs] server reload '%s': candidate failed: %s; old generation unchanged\n",
+				sName, sErr);
+			XS_ReloadSetError(sErr);
+		}
 		XS_ReloadDiscardCandidate(pNew);
 		goto Done;
 	}
@@ -1110,10 +1124,12 @@ static bool XS_ReloadAllAtomicNow(XS_App* pApp)
 		pNew->Engine = pApp->Engine;
 		pPlan[i].pNew = pNextTopology[i] = pNew;
 		sErr[0] = 0;
-		if ( !XS_ServerPrepare(pNew, !pPlan[i].bHandoff, false, sErr, sizeof(sErr)) ) {
-			printf("[xs] reload all: candidate '%s' failed: %s; active revision unchanged\n",
-				pNew->Name, sErr);
-			XS_ReloadSetError(sErr);
+		if ( !XS_ServerPrepare(pNew, !pPlan[i].bHandoff, XS_ReloadCanPrepare, sErr, sizeof(sErr)) ) {
+			if ( XS_ReloadCanPrepare() ) {
+				printf("[xs] reload all: candidate '%s' failed: %s; active revision unchanged\n",
+					pNew->Name, sErr);
+				XS_ReloadSetError(sErr);
+			}
 			goto Done;
 		}
 		if ( pPlan[i].bHandoff ) {

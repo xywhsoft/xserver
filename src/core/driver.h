@@ -151,8 +151,12 @@ static XS_HostInfo* XS_ServerHostAt(XS_ServerInfo* s, uint32 i)
 
 /* 启动先建立全部代供 Init 跨服务查找。重载只挂载私有候选，由 StageBegin 后的
  * Swap/Init 启用，失败统一交给 DiscardCandidate 回收已挂载的脚本。 */
-static bool XS_ServerPrepare(XS_ServerInfo* s, bool bindEndpoint, bool initial, char* error, size_t cap)
+static bool XS_ServerPrepare(XS_ServerInfo* s, bool bindEndpoint,
+	bool (*continueReload)(void), char* error, size_t cap)
 {
+	/* 启动不安装检查器。重载只在准备步骤之间退出，已挂载的部分由调用方回滚。 */
+	bool initial = continueReload == NULL;
+	if ( !initial && !continueReload() ) return false;
 	XS_ServerGeneration* gen = s->Generation ? s->Generation : XS_GenerationCreate(s);
 	if ( !gen ) {
 		snprintf(error, cap, "generation create failed");
@@ -188,6 +192,7 @@ static bool XS_ServerPrepare(XS_ServerInfo* s, bool bindEndpoint, bool initial, 
 			snprintf(error, cap, "class '%s' host '%s' requires devfile", s->Class, h->Name);
 			return false;
 		}
+		if ( !initial && !continueReload() ) return false;
 		XS_ScriptRuntime* script = XS_ScriptCompile(h);
 		if ( !script ) {
 			snprintf(error, cap, "host '%s' script compile failed", h->Name);
@@ -203,6 +208,7 @@ static bool XS_ServerPrepare(XS_ServerInfo* s, bool bindEndpoint, bool initial, 
 			(void)XS_ScriptMountPrepared(h, script);
 		}
 	}
+	if ( !initial && !continueReload() ) return false;
 	if ( d.Start && !d.Start(s, bindEndpoint, error, cap) ) {
 		XS_ServerDriverStop(s);
 		XS_ServerDriverUnit(s);
@@ -248,7 +254,7 @@ static bool XS_AssembleServers(XS_App* pApp)
 	for ( i = 0; i < pApp->ServerCount; i++ ) {
 		pServer = pApp->Servers[i];
 		sErr[0] = '\0';
-		if ( !XS_ServerPrepare(pServer, true, true, sErr, sizeof(sErr)) ) {
+		if ( !XS_ServerPrepare(pServer, true, NULL, sErr, sizeof(sErr)) ) {
 			printf("[xs] server '%s': %s\n", pServer->Name, sErr);
 			return false;
 		}

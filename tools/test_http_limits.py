@@ -258,6 +258,56 @@ def head_boundary(port, tls, limit):
             response(reader, 431)
 
 
+def interrupted_preparation(exe, packed, shutdown):
+    from test_guard import Site
+    with tempfile.TemporaryDirectory(prefix="xs-interrupt-") as raw:
+        site = Site(exe, Path(raw))
+        command = (ROOT / "release/script/http_main.c").read_text(encoding="utf8")
+        # The only live ServiceUnit can still query the controller after it joins.
+        unit = "void ServiceUnit(XS_HostInfo* pHost)\n{"
+        assert unit in command
+        (site.site / "app.c").write_text(command.replace(unit, unit + """
+    XS_ReloadResult r;
+    if (xsReloadQuery(1, &r) && r.State == XS_RELOAD_CANCELLED)
+        puts("Shutdown cancelled active reload");
+"""), encoding="utf8")
+        (site.site / "candidate.c").write_text(command, encoding="utf8")
+        site.service.update(name="main", idle_timeout=0)
+        site.data = {"engine": {"workers": 2}, "services": [site.service]}
+        token = "candidate.c ("
+        with site.running(packed=packed, ready=False):
+            site.wait("[xs] running")
+            if packed:
+                site.config = Path(raw) / "xs.json"
+            # Observe real preparation before superseding it. Only the first
+            # snapshot contains these hosts, even after the disk override changes.
+            site.service["hosts"] = [
+                dict(site.service["host_default"], name=f"h{i}", host=f"h{i}.local", devfile="candidate.c")
+                for i in range(48)
+            ]
+            site.save()
+            first = submit_reload(site.port, "/reload-svr")
+            assert first == 1
+            site.wait(token)
+            if not shutdown:
+                del site.service["hosts"]
+                site.save()
+                latest = submit_reload(site.port, "/reload-all")
+                observed = site.log().count(token)
+                assert wait_reload(site.port, first)["status"] == "superseded"
+                assert wait_reload(site.port, latest)["status"] == "succeeded"
+                # At most the compilation already in progress may finish.
+                assert site.log().count(token) <= observed + 1, site.log()
+                with admitted_http(site.port):
+                    pass
+        assert site.proc.returncode == 0, site.log()
+        trace = site.log()
+        assert trace.count("generation finalized:") == (2 if shutdown else 3), trace
+        if shutdown:
+            assert "Shutdown cancelled active reload" in trace, trace
+        assert "candidate failed:" not in trace, trace
+
+
 def retirement_preflight(exe, packed):
     # Pin the first generation. A rejected reload must not compile another
     # script or enqueue a throwaway generation while the budget is full.
@@ -430,6 +480,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
     args = parser.parse_args()
+    for packed in (False, True):
+        for shutdown in (False, True):
+            interrupted_preparation(args.exe.resolve(), packed, shutdown)
+    print("PASS superseded preparation, shutdown cancellation and generation cleanup")
     for packed in (False, True):
         retirement_preflight(args.exe.resolve(), packed)
     print("PASS host/server/all retirement budget preflight and recovery")
