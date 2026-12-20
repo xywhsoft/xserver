@@ -118,6 +118,31 @@ class ExtensionTests(unittest.TestCase):
             self.assertFalse(directory.exists())
             self.assertFalse(output.exists())
 
+    @unittest.skipUnless(shutil.which("gcc"), "requires gcc")
+    def test_xssh_preserves_memory_debug_target(self):
+        # The compiler host includes xrt first, then the extension headers.
+        # Promotion by a later modular header must not change the selected mode.
+        entry = load_registry()["xssh"]
+        source = b"""
+#include <xrt.h>
+#include <xssh.h>
+#if !defined(XSSH_FEATURE_SSH) || !defined(XSSH_FEATURE_CLIENT_SESSION)
+#error missing SSH production features
+#endif
+#if XS_MEMORY_DEBUG != defined(XRT_FEATURE_MEMORY_DEBUG)
+#error SSH headers changed the host memory debug mode
+#endif
+"""
+        for debug in (0, 1):
+            with self.subTest(debug=debug):
+                args = ["gcc", "-x", "c", "-fsyntax-only", "-Ilib", f"-DXS_MEMORY_DEBUG={debug}"]
+                if not debug:
+                    args.append("-DXRT_EXCLUDE_MEMORY_DEBUG=1")
+                args.extend("-D" + feature + "=1" for feature in entry["feature_macro"])
+                args.extend("-I" + folder for folder in entry["host_includes"])
+                result = subprocess.run([*args, "-"], input=source, cwd=ROOT, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+
     def test_memory_debug_targets(self):
         plans = {}
         suffix = ".exe" if os.name == "nt" else ""

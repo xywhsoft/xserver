@@ -170,8 +170,14 @@ def modular_registry(source: Path, registry: dict) -> dict:
         # Upstream native builds select module features explicitly. In
         # particular the shared mail transport TUs do not include a protocol's
         # feature header before their gates; MODULE_ALL alone is insufficient.
-        entry["feature_macro"] = ["XRT_MODULE_ALL", manifest["module_prefix"] + "ALL",
-                                  *sorted({m["feature"] for m in manifest["modules"] if m.get("feature")})]
+        modules = ["XRT_MODULE_ALL"]
+        # XSSH_MODULE_ALL also selects ssh_client_runtime_tests and requests
+        # XRT_MODULE_MEMORY_DEBUG. Select its public features directly so xs
+        # and xsd retain the memory mode chosen by the host.
+        if name != "xssh":
+            modules.append(manifest["module_prefix"] + "ALL")
+        features = sorted({m["feature"] for m in manifest["modules"] if m.get("feature")})
+        entry["feature_macro"] = modules + features
         entry["host_includes"] = [f"lib/{name}/include", "lib/xrtshim"]
         # dependency_manifests also contain test-only dependencies. Only
         # production feature/source modules determine the native closure.
