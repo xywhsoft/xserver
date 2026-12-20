@@ -4,8 +4,8 @@
 /*
  * xs3 WebSocket 驱动（设计 §6.2）
  * ws 建监听（含 wss），HTTP 升级移交范式：
- *   ParseBuffer → xrtWsUpgradeRequestCheck → 101（ResponseWrite）
- *   → xrtWsStreamAttach(prefix=head.Bytes) → 脚本 Ws* 回调
+ *   XS_HttpParseHead → xrtWsUpgradeRequestCheck → 101（ResponseWrite）
+ *   → 消费请求头 → xrtWsStreamAttach(prefix=0) → 脚本 Ws* 回调
  * 消息按整条投递（MessageBegin/Data/End 累积，上限 ws_message_limit）。
  * 连接生命周期由 xs 持有（Close 时 WsStreamDestroy）。
  */
@@ -82,7 +82,10 @@ typedef struct XS_WsConn {
 	/* 消息累积器 */
 	XS_WsCache*		pCache;
 	unsigned char*		pMsg;
-	size_t			iMsgSize;
+	union {
+		size_t		iHeadChecked;	/* 升级前已检查的请求头字节数 */
+		size_t		iMsgSize;	/* 升级后由 MessageBegin 重新置零 */
+	};
 	size_t			iMsgCap;
 	uint8			iMsgOpcode;
 	bool			bUpgradeStarted;
@@ -450,12 +453,17 @@ static void XS_WsHandshakeRead(XS_WsConn* pConn, const xnetbuf* pBuffer)
 	if ( pConn->bHandshakeDone || pConn->bUpgradeStarted ) return;
 
 	size_t avail = xrtNetBufSize(pBuffer);
-	xhttp1status status = pConn->tReg.pTls ?
-		xrtHttp1RequestParseTls(pConn->tReg.pTls, &pConn->handshake.head, &rt->tLimits, &err) :
-		xrtHttp1RequestParseBuffer((xnetbuf*)pBuffer, &pConn->handshake.head, &rt->tLimits, &err);
+	if ( !avail ) return;
+	xnetspan span;
+	xtlsstream* tls = pConn->tReg.pTls;
+	xhttp1status status = XS_HttpParseHead(pBuffer, tls, avail, pConn->iHeadChecked,
+		&pConn->handshake.head, &rt->tLimits, &err, &span);
 	if ( status == XHTTP1_MORE ) {
+		pConn->iHeadChecked = avail;
 		/* 接收缓冲和 HTTP 请求头任一达到上限，都不能再等下一字节。 */
 		if ( avail >= rt->iReceiveLimit || avail >= rt->tLimits.MaxHead ) XS_WsReject(pConn, 431);
+		/* 明文尚未消费，需要显式请求下一次 TLS 读取。 */
+		else if ( tls && !xrtTlsStreamReadMore(tls) ) XS_WsReject(pConn, 400);
 		return;
 	}
 	if ( status != XHTTP1_READY ) {

@@ -81,6 +81,10 @@ UPGRADE = (b'GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n'
 
 def upgrade_ws(sock, padding=b'', frame=b''):
     sock.sendall(UPGRADE + padding + b'\r\n' + frame)
+    return expect_upgrade(sock)
+
+
+def expect_upgrade(sock):
     head = b''
     while not head.endswith(b'\r\n\r\n'):
         head += exact(sock, 1)
@@ -115,6 +119,18 @@ def handshake_limit(exe, packed):
                 return sock
 
             for endpoint in (site.port, secure):
+                with connect(endpoint) as sock:
+                    # Split the final CRLFCRLF across reads, then hand the first
+                    # frame to the stream with the last byte of the header.
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    for part in (UPGRADE, padding[:16000], padding[16000:32000], b'\r', b'\n', b'\r'):
+                        sock.sendall(part)
+                        time.sleep(.01)
+                    sock.sendall(b'\n' + encoded_frame(2, b'first'))
+                    expect_upgrade(sock)
+                    assert receive_frame(sock) == (2, b'first')
+                    send_frame(sock, 2)
+                    assert receive_frame(sock) == (2, b'')
                 with connect(endpoint) as sock:
                     upgrade_ws(sock, padding + b'\r\n', encoded_frame(2, b'ok'))
                     assert receive_frame(sock) == (2, b'ok')

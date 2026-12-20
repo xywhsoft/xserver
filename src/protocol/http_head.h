@@ -28,7 +28,7 @@ static size_t XS_HttpHeadEnd(const xnetbuf* buf, xnetspan first, size_t avail, s
 
 /* 单块直接解析。跨块时仅合并当前请求头，由 xrt 验证所有字段和限额。
  * READY 时首块可借用到 PinHead。未收齐时不消费输入，TLS 由
- * XS_HttpWantMore 继续读取。 */
+ * 调用方请求继续读取。 */
 static xhttp1status XS_HttpParseHead(const xnetbuf* buf, xtlsstream* tls, size_t avail,
 	size_t checked, xhttp1head* head, const xhttp1limits* limits, xhttp1errorinfo* err, xnetspan* span)
 {
