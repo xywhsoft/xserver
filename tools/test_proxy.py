@@ -561,6 +561,20 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
 }
 """.replace('PAUSE_MS', str(pause_ms)), encoding='utf8')
 
+    @contextlib.contextmanager
+    def queue_clients(self, count):
+        # The listener rotates workers in accept completion order. A completed
+        # connect() alone does not guarantee that the server has dispatched it.
+        # Confirm each assignment before opening the next connection, without
+        # touching the proxy pool or running the default host's pause script.
+        self.s['hosts'].append({'name': 'local', 'host': 'local.test', 'path': 'web'})
+        with self.running():
+            clients = [self.client() for _ in range(count)]
+            for c in clients:
+                self.assertEqual(self.get('/local.txt', c, host='local.test')[1], b'local')
+                self.assertIsNotNone(c.sock)
+            yield clients
+
     def exercise_queue_turn(self, pause_ms):
         # The other worker has an older waiter and is servicing a local
         # request when the only upstream slot becomes available.
@@ -577,11 +591,8 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
         self.cfg['engine'].update(workers=2)
         self.group.update(max_connections=1, queue_timeout=1000)
         self.configure_local_pause(pause_ms)
-        with self.running():
-            clients = [self.client() for _ in range(4)]
+        with self.queue_clients(4) as clients:
             first, queued, late, busy = clients
-            for c in clients:
-                c.connect()
             first.request('GET', '/wait', headers={'Host': 'api.test'})
             self.assertTrue(self.back.entered.wait(1))
             queued.request('GET', '/queued', headers={'Host': 'api.test'})
@@ -643,10 +654,7 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
         self.back.RequestHandlerClass = DelayedBackend
         self.cfg['engine'].update(workers=2)
         self.group.update(max_connections=2, max_waiting=48, queue_timeout=5000)
-        with self.running():
-            clients = [self.client() for _ in range(48)]
-            for c in clients:
-                c.connect()
+        with self.queue_clients(48) as clients:
             ports = {json.loads(self.get('/warm', c)[1])[1] for c in clients[:2]}
             self.assertEqual(len(ports), 2)
             if stagger:
@@ -671,12 +679,10 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
         # peer. Keep one local request active and borrow the other slot.
         self.cfg['engine'].update(workers=2)
         self.group.update(max_connections=2, queue_timeout=75, access_log=True)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool, self.running():
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool, self.queue_clients(3) as clients:
             self.back.process_request = lambda sock, addr: pool.submit(
                 self.back.process_request_thread, sock, addr)
-            first, other, queued = (self.client() for _ in range(3))
-            for c in (first, other, queued):
-                c.connect()
+            first, other, queued = clients
             for _ in range(5):
                 for c in (first, other):
                     self.assertEqual(self.get('/warm', c)[0].status, 200)
@@ -726,10 +732,7 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
         self.group.update(max_connections=2, max_waiting=24, queue_timeout=5000)
         if busy_owner:
             self.configure_local_pause(115)
-        with self.running():
-            clients = [self.client() for _ in range(24 * workers)]
-            for c in clients:
-                c.connect()
+        with self.queue_clients(24 * workers) as clients:
             other = clients[workers - 1]
             warm = [json.loads(self.get('/warm', c)[1])[1] for c in (clients[0], other)]
             self.assertNotEqual(*warm)
