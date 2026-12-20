@@ -33,6 +33,7 @@ typedef struct XS_ReloadSourceFile {
 	char*				sPath;
 	bytes				pData;
 	size_t				iSize;
+	bool				bFromVfs;
 } XS_ReloadSourceFile;
 
 typedef struct XS_ReloadIntent {
@@ -46,6 +47,7 @@ typedef struct XS_ReloadIntent {
 	size_t				iSnapshotBytes;	/* config + distinct cached script bytes */
 	XS_ReloadSourceFile*		pSources;
 	uint64				iRevision;
+	bool				bConfigFromVfs;
 	bool				bSuperseded;
 	bool				bStaging;	/* 已进入 Swap/Init 副作用区 */
 	bool				bCommitted;
@@ -139,7 +141,7 @@ static void XS_ReloadSourceFree(XS_ReloadSourceFile* pSource)
 		XS_ReloadSourceFile* pNext = pSource->pNext;
 
 		xrtFree(pSource->sPath);
-		xrtFree(pSource->pData);
+		XS_AppFree(pSource->pData, pSource->bFromVfs);
 		xrtFree(pSource);
 		pSource = pNext;
 	}
@@ -150,7 +152,7 @@ static void XS_ReloadIntentFree(XS_ReloadIntent* pIntent)
 	if ( pIntent == NULL ) return;
 	xrtFree(pIntent->sServerName);
 	xrtFree(pIntent->sHostName);
-	xrtFree(pIntent->pConfigData);
+	XS_AppFree(pIntent->pConfigData, pIntent->bConfigFromVfs);
 	XS_ReloadSourceFree(pIntent->pSources);
 	xrtFree(pIntent);
 }
@@ -168,28 +170,12 @@ static uint64 XS_ReloadHashBytes(uint64 iHash, const void* pData, size_t iSize)
 	return iHash;
 }
 
-/* 快照始终拥有缓冲；磁盘读取直接接管，VFS 借用视图复制后保存。 */
-static bytes XS_ReloadReadOwnedFile(const char* sPath, size_t iLimit, size_t* piSize)
-{
-	bool bFromVfs = false;
-	bytes pData;
-	bytes pCopy;
-
-	if ( piSize == NULL ) return NULL;
-	*piSize = 0;
-	pData = (bytes)XS_AppReadAllLimit(sPath, iLimit, piSize, &bFromVfs);
-	if ( pData == NULL || !bFromVfs ) return pData;
-	pCopy = (bytes)xrtMalloc(*piSize > 0 ? *piSize : 1);
-	if ( pCopy != NULL && *piSize > 0 ) memcpy(pCopy, pData, *piSize);
-	return pCopy;
-}
-
-/* 返回调用方拥有的副本；缓存本身活到本次 reconcile 终态。 */
-static bytes XS_ReloadReadSourceSnapshot(const char* sPath, size_t* piSize, void* pContext)
+/* 每个路径只读一次。快照持有磁盘缓冲或借用进程期 VFS 缓存，
+ * 同一任务内的编译共享只读视图，直到控制线程撤下 hook 并释放任务。 */
+static const void* XS_ReloadReadSourceSnapshot(const char* sPath, size_t* piSize, void* pContext)
 {
 	XS_ReloadIntent* pIntent = (XS_ReloadIntent*)pContext;
 	XS_ReloadSourceFile* pSource;
-	bytes pCopy;
 
 	if ( pIntent == NULL || sPath == NULL || piSize == NULL ) return NULL;
 	for ( pSource = pIntent->pSources; pSource != NULL; pSource = pSource->pNext ) {
@@ -201,11 +187,11 @@ static bytes XS_ReloadReadSourceSnapshot(const char* sPath, size_t* piSize, void
 		pSource = (XS_ReloadSourceFile*)xrtCalloc(1, sizeof(XS_ReloadSourceFile));
 		if ( pSource == NULL ) return NULL;
 		pSource->sPath = xrtStrDup(sPath);
-		pSource->pData = XS_ReloadReadOwnedFile(sPath, iLimit, &pSource->iSize);
-		if ( pSource->sPath == NULL || pSource->pData == NULL ) {
-			xrtFree(pSource->sPath);
-			xrtFree(pSource->pData);
-			xrtFree(pSource);
+		if ( pSource->sPath != NULL ) {
+			pSource->pData = XS_AppReadAllLimit(sPath, iLimit, &pSource->iSize, &pSource->bFromVfs);
+		}
+		if ( pSource->pData == NULL ) {
+			XS_ReloadSourceFree(pSource);
 			return NULL;
 		}
 		pSource->pNext = pIntent->pSources;
@@ -216,11 +202,8 @@ static bytes XS_ReloadReadSourceSnapshot(const char* sPath, size_t* piSize, void
 		pIntent->iRevision = XS_ReloadHashBytes(pIntent->iRevision,
 			pSource->pData, pSource->iSize);
 	}
-	pCopy = (bytes)xrtMalloc(pSource->iSize > 0 ? pSource->iSize : 1);
-	if ( pCopy == NULL ) return NULL;
-	if ( pSource->iSize > 0 ) memcpy(pCopy, pSource->pData, pSource->iSize);
 	*piSize = pSource->iSize;
-	return pCopy;
+	return pSource->pData;
 }
 
 static void XS_ReloadSetError(const char* sMessage)
@@ -424,9 +407,10 @@ static bool XS_ReloadQueryResult(XS_ReloadId iId, XS_ReloadResult* pResult)
 
 static bool XS_ReloadSnapshotConfig(XS_ReloadIntent* pIntent)
 {
-	pIntent->pConfigData = XS_ReloadReadOwnedFile(g_XS_Reload.sConfigPath,
+	pIntent->pConfigData = XS_AppReadAllLimit(g_XS_Reload.sConfigPath,
 		XS_CONFIG_BYTES_LIMIT < XS_RELOAD_SNAPSHOT_BYTES_LIMIT ?
-		XS_CONFIG_BYTES_LIMIT : XS_RELOAD_SNAPSHOT_BYTES_LIMIT, &pIntent->iConfigSize);
+		XS_CONFIG_BYTES_LIMIT : XS_RELOAD_SNAPSHOT_BYTES_LIMIT,
+		&pIntent->iConfigSize, &pIntent->bConfigFromVfs);
 	if ( pIntent->pConfigData == NULL ) {
 		XS_ReloadSetError("config snapshot read failed or exceeds byte limit");
 		return false;

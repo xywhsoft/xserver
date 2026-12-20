@@ -295,6 +295,19 @@ def check(exe: Path) -> None:
                 assert revision != revisions[0]
                 check_hosts(port, "disk-v2")
                 print("PASS disk config + source overrides", flush=True)
+                # Several candidates borrow the same source before a late host
+                # fails text validation. Rollback must leave all live hosts intact.
+                original = hosts[-1]["devfile"]
+                hosts[-1]["devfile"] = (directory / "invalid.c").as_posix()
+                (overrides / "invalid.c").write_bytes(b"/* bad text */\0")
+                (run / "xs.json").write_text(json.dumps(config), encoding="utf-8")
+                reload_site(port, "server", "failed")
+                check_hosts(port, "disk-v2")
+                hosts[-1]["devfile"] = original
+                (run / "xs.json").write_text(json.dumps(config), encoding="utf-8")
+                assert reload_site(port, "host") == revision
+                check_hosts(port, "disk-v2")
+                print("PASS shared source rollback and snapshot reuse after late host failure", flush=True)
                 for directive in ('#include <{name}>', '#define LONG "{name}"\n#include LONG'):
                     source = directive.format(name="a" * 4096) + "\n" + PROBE
                     (overrides / "main.c").write_text(source, encoding="utf-8")

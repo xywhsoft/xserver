@@ -57,9 +57,8 @@ typedef struct XS_ScriptRuntime {
 /* 让脚本内创建的定时器绑定“正在执行的旧代”，而不是可变的 host->Runtime。 */
 static XRT_THREAD_LOCAL XS_ScriptRuntime* g_XS_CurrentScript = NULL;
 
-/* reload controller 可为一次 reconcile 安装线程局部源码快照读取器。返回缓冲
- * 始终由调用方释放；启动路径未安装 hook 时仍直接读取文件。 */
-typedef bytes (*XS_ScriptReadHookProc)(const char* sPath, size_t* piSize, void* pContext);
+/* 重载控制线程提供只读快照。编译时借用，hook 撤下前保持有效。 */
+typedef const void* (*XS_ScriptReadHookProc)(const char* sPath, size_t* piSize, void* pContext);
 static XRT_THREAD_LOCAL XS_ScriptReadHookProc g_XS_ScriptReadHook = NULL;
 static XRT_THREAD_LOCAL void* g_XS_ScriptReadContext = NULL;
 
@@ -185,10 +184,6 @@ static str XS_ScriptDevPath(XS_HostInfo* pHost)
 
 static xatomic64 g_XS_Generation;
 
-/* 应用文件统一出口：磁盘缓冲归调用方，VFS 缓存只借用。 */
-extern void* XS_AppReadAll(const char* sRelPath, size_t* pSize, bool* pFromVfs);
-extern void XS_AppFree(void* pData, bool bFromVfs);
-
 /* 包内源码按 TCC 的 ASCII 大小写规则建立只读索引。普通站点文件
  * 仍按原路径区分大小写。索引只存条目号，数据在首次打开时才进 VFS 缓存。 */
 static int* g_XS_SiteSources;
@@ -255,7 +250,8 @@ static XS_ScriptRuntime* XS_ScriptCompile(XS_HostInfo* pHost)
 {
 	unsigned char digest[32] = {0};
 	str sDevPath;
-	bytes pData;
+	const void* pData;
+	void* pFile = NULL;
 	bool bFromVfs = false;
 	size_t iSize = 0;
 	char sVirtual[128];
@@ -266,9 +262,12 @@ static XS_ScriptRuntime* XS_ScriptCompile(XS_HostInfo* pHost)
 	if ( sDevPath == NULL ) {
 		return NULL;		/* 无脚本：由调用方决定语义 */
 	}
-	pData = g_XS_ScriptReadHook != NULL ?
-		g_XS_ScriptReadHook(sDevPath, &iSize, g_XS_ScriptReadContext) :
-		XS_AppReadAllLimit(sDevPath, XS_SCRIPT_BYTES_LIMIT, &iSize, &bFromVfs);
+	if ( g_XS_ScriptReadHook != NULL ) {
+		pData = g_XS_ScriptReadHook(sDevPath, &iSize, g_XS_ScriptReadContext);
+	} else {
+		pFile = XS_AppReadAllLimit(sDevPath, XS_SCRIPT_BYTES_LIMIT, &iSize, &bFromVfs);
+		pData = pFile;
+	}
 	if ( pData == NULL ) {
 		printf("[xs] script read failed: %s\n", sDevPath);
 		xrtFree(sDevPath);
@@ -276,7 +275,7 @@ static XS_ScriptRuntime* XS_ScriptCompile(XS_HostInfo* pHost)
 	}
 	if ( !XS_TextValid((const char*)pData, iSize, XS_SCRIPT_BYTES_LIMIT) ) {
 		printf("[xs] script contains NUL or exceeds byte limit: %s\n", sDevPath);
-		XS_AppFree(pData, bFromVfs);
+		XS_AppFree(pFile, bFromVfs);
 		xrtFree(sDevPath);
 		return NULL;
 	}
@@ -284,7 +283,7 @@ static XS_ScriptRuntime* XS_ScriptCompile(XS_HostInfo* pHost)
 	pTcc = XS_TccCreateForHost(pHost, sDevPath);	/* 每个候选先拥有独立编译状态 */
 	if ( pTcc == NULL ) {
 		printf("[xs] tcc create failed\n");
-		XS_AppFree(pData, bFromVfs);
+		XS_AppFree(pFile, bFromVfs);
 		xrtFree(sDevPath);
 		return NULL;
 	}
@@ -293,11 +292,11 @@ static XS_ScriptRuntime* XS_ScriptCompile(XS_HostInfo* pHost)
 	if ( !tcc_vfs_mount_memory(sVirtual, pData, iSize) ) {
 		printf("[xs] script vfs mount failed\n");
 		tcc_delete(pTcc);
-		XS_AppFree(pData, bFromVfs);
+		XS_AppFree(pFile, bFromVfs);
 		xrtFree(sDevPath);
 		return NULL;
 	}
-	XS_AppFree(pData, bFromVfs);	/* mount_memory 深拷贝；保留包内借用缓存 */
+	XS_AppFree(pFile, bFromVfs);	/* mount_memory 已深拷贝，仅归还启动时直接读取的文件 */
 	if ( tcc_add_file(pTcc, sVirtual) < 0 ) {
 		(void)tcc_vfs_unmount(sVirtual);
 		printf("[xs] script compile failed: %s\n", sDevPath);
