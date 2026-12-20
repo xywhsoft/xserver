@@ -81,7 +81,8 @@ UPGRADE = (b'GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n'
 
 def upgrade_ws(sock, padding=b'', frame=b''):
     sock.sendall(UPGRADE + padding + b'\r\n' + frame)
-    return expect_upgrade(sock)
+    expect_upgrade(sock)
+    return sock
 
 
 def expect_upgrade(sock):
@@ -90,7 +91,7 @@ def expect_upgrade(sock):
         head += exact(sock, 1)
         assert len(head) < 8192
     assert head.startswith(b'HTTP/1.1 101 '), head
-    return sock
+    return head
 
 
 def handshake_limit(exe, packed):
@@ -107,6 +108,8 @@ def handshake_limit(exe, packed):
         while secure == site.port:
             secure = free_port()
         site.service['class'] = 'ws'
+        protocols = [b'x' * size for size in (357, 358, 4096)]
+        site.service['ws_protocol'] = b', '.join(protocols).decode('ascii')
         site.service.update(tls=True, ip_tls='127.0.0.1', port_tls=secure, idle_timeout=0)
         site.service['host_default'].update(tls_cert='tls/xtps_cert.pem', tls_key='tls/xtps_key.pem')
         site.data = {'engine': {'workers': 2}, 'services': [site.service]}
@@ -119,6 +122,13 @@ def handshake_limit(exe, packed):
                 return sock
 
             for endpoint in (site.port, secure):
+                # A 357-byte token fills the entire 512-byte response buffer.
+                for protocol in protocols:
+                    with connect(endpoint) as sock:
+                        field = b'Sec-WebSocket-Protocol: ' + protocol
+                        sock.sendall(UPGRADE + field + b'\r\n\r\n' + encoded_frame(2, b'negotiated'))
+                        assert field in expect_upgrade(sock).split(b'\r\n')
+                        assert receive_frame(sock) == (2, b'negotiated')
                 with connect(endpoint) as sock:
                     # Split the final CRLFCRLF across reads, then hand the first
                     # frame to the stream with the last byte of the header.

@@ -333,8 +333,10 @@ static bool XS_WsConsumeHandshake(XS_WsConn* pConn)
 
 static const xwsstreamevents g_XS_WsStreamEvents;	/* 前向声明（定义在事件段） */
 
-/* 完成 101 并移交 WS 流；失败返回 false（连接已按错误关闭由调用方处理） */
-static bool XS_WsUpgrade(XS_WsConn* pConn)
+static void XS_WsAttach(XS_WsConn* pConn, const xwsupgrade* pUpgrade, const char* pHead, size_t iSize);
+
+/* 请求和协商结果仍借用接收缓冲，先写好 101，再移交传输。 */
+static void XS_WsUpgrade(XS_WsConn* pConn)
 {
 	XS_WsRuntime* pRuntime = pConn->pRuntime;
 	XS_HostInfo* pHost = NULL;
@@ -342,13 +344,13 @@ static bool XS_WsUpgrade(XS_WsConn* pConn)
 	XS_VHostResult eRoute;
 	xwsupgradeserverconfig tSrvCfg;
 	xwsupgrade tUpgrade;
-	xhttpfield arrFields[4];
+	xhttpfield arrFields[XWS_UPGRADE_RESPONSE_FIELDS_MAX];
 	size_t iCount = 0;
 	char arrHead[512];
+	char* pHead = arrHead;
+	size_t iCapacity = sizeof(arrHead);
 	size_t iSize = 0;
-	xwsstreamconfig tStreamCfg;
-	xwsstream* pWs;
-	xwsstream* pWsGuard;
+	xstrview reason = XRT_STR_LITERAL("Switching Protocols");
 
 	memset(&tSrvCfg, 0, sizeof(tSrvCfg));
 	if ( pRuntime->sProtocol != NULL ) {
@@ -356,36 +358,67 @@ static bool XS_WsUpgrade(XS_WsConn* pConn)
 	}
 	if ( !xrtWsUpgradeRequestCheck(&pConn->handshake.head, &tSrvCfg, &tUpgrade) ) {
 		XS_WsReject(pConn, 400);
-		return false;
+		return;
 	}
 	eRoute = XS_VHostRouteHead(&pRuntime->pGeneration->tVHosts, &pConn->handshake.head, true, &pHost, NULL, NULL);
 	if ( eRoute != XS_VHOST_FOUND ) {
 		XS_WsReject(pConn, eRoute == XS_VHOST_BAD_REQUEST ? 400 : 404);
-		return false;
+		return;
 	}
 	pScript = XS_ScriptAcquireHost(pHost);
 	if ( pScript == NULL ||
 	     (pScript->procWsText == NULL && pScript->procWsBinary == NULL) ) {
 		XS_ScriptRelease(pScript);
 		XS_WsReject(pConn, 503);
-		return false;
+		return;
 	}
 	/* upgrade 是 WS 连接的唯一路由点；此后 host+脚本一直固定到 Close。 */
 	pConn->tReg.pHost = pHost;
 	pConn->tReg.pScript = pScript;
 	if ( !xrtWsUpgradeResponseFields(xrtStrViewN(tUpgrade.Accept, strlen(tUpgrade.Accept)),
 		tUpgrade.Protocol, xrtStrViewN(tUpgrade.Extensions, tUpgrade.ExtensionSize),
-		arrFields, 4, &iCount) ||
-	     !xrtHttp1ResponseWrite(XHTTP_VERSION_1_1, 101, XRT_STR_LITERAL("Switching Protocols"),
-		arrFields, iCount, arrHead, sizeof(arrHead), &iSize) ) {
+		arrFields, XWS_UPGRADE_RESPONSE_FIELDS_MAX, &iCount) ) {
 		XS_WsReject(pConn, 500);
-		return false;
+		return;
 	}
+	/* 常规握手直接写入栈缓冲。协商出可变长度的字段时先量出完整响应，
+	 * 仅长响应临时分配，长度受请求头字段上限约束。 */
+	if ( tUpgrade.Protocol.Size || tUpgrade.ExtensionSize ) {
+		if ( !xrtHttp1ResponseWrite(XHTTP_VERSION_1_1, 101, reason,
+			arrFields, iCount, NULL, 0, &iSize) ) {
+			XS_WsReject(pConn, 500);
+			return;
+		}
+		if ( iSize > iCapacity ) {
+			iCapacity = iSize;
+			pHead = xrtMalloc(iCapacity);
+			if ( !pHead ) {
+				XS_WsReject(pConn, 500);
+				return;
+			}
+		}
+	}
+	if ( xrtHttp1ResponseWrite(XHTTP_VERSION_1_1, 101, reason, arrFields, iCount,
+		pHead, iCapacity, &iSize) ) {
+		XS_WsAttach(pConn, &tUpgrade, pHead, iSize);
+	} else {
+		XS_WsReject(pConn, 500);
+	}
+	if ( pHead != arrHead ) xrtFree(pHead);
+}
+
+/* 无论移交成功与否，调用方都负责释放临时响应缓冲。 */
+static void XS_WsAttach(XS_WsConn* pConn, const xwsupgrade* pUpgrade, const char* pHead, size_t iSize)
+{
+	XS_WsRuntime* pRuntime = pConn->pRuntime;
+	xwsstreamconfig tStreamCfg;
+	xwsstream* pWs;
+	xwsstream* pWsGuard;
 
 	xrtWsStreamConfigInit(&tStreamCfg);
-	if ( !xrtWsUpgradeStreamConfig(&tStreamCfg, XWS_ROLE_SERVER, &tUpgrade) ) {
+	if ( !xrtWsUpgradeStreamConfig(&tStreamCfg, XWS_ROLE_SERVER, pUpgrade) ) {
 		XS_WsReject(pConn, 500);
-		return false;
+		return;
 	}
 	if ( pRuntime->iMessageLimit > 0 ) {
 		tStreamCfg.MessageLimit = pRuntime->iMessageLimit;
@@ -394,7 +427,7 @@ static bool XS_WsUpgrade(XS_WsConn* pConn)
 	 * 已换事件却无 Close 回调的半接管传输。 */
 	if ( !XS_WsConsumeHandshake(pConn) ) {
 		XS_WsReject(pConn, 500);
-		return false;
+		return;
 	}
 	if ( pConn->tReg.pTls != NULL ) {
 		pWs = xrtWsStreamAttachTls(pConn->tReg.pTls, 0,
@@ -405,7 +438,7 @@ static bool XS_WsUpgrade(XS_WsConn* pConn)
 	}
 	if ( pWs == NULL ) {
 		XS_WsReject(pConn, 500);
-		return false;
+		return;
 	}
 	xrtMutexLock(pRuntime->tRegistry.pLock);
 	pConn->pWs = pWs;
@@ -414,17 +447,17 @@ static bool XS_WsUpgrade(XS_WsConn* pConn)
 	pWsGuard = xrtWsStreamRef(pWs);
 	if ( pWsGuard == NULL ) {
 		(void)xrtWsStreamAbort(pWs);
-		return false;
+		return;
 	}
 	if ( pRuntime->pCaches ) {
 		uint32 i = xrtNetWorkerIndex(xrtWsStreamWorker(pWsGuard));
 		if ( i < pRuntime->iCacheCount ) pConn->pCache = &pRuntime->pCaches[i];
 	}
 	/* Attach 已成功后只能走 WS 终态；101 发送失败时不再发第二个 HTTP 响应。 */
-	if ( !XS_WsSendRaw(pConn, arrHead, iSize) ) {
+	if ( !XS_WsSendRaw(pConn, pHead, iSize) ) {
 		(void)xrtWsStreamAbort(pWsGuard);
 		xrtWsStreamDestroy(pWsGuard);
-		return false;
+		return;
 	}
 	{
 		XS_ScriptRuntime* pScript = pConn->tReg.pScript;
@@ -437,7 +470,6 @@ static bool XS_WsUpgrade(XS_WsConn* pConn)
 		}
 	}
 	xrtWsStreamDestroy(pWsGuard);
-	return true;
 }
 
 /* ============================================================
@@ -471,7 +503,7 @@ static void XS_WsHandshakeRead(XS_WsConn* pConn, const xnetbuf* pBuffer)
 		return;
 	}
 	pConn->bUpgradeStarted = true;
-	(void)XS_WsUpgrade(pConn);
+	XS_WsUpgrade(pConn);
 }
 
 static void XS_WsOnRead(xnetstream* pStream, xnetbuf* pBuffer, ptr pData)
