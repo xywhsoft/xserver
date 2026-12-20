@@ -1,3 +1,3 @@
-99c6e755dce5139217347fa0a7a51871a17b981e
+a04233666c22b2ad936eb785b99d6e65e5797aed
 Byte-for-byte upstream snapshot; file hashes in xrt_sources.lock.json.
 No local upstream patches; refresh with python tools/sync_xrt.py --source ../xrt.

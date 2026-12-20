@@ -1,5 +1,5 @@
 Source: xrt extlibs/xcron
-Snapshot: 99c6e755dce5139217347fa0a7a51871a17b981e
+Snapshot: a04233666c22b2ad936eb785b99d6e65e5797aed
 Upstream source bytes and SHA256 are recorded in ../xrt_sources.lock.json.
 Native sources, public headers and module configuration are vendored.
 Native module sources compile separately; single-header implementations are not used.
