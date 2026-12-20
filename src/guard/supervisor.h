@@ -226,7 +226,11 @@ static bool XS_GCheckRunning(XS_GSupervisor* g, uint64 now)
 		if ( restart ) return true;
 	}
 	for ( unsigned i=0; i<p->count; ++i ) {
-		if ( XS_GCheckTarget(g,i,now,mainStuck) ) return true;
+		/* A previous target may have spent time in setup or diagnostics.
+		 * Refresh the timestamp and stop this pass if a dump
+		 * started a recovery interval for the child. */
+		if ( XS_GCheckTarget(g,i,XS_IdleNow(),mainStuck) ) return true;
+		if ( g->resumeAt>now ) break;
 	}
 	return false;
 }

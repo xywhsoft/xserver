@@ -228,6 +228,31 @@ def service_checks(s):
         assert len(set(s.pids())) == 2
 
 
+def probe_after_dump(s):
+    # A missing test CA makes the first probe fail during setup, before the
+    # next service has started its first turn. A dump pauses all targets.
+    shutil.copytree(ROOT / 'release/tls', s.site / 'tls')
+    s.service.update(tls=True, ip_tls='127.0.0.1', port_tls=port())
+    s.service['host_default'].update(tls_cert='tls/xtps_cert.pem', tls_key='tls/xtps_key.pem')
+    s.data['services'].append({'class': 'http', 'name': 'healthy', 'ip': '127.0.0.1', 'port': port(),
+                               'host_default': {'name': 'app', 'path': 'web', 'devfile': 'app.c'}})
+    s.guard['diagnostics']['on_hang'] = 'stacks'
+    s.guard['probes'].update(failures=1, confirm_after=0, targets=[
+        dict(service='http', type='https', ca='missing-test-ca.pem'),
+        dict(service='healthy', type='http', body='ready')])
+    with s.running():
+        s.wait('probe ok service=healthy')
+        trace = s.log()
+        assert 'probe failed service=http reason=connect_or_setup' in trace
+        assert 'probe failed service=healthy' not in trace
+        assert [x['service'] for x in s.incidents()] == ['http']
+        # Log timestamps use wall time. Allow one monitor tick of rounding
+        # when checking the 200 ms recovery interval after the dump.
+        dumped = int(re.search(r'\[guard\] (\d+) pid=\d+ dump=', trace)[1])
+        started = int(re.search(r'\[guard\] (\d+) pid=\d+ target=healthy ', trace)[1])
+        assert started - dumped >= 180, trace
+
+
 def relative_config(s):
     # The executable, working directory and config directory are all distinct.
     (s.site/'web'/'local.txt').write_bytes(b'from site')
@@ -842,8 +867,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--exe', type=Path, required=True)
     args = parser.parse_args()
-    cases = [config_checks, lifecycle, stalled, partial, service_checks, reload_checks, reload_queue, relative_config,
-             protocols, packed, startup_failure, progress, parent_death, startup_timeout,
+    cases = [config_checks, lifecycle, stalled, partial, service_checks, probe_after_dump, reload_checks,
+             reload_queue, relative_config, protocols, packed, startup_failure, progress, parent_death, startup_timeout,
              retention, chunked, informational, tls_probe, worker_policy, worker_progress, stop_backoff, disabled, timer_owner, shutdown_order, init_timers,
              timer_unlink, timer_cancel_pressure, timer_cancel_cross_worker, timer_retirement_pressure,
              init_timer_pressure, init_timer_shutdown]
