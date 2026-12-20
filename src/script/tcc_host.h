@@ -264,8 +264,6 @@ static bool XS_TccAddHostPaths(TCCState* pTcc, const char* sList, bool bLib)
 		const char* pEnd = strchr(pSeg, ';');
 		size_t iLen = (pEnd != NULL) ? (size_t)(pEnd - pSeg) : strlen(pSeg);
 
-		while ( iLen > 0 && *pSeg == ' ' ) { pSeg++; iLen--; }
-		while ( iLen > 0 && pSeg[iLen - 1] == ' ' ) { iLen--; }
 		if ( iLen > 0 ) {
 			str sAbs = xrtStrDupN(pSeg, iLen);
 			bool bOk = true;

@@ -201,7 +201,7 @@ def check(exe: Path) -> None:
         missing = "absent/" * 160 + "sdk"
         hosts = [{"enabled": True, "name": f"h{i}", "host": f"h{i}.local",
                   "path": "wwwroot", "devlang": "c", "devfile": (directory / "main.c").as_posix(),
-                  "dev_inc": f"{missing};{include.as_posix()}", "dev_lib": missing}
+                  "dev_inc": f"{missing};  ; \t{include.as_posix()}  ", "dev_lib": missing}
                  for i in range(4)]
         config = {"services": [{"enabled": True, "class": "http", "name": "t",
                                 "ip": "127.0.0.1", "port": port,

@@ -99,8 +99,10 @@ static bool XS_ConfigResolvePathList(const char** psField, cstr sBaseDir,
 	for ( p = *psField; *p != '\0'; ) {
 		const char* pEnd = strchr(p, ';');
 		size_t iSize = pEnd != NULL ? (size_t)(pEnd - p) : strlen(p);
-		if ( iSize != 0 ) {
-			const char* sPart = xrtStrDupN(p, iSize);
+		/* 先去掉分隔符旁的空白，避免空段拼接成配置目录。 */
+		xstrview part = xrtStrTrimSet(xrtStrViewN(p, iSize), XRT_STR_LITERAL(" \t"));
+		if ( part.Size != 0 ) {
+			const char* sPart = xrtStrDupN(part.Data, part.Size);
 			str sNew;
 			size_t iNext;
 			if ( sPart == NULL ) goto allocation_failed;

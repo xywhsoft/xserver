@@ -371,7 +371,7 @@ bool g_XS_VfsDisabled = false;
 static const char* valid_config =
 	"{\"services\":[{\"class\":\"http\",\"name\":\"test\",\"port\":8080,"
 	"\"host_default\":{\"devfile\":\"main.c\",\"path\":\"www\","
-	"\"dev_inc\":\"inc;headers;;\",\"dev_lib\":\"lib;more\"}}]}";
+	"\"dev_inc\":\"  ; inc ;\\theaders dir  ;;\",\"dev_lib\":\"inc;headers dir\"}}]}";
 
 static xatomic32 quiesced, finalized, ready, run_workers, admissions;
 static XS_ByteBudget shared_budget;
@@ -529,6 +529,10 @@ static void check_config(const char* text, bool expected, const char* message)
 		const char* second = strchr(paths, ';');
 		assert(xrtPathIsAbs(paths) && second != NULL && xrtPathIsAbs(second + 1));
 		assert(strstr(paths, ";;") == NULL);
+		/* Empty and padded entries must resolve like the unpadded list. */
+		assert(app.Servers[0]->DefaultHost->DevLib != NULL);
+		assert(strcmp(paths, app.Servers[0]->DefaultHost->DevLib) == 0);
+		assert(strchr(second + 1, ';') == NULL && strstr(second, "headers dir"));
 	}
 	XS_ConfigFree(&app);
 }
