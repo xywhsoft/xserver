@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import http.client
 import json
 import socket
+import ssl
 import time
 
 from lifecycle_reload_test import wait_reload
@@ -23,10 +24,14 @@ def assert_refused(port):
 
 
 @contextmanager
-def admitted_http(port, timeout=3):
+def admitted_http(port, timeout=3, *, tls=False):
     # Client close does not release the server's slot until the owning worker
     # handles its terminal event. Retry only the read-only admission probe.
-    client = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    if tls:
+        client = http.client.HTTPSConnection("127.0.0.1", port, timeout=3,
+                                             context=ssl._create_unverified_context())
+    else:
+        client = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
     deadline = time.monotonic() + timeout
     try:
         while True:
@@ -36,7 +41,7 @@ def admitted_http(port, timeout=3):
                 assert reply.status == 200 and reply.read() == BODY
                 assert client.sock is not None, "admission probe lost its keep-alive connection"
                 break
-            except ConnectionError:
+            except (ConnectionError, ssl.SSLEOFError):
                 client.close()
                 assert time.monotonic() < deadline, "admission did not recover"
                 time.sleep(.04)

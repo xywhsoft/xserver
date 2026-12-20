@@ -4,6 +4,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
 import socket
@@ -201,9 +202,17 @@ def body_budget(port, secure, cfg, config):
                 with admitted_http(port):
                     check_pipeline(probe, 1)
         request(fixed(LIMIT) + full, 200, full)
-        with connect(target, tls) as held:
-            held.sendall(fixed(LIMIT) + b"x")
-            time.sleep(.05)
+        # Both incomplete uploads need the entire budget. Either worker
+        # can win, but only the rejected upload can reply before completion.
+        with admitted_http(target, tls=tls) as first, admitted_http(target, tls=tls) as second:
+            uploads = [first.sock, second.sock]
+            for sock in uploads:
+                sock.sendall(fixed(LIMIT) + b"x")
+            ready, _, _ = select.select(uploads, [], [], 3)
+            assert len(ready) == 1, "expected exactly one rejected upload"
+            with ready[0].makefile("rb") as reader:
+                response(reader, 503)
+            ready[0].close()
             request(fixed(1), 503)
         # The peer closed first. Wait for its worker to receive the terminal event.
         start = time.monotonic()
