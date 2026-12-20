@@ -21,6 +21,16 @@ CONSTANTS = ['XS_SDK_ABI_VERSION', 'XS_RUN_STARTING', 'XS_RUN_RUNNING', 'XS_RUN_
              'XS_RELOAD_SUPERSEDED', 'XS_RELOAD_CANCELLED', 'XS_OK', 'XS_FALLBACK', 'XS_TAKEOVER']
 
 
+# Compile the same read-only HTTP view passed to scripts, without a cast.
+HOST_CALLS = '''
+static void check_request_host(XS_HttpReq* req, XS_TimerProc tick) {
+    (void)xsReloadHostSubmit(req->host);
+    (void)xsReloadHost(req->host);
+    (void)xsTimerAfter(req->host, 1, tick, NULL);
+}
+'''
+
+
 def expressions():
     values = {'pointer_bytes':'sizeof(void*)', 'bool_bytes':'sizeof(bool)'}
     for name, fields in FIELDS.items():
@@ -57,11 +67,15 @@ def main():
         expected = json.loads(BASELINE.read_text(encoding='utf-8'))
         assert actual == expected, {key:(expected.get(key), value) for key,value in actual.items() if expected.get(key) != value}
         print('PASS native SDK ABI:', len(actual), 'sizes, offsets and enum values')
+        source.write_text('#include "src/sdk/xsbase.h"\n' + HOST_CALLS, encoding='utf-8')
+        subprocess.run([args.cc, '-std=c11', '-Werror', '-fsyntax-only', '-I', str(ROOT),
+                        '-I', str(ROOT/'lib'), str(source)], check=True)
+        print('PASS native SDK request host calls')
         if args.exe:
             banner = subprocess.check_output([str(args.exe.resolve()), '--version'], text=True)
             debug = 'XRT memory debug: on' in banner
             assert debug or 'XRT memory debug: off' in banner
-            assertions = '#include <xsbase.h>\n#include <stddef.h>\n'
+            assertions = '#include <xsbase.h>\n#include <stddef.h>\n' + HOST_CALLS
             assertions += (f'#if !defined(XS_MEMORY_DEBUG) || XS_MEMORY_DEBUG != {int(debug)}\n'
                            '#error inconsistent memory debug flag\n#endif\n')
             for index, (key, expression) in enumerate(expressions_.items()):
@@ -77,6 +91,7 @@ def main():
             result = subprocess.run([str(args.exe.resolve()), str(folder/'xs.json')], capture_output=True,
                                     text=True, encoding='utf-8', errors='replace', timeout=30)
             assert result.returncode == 0 and 'PASS outer/nested TCC SDK ABI' in result.stdout, f'rc={result.returncode}\n'+result.stdout+result.stderr
+            assert 'discards qualifiers' not in result.stdout + result.stderr, result.stdout + result.stderr
             print('PASS outer/nested TCC SDK ABI')
     return 0
 

@@ -274,11 +274,11 @@ XS_API bool xsTlsRefresh(const char* sServerName, char* sErr, size_t iErrCap);
  * bool 入口是兼容包装，只表示 Submit 是否返回非零。
  * Submit/Query 可并发调用；不得在网络/生命周期回调内等待本次重载完成。
  * Query 复制结果到调用方缓冲，有限结果环过期后返回 false。 */
-XS_API XS_ReloadId xsReloadHostSubmit(XS_HostInfo* pHost);
+XS_API XS_ReloadId xsReloadHostSubmit(const XS_HostInfo* pHost);
 XS_API XS_ReloadId xsReloadServerSubmit(const char* sName);
 XS_API XS_ReloadId xsReloadAllSubmit(void);
 XS_API bool xsReloadQuery(XS_ReloadId iId, XS_ReloadResult* pResult);
-XS_API bool xsReloadHost(XS_HostInfo* pHost);
+XS_API bool xsReloadHost(const XS_HostInfo* pHost);
 XS_API bool xsReloadServer(const char* sName);
 XS_API bool xsReloadAll(void);
 
@@ -290,7 +290,7 @@ XS_API bool xsReloadAll(void);
  * proc 在 Engine Worker 执行，应有界且不得阻塞等待本 Worker 的工作。
  * 回调可重入取消/提交重载；退役后 After 返回 0。 */
 typedef void (*XS_TimerProc)(void* pUserData);
-XS_API uint64 xsTimerAfter(XS_HostInfo* pOwner, uint32 iMillisecond, XS_TimerProc proc, void* pUserData);
+XS_API uint64 xsTimerAfter(const XS_HostInfo* pOwner, uint32 iMillisecond, XS_TimerProc proc, void* pUserData);
 XS_API bool xsTimerCancel(uint64 iTimerId);
 
 /* Optional guard progress probe. Report completed work for this host's

@@ -1367,7 +1367,7 @@ static void XS_TimerFlushPrepared(XS_ScriptRuntime* script, bool publish)
 	XS_TimerSubmitBatch(NULL, batch);
 }
 
-static uint64 XS_TimerAfter(XS_HostInfo* pOwner, uint32 ms, XS_TimerProc proc, void* data)
+static uint64 XS_TimerAfter(const XS_HostInfo* pOwner, uint32 ms, XS_TimerProc proc, void* data)
 {
 	XS_ScriptRuntime* script = g_XS_CurrentScript;
 	/* 只能由回调代码所属的脚本登记。脚本线程缺少上下文时不能猜测最新代。 */

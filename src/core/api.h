@@ -104,7 +104,7 @@ void xsDestroyTCC(TCCState* pTcc)
  * reload 只提交名字与期望状态，由独立控制线程准备；调用点永不在自己的
  * TCC 回调栈上卸载。 */
 
-XS_ReloadId xsReloadHostSubmit(XS_HostInfo* pHost)
+XS_ReloadId xsReloadHostSubmit(const XS_HostInfo* pHost)
 {
 	if ( pHost == NULL || pHost->Server == NULL ||
 	     pHost->Server->Name == NULL || pHost->Name == NULL ) return 0;
@@ -128,7 +128,7 @@ bool xsReloadQuery(XS_ReloadId iId, XS_ReloadResult* pResult)
 	return XS_ReloadQueryResult(iId, pResult);
 }
 
-bool xsReloadHost(XS_HostInfo* pHost)
+bool xsReloadHost(const XS_HostInfo* pHost)
 {
 	return xsReloadHostSubmit(pHost) != 0;
 }
@@ -143,7 +143,7 @@ bool xsReloadAll(void)
 	return xsReloadAllSubmit() != 0;
 }
 
-uint64 xsTimerAfter(XS_HostInfo* pOwner, uint32 iMillisecond, XS_TimerProc proc, void* pUserData)
+uint64 xsTimerAfter(const XS_HostInfo* pOwner, uint32 iMillisecond, XS_TimerProc proc, void* pUserData)
 {
 	return XS_TimerAfter(pOwner, iMillisecond, proc, pUserData);
 }
