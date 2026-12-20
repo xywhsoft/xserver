@@ -117,13 +117,16 @@ def http_worker(stop, _idx):
 
 def tcp_worker(stop, _idx):
     n = err = 0
-    with socket.create_connection(("127.0.0.1", PORTS["tcp-echo"]), timeout=5) as stream:
-        stream.recv(200)
+    with socket.create_connection(("127.0.0.1", PORTS["tcp-echo"]), timeout=5) as stream, \
+            stream.makefile("rb") as reader:
+        banner = reader.readline(512)
+        if not banner.startswith(b"[xs3-tcp] host=") or not banner.endswith(b" ok\n"):
+            raise ConnectionError("invalid TCP greeting")
         payload = b"pressure"
         while time.monotonic() < stop:
             try:
                 stream.sendall(payload)
-                if stream.recv(100) != payload:
+                if reader.read(len(payload)) != payload:
                     err += 1
                     break
                 n += 1
@@ -144,7 +147,8 @@ def udp_worker(stop, _idx):
                 data, _ = datagram.recvfrom(2048)
                 if data != payload:
                     err += 1
-                n += 1
+                else:
+                    n += 1
             except Exception:  # noqa: BLE001
                 err += 1
                 break
@@ -153,39 +157,40 @@ def udp_worker(stop, _idx):
 
 def ws_worker(stop, _idx):
     n = err = 0
-    with socket.create_connection(("127.0.0.1", PORTS["ws-echo"]), timeout=5) as stream:
+    with socket.create_connection(("127.0.0.1", PORTS["ws-echo"]), timeout=5) as stream, \
+            stream.makefile("rb") as reader:
         key = base64.b64encode(os.urandom(16)).decode()
         stream.sendall((
             "GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n"
             "Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
         ).encode())
-        buffer = b""
-        while b"\r\n\r\n" not in buffer:
-            buffer += stream.recv(4096)
-        # 排干 WsOpen 欢迎消息，避免污染首轮回显。
-        time.sleep(0.05)
-        stream.setblocking(False)
-        try:
-            while stream.recv(4096):
-                pass
-        except BlockingIOError:
-            pass
-        stream.setblocking(True)
+        # Keep the socket timeout and any frame bytes buffered with the 101.
+        status = reader.readline(4096)
+        if not status.startswith(b"HTTP/1.1 101 ") or not status.endswith(b"\r\n"):
+            raise ConnectionError("WebSocket upgrade failed")
+        remaining = 4096 - len(status)
+        while True:
+            line = reader.readline(remaining)
+            if line == b"\r\n":
+                break
+            if not line.endswith(b"\r\n"):
+                raise ConnectionError("truncated or oversized WebSocket upgrade")
+            remaining -= len(line)
+
+        # The sample sends one short unmasked text frame per message.
+        welcome = b"\x81\x12[xs3-ws] connected"
+        if reader.read(len(welcome)) != welcome:
+            raise ConnectionError("invalid WebSocket greeting")
         payload = b"pressure"
+        expected = bytes((0x81, len(payload))) + payload
         mask = os.urandom(4)
         frame = bytearray([0x81, 0x80 | len(payload)]) + mask + bytes(
             value ^ mask[index % 4] for index, value in enumerate(payload))
         while time.monotonic() < stop:
             try:
                 stream.sendall(frame)
-                data = b""
-                while len(data) < len(payload):
-                    chunk = stream.recv(4096)
-                    if not chunk:
-                        raise ConnectionError("eof")
-                    data += chunk
-                if not data.endswith(payload):
+                if reader.read(len(expected)) != expected:
                     err += 1
                     break
                 n += 1
