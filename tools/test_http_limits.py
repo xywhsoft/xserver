@@ -14,7 +14,7 @@ import tempfile
 import time
 
 from http_admission import BODY, REQUEST, admitted_http, assert_refused, reload_all
-from lifecycle_reload_test import ROOT, free_port, wait_port, write_config
+from lifecycle_reload_test import ROOT, free_port, submit_reload, wait_port, wait_reload, write_config
 
 
 def connect(port, tls=False, slow=False, paced=False):
@@ -258,6 +258,48 @@ def head_boundary(port, tls, limit):
             response(reader, 431)
 
 
+def retirement_preflight(exe, packed):
+    # Pin the first generation. A rejected reload must not compile another
+    # script or enqueue a throwaway generation while the budget is full.
+    from test_guard import Site
+    with tempfile.TemporaryDirectory(prefix="xs-retire-budget-") as raw:
+        site = Site(exe, Path(raw))
+        shutil.copyfile(ROOT/"release/script/http_main.c", site.site/"app.c")
+        site.service.update(name="main", idle_timeout=0)
+        site.data = {"engine": {"workers": 2, "retired_limit": 1}, "services": [site.service]}
+
+        def reload_path(path):
+            return wait_reload(site.port, submit_reload(site.port, path))
+
+        with site.running(packed=packed, ready=False):
+            site.wait("[xs] running")
+            with admitted_http(site.port) as old:
+                original = old.sock
+                assert reload_path("/reload")["status"] == "succeeded"
+                for path in ("/reload", "/reload-svr", "/reload-all"):
+                    result = reload_path(path)
+                    assert result["status"] == "failed" and "retired generation budget" in result["message"], result
+                old.request("GET", "/text")
+                reply = old.getresponse()
+                assert reply.status == 200 and reply.read() == BODY and old.sock is original
+                assert site.log().count("[xs] script loaded:") == 2, site.log()
+
+            # The finalizer logs before it releases the budget slot.
+            site.wait("generation finalized:")
+            deadline = time.monotonic() + 5
+            while True:
+                result = reload_path("/reload-svr")
+                if result["status"] == "succeeded":
+                    break
+                assert result["status"] == "failed" and "retired generation budget" in result["message"], result
+                assert time.monotonic() < deadline, result
+                time.sleep(.03)
+            with admitted_http(site.port):
+                pass
+        assert site.proc.returncode == 0, site.log()
+        assert site.log().count("generation finalized:") == 3, site.log()
+
+
 def head_limits_and_retirement(exe, packed):
     # Keep both clients open after close_notify. The retiring generation
     # must still enforce the earlier HTTP deadlines and release its body.
@@ -388,6 +430,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
     args = parser.parse_args()
+    for packed in (False, True):
+        retirement_preflight(args.exe.resolve(), packed)
+    print("PASS host/server/all retirement budget preflight and recovery")
     for packed in (False, True):
         head_limits_and_retirement(args.exe.resolve(), packed)
     print("PASS HTTP/TLS head limits, concurrent file downloads and retiring TLS deadlines")

@@ -255,6 +255,14 @@ static bool XS_ReloadCommitBegin(void)
 	return true;
 }
 
+/* 编译前预检，Swap/Init 前在提交意图锁内复核。 */
+static bool XS_ReloadCheckRetirement(uint32 iRetiring)
+{
+	if ( XS_GenerationRetirementFits(iRetiring) ) return true;
+	XS_ReloadSetError("retired generation budget exceeded; old service unchanged");
+	return false;
+}
+
 /* 所有可失败的编译、校验和 endpoint 预绑定完成后才越过此线性点。
  * 此后新期望状态排在本 intent 之后，不再取消已经开始产生副作用的 Init。 */
 static bool XS_ReloadStageBegin(uint32 iRetiring)
@@ -265,13 +273,9 @@ static bool XS_ReloadStageBegin(uint32 iRetiring)
 	if ( pIntent == NULL || g_XS_Reload.pLock == NULL ) return false;
 	xrtMutexLock(g_XS_Reload.pLock);
 	if ( !g_XS_Reload.bStopping && g_XS_Reload.pActive == pIntent &&
-	     !pIntent->bSuperseded ) {
-		if ( XS_GenerationRetirementFits(iRetiring) ) {
-			pIntent->bStaging = true;
-			bOk = true;
-		} else {
-			XS_ReloadSetError("retired generation budget exceeded; old service unchanged");
-		}
+	     !pIntent->bSuperseded && XS_ReloadCheckRetirement(iRetiring) ) {
+		pIntent->bStaging = true;
+		bOk = true;
 	}
 	xrtMutexUnlock(g_XS_Reload.pLock);
 	return bOk;
@@ -924,6 +928,9 @@ static bool XS_ReloadServerNow(XS_App* pApp, const char* sName)
 		goto Done;
 	}
 
+	/* host/server 都替换一整个服务代。额度已满时避免构造、编译再丢弃候选。 */
+	if ( !XS_ReloadCheckRetirement(1) ) goto Done;
+
 	/* 转交候选所有权。未选中的配置随 tFresh 释放。 */
 	tFresh.Servers[i] = NULL;
 	pNew->Engine = pApp->Engine;
@@ -1095,10 +1102,7 @@ static bool XS_ReloadAllAtomicNow(XS_App* pApp)
 		}
 	}
 	/* 先拒绝注定无法提交的批次；脚本初始化前 StageBegin 仍会复核。 */
-	if ( !XS_GenerationRetirementFits(iRetiring) ) {
-		XS_ReloadSetError("retired generation budget exceeded; old service unchanged");
-		goto Done;
-	}
+	if ( !XS_ReloadCheckRetirement(iRetiring) ) goto Done;
 	for ( i = 0; i < iDesired; i++ ) {
 		if ( pPlan[i].bReuse ) continue;
 		XS_ServerInfo* pNew = tDesired.Servers[i];
