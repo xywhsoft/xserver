@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "upstream_commit": "3deaee8f42a37ba74868dad084575577694d74a6",
+  "upstream_commit": "69c4d7c38d2695f4725a47e40ceeb7a90e805faa",
   "upstream_working_tree": false,
   "files": {
     "lib/xacme/README.md": {
@@ -1937,7 +1937,7 @@
     },
     "lib/xllm-session/src/session/xllm_session_snapshot.c": {
       "source": "extlibs/xllm-session/src/session/xllm_session_snapshot.c",
-      "sha256": "9d4d10e4e7adcd1954a392c75a390e5257fc09d0ceb07ad53126abc71851ac94"
+      "sha256": "dc73ccf69843495354a584ff386c407e5293211166556ab40ead0a7fed8e6916"
     },
     "lib/xllm-session/src/session/xllm_session_storage.c": {
       "source": "extlibs/xllm-session/src/session/xllm_session_storage.c",
@@ -1965,7 +1965,7 @@
     },
     "lib/xllm/include/xllm/api.h": {
       "source": "extlibs/xllm/include/xllm/api.h",
-      "sha256": "a2e6da5ba335b616ff5add09ed375a1f496e3713dbbe717026274e2bd4348433"
+      "sha256": "c2cb6f27fdeb62fa2716a14224daeb58a5e029d4aae5b8d7d5d735cff01e00fb"
     },
     "lib/xllm/include/xllm/executor.h": {
       "source": "extlibs/xllm/include/xllm/executor.h",
@@ -1977,7 +1977,7 @@
     },
     "lib/xllm/src/internal/xllm_internal.h": {
       "source": "extlibs/xllm/src/internal/xllm_internal.h",
-      "sha256": "e5b008dc40159263293f8cc535e032115d60d68835db4aca88189c4c56d293a0"
+      "sha256": "9c44a9439972c41494728bf7248f9069b73c5b719d81f0c574d115a0b2a17ab5"
     },
     "lib/xllm/src/internal/xllm_proxy_future.h": {
       "source": "extlibs/xllm/src/internal/xllm_proxy_future.h",
@@ -1989,23 +1989,23 @@
     },
     "lib/xllm/src/llm/dialect_anthropic.c": {
       "source": "extlibs/xllm/src/llm/dialect_anthropic.c",
-      "sha256": "2b1993ce217adf496b18d3849b29548244e145714f7ba8d707266ab78e77fb2b"
+      "sha256": "48f922875ca6a00fd76428aa02f87c3b8b73d65d79fb0fc59efc62167f91fe5a"
     },
     "lib/xllm/src/llm/dialect_completions.c": {
       "source": "extlibs/xllm/src/llm/dialect_completions.c",
-      "sha256": "e61eda6c1dc56bb3cd8486e9131d57c70d6abbce2cad68f952825b0586ee27e6"
+      "sha256": "2a89382545b9ca4d5c62770fb504b8c9ceb84abd4a834c00fd5aecbe8596fcc6"
     },
     "lib/xllm/src/llm/dialect_responses.c": {
       "source": "extlibs/xllm/src/llm/dialect_responses.c",
-      "sha256": "84aadb1d5a6230d0157c0599ef5db8928600d370d47c320a4920289853473328"
+      "sha256": "a665860b78d8a2389212b16e3111cd5910806ef405dfd03f581cf9a9b1b0b683"
     },
     "lib/xllm/src/llm/xllm_assemble.c": {
       "source": "extlibs/xllm/src/llm/xllm_assemble.c",
-      "sha256": "471173a4915cf4bb7a54d7ce8f176e00391e955ec489735033c8953e604c1a61"
+      "sha256": "7fb830780a458b3955d80531fa33c4303f9582ec6daa699a1b3878e90812453c"
     },
     "lib/xllm/src/llm/xllm_client.c": {
       "source": "extlibs/xllm/src/llm/xllm_client.c",
-      "sha256": "147faa117fd4f4246defe85b604b50d1d61b80e94cc94b740b40907417684a7a"
+      "sha256": "dee58b4ab474bb9ac7455f5024c36bcbf3dd224de8b4fba4c9953f81db33dd5d"
     },
     "lib/xllm/src/llm/xllm_core.c": {
       "source": "extlibs/xllm/src/llm/xllm_core.c",
@@ -2021,7 +2021,7 @@
     },
     "lib/xllm/src/llm/xllm_parts.c": {
       "source": "extlibs/xllm/src/llm/xllm_parts.c",
-      "sha256": "99f36922d098dc2cdacfb818f620dcdc667e7e4c5d0bb9f5d87ddd4997d6ae0b"
+      "sha256": "6e4e875cfc8f770c40b2639c77c5a1ef70c57355905f69ac3d1694e32023fca3"
     },
     "lib/xllm/src/llm/xllm_profile.c": {
       "source": "extlibs/xllm/src/llm/xllm_profile.c",
@@ -4457,71 +4457,71 @@
     },
     "lib/xacme/UPSTREAM.txt": {
       "generated": true,
-      "sha256": "c6a07da328c52ad428e89fd4ec7d9979bdce4433a0cf5110199db6715792e359"
+      "sha256": "2e3b96600d7a71ca9b2797fcf96797917f035722815a2de355f096c8ec8b233e"
     },
     "lib/xcron/UPSTREAM.txt": {
       "generated": true,
-      "sha256": "2b4f4ac1f2c28737658a7298ec708c8de6129aea20e12b01e6523e558e7d5748"
+      "sha256": "b212ad142bf3831cc7c2de5b06153af98a217ad9c9d3caac6893fceef604d1d9"
     },
     "lib/xhttp-client/UPSTREAM.txt": {
       "generated": true,
-      "sha256": "353afe4fb6c6d8c27aefc5b9142e283437d7b1d65141191daf1325796f862ff7"
+      "sha256": "17a9fc7d0c30b213e86c50b7b3e316d6028ffee65a25363bca03502f065adafb"
     },
     "lib/xhttp-policy/UPSTREAM.txt": {
       "generated": true,
-      "sha256": "7f8581c0a7ca1c3bd7769a85bb2474a4911ef239bfab91a74e206707f743b12b"
+      "sha256": "2e4d4eea6631766674a0758954ee4f385224fd6f9347bafa82daa290afa676ac"
     },
     "lib/xhttp-server/UPSTREAM.txt": {
       "generated": true,
-      "sha256": "87d4aa46a2f012d355d2c6ccf30947e69d57e371b66b6970b12e67c44283292e"
+      "sha256": "1828caa2612fd74f1fcb3a24eba371119d7940e8980597c296e217d3960202ea"
     },
     "lib/xhttp/UPSTREAM.txt": {
       "generated": true,
-      "sha256": "9fd347d7968555c4209826216f62c640b37819280393525c97c330c2fe0da9cc"
+      "sha256": "a26dc49c03910739af4472043b8d16f26dacbcfce9073ad9a255f1d70dd4247e"
     },
     "lib/ximap/UPSTREAM.txt": {
       "generated": true,
-      "sha256": "0be2cba4174bc0e85191bce509e73e42e6dae94897decbdbdde167cedcecb009"
+      "sha256": "d7188c37f3eb44588fb6f8d0a50159798384353bdfad27cff40bf83e8db4e686"
     },
     "lib/xjwt/UPSTREAM.txt": {
       "generated": true,
-      "sha256": "b935d9a3aebc44f98aa1632adb883c9e92271fe7e8910797788fa60a1d6e813c"
+      "sha256": "aa4075f0cde8a1dac247dbd14731bd1628ad41d7307df163e4d5b07c6e52b3f4"
     },
     "lib/xllm-session/UPSTREAM.txt": {
       "generated": true,
-      "sha256": "b945c91fd55bcf0a0f395961f3e3d5e44efb0d67d66b4c2a106e8b07479c7a3f"
+      "sha256": "7fb50d43d6334bf4beefd433b5ad4c1ce3d4d335796c94a099932dc7624ee81f"
     },
     "lib/xllm/UPSTREAM.txt": {
       "generated": true,
-      "sha256": "349f3b32db86731902b57fde76077292a65d40febae4c50e02d3b6339e14fe51"
+      "sha256": "3589f0077d9e77d2869cfc29c837d17ae9c9f7addc08b5b4e01d3980a7badd91"
     },
     "lib/xmail/UPSTREAM.txt": {
       "generated": true,
-      "sha256": "e2d61939fec8a3df5261e3eb209b1c018124e5e2ad55019957bbbfd20dac3235"
+      "sha256": "fe641acb143001395e607d3cbb2c160079842ee52ae9410924a66839b2ecbcf1"
     },
     "lib/xmqtt/UPSTREAM.txt": {
       "generated": true,
-      "sha256": "739aaa9f467624ff1c91def493c1d37ecdddb73108ea2c988c18a2e1ed1bc708"
+      "sha256": "7496139f7e04a7db39dfb684ec742101b6a12df5ae56bf258ba64ae8273f8ea9"
     },
     "lib/xoauth2/UPSTREAM.txt": {
       "generated": true,
-      "sha256": "63a4d2dcf1a6204d765e0606a7cb40aff841bd76847ad3f2b083ee8373dc2161"
+      "sha256": "1290c0f6d69e792fc33a1f274c010a42df02cefbec137128bb7e6d5ea7701b4b"
     },
     "lib/xpop3/UPSTREAM.txt": {
       "generated": true,
-      "sha256": "d8dbf6870167ba5e3fb9bb630133dc987bce50e759b2ee757a6b1d61b592453b"
+      "sha256": "5311ba2ee494a86e96e896526d4d0b87a0de0f35f64337357bc52cd0fde7e3df"
     },
     "lib/xredis/UPSTREAM.txt": {
       "generated": true,
-      "sha256": "415207947f29a951be6b0f565d4e0b9f257759ecdde9669a32a5fe4c6a9db7f0"
+      "sha256": "82d0845158adaa8b1a75b5c53ecabb3bbfece037a794e426acc27f5a43ce1e3d"
     },
     "lib/xrpc/UPSTREAM.txt": {
       "generated": true,
-      "sha256": "2c80630c1d49c582ba56af3be911eab8a3717e4fa30b9ac4b5698db261737f1f"
+      "sha256": "bf96d1e7c2d4d56a75e3029dda0dc4ad71fa327b566801b4ed05d77899b3bc7e"
     },
     "lib/xrt_version.txt": {
       "generated": true,
-      "sha256": "03f5ae95baf20f8166d26fe4de9530f129be7401e89e6570e9ff32eee5dc3367"
+      "sha256": "ff0517cb1d18642fa25c39b985febf422cf2d847f8ed048afd0050b2e99333a7"
     },
     "lib/xrtshim/xrt/array.h": {
       "generated": true,
@@ -4945,39 +4945,39 @@
     },
     "lib/xrudp/UPSTREAM.txt": {
       "generated": true,
-      "sha256": "909fa022334164c3028ba6c000108104437051151e140eca38fa01a565ae137f"
+      "sha256": "555221f6397657077e121acd46606d9051084e71159ece47cc02cedeadea67fe"
     },
     "lib/xsmtp/UPSTREAM.txt": {
       "generated": true,
-      "sha256": "21490f508b45352dcd3bd8b292f614a0ff7116a8cd6917780b4bc0bb90980aee"
+      "sha256": "896e6229bc5d15fb5eaa394496e42538c9485265243cd220f899907d18f63e78"
     },
     "lib/xssh/UPSTREAM.txt": {
       "generated": true,
-      "sha256": "35a7b198e1a33efdcbfc14b9f7552b7c27a1fe8abd404060963f6d16a884dcee"
+      "sha256": "fcc17196f8cd5fb50b4c8abe9066191337492c3e2895f33e99d625f7af293305"
     },
     "lib/xtp/UPSTREAM.txt": {
       "generated": true,
-      "sha256": "b8a2ec4b33c55a13f65b8b0127c3680fd5ebf0263217068ca2e753f552392c18"
+      "sha256": "ba15d6c85339bfee89bf96ce27140219205d2c28e4a217b3a3601f1a14d89dfb"
     },
     "lib/xwork/UPSTREAM.txt": {
       "generated": true,
-      "sha256": "23d186ed40a247db970617841b7304834aaeebd520c6d903db9a69eb85a4a0e1"
+      "sha256": "0700d02d71e858beeeee9aa3534fdffebf570f12e904bf1f3e0882e0c8a4a781"
     },
     "lib/xws-client/UPSTREAM.txt": {
       "generated": true,
-      "sha256": "b7472f5435445a5601b40825bbd45c5c3a9cddfcfc2cdb93d92dfe2e86bf14aa"
+      "sha256": "79649c4c8c85e03e31062a1f493e61467158bee16c28ae7da092e0b3a4049dd8"
     },
     "lib/xws-group/UPSTREAM.txt": {
       "generated": true,
-      "sha256": "faa559acdbc855b9328be2b4fe1cadc09055296d7832586036668c6cbcb61ca1"
+      "sha256": "a2141e7581ccde502281b7e07fc3d81b8524fdb50d3e630cc7f1f0417032656a"
     },
     "lib/xws-server/UPSTREAM.txt": {
       "generated": true,
-      "sha256": "6119d8c85e4e85a549606269dc2c4856dbe909674a4466752f1f92f147683368"
+      "sha256": "491effbe89773cce8b9fa6f02fcdb58ed4c22993c14b511a80d2196d4fc075fc"
     },
     "lib/xws/UPSTREAM.txt": {
       "generated": true,
-      "sha256": "a902efe7380ef31ca3a1c980b755bb9f6008a6bfe5e6a23fb983be1058c7f2da"
+      "sha256": "53d20a73abcaa6c511bfb2c4b4b9b1eb4df7e587ef6ec8dbc5e3b09e234ba199"
     },
     "src/script/import_xacme.inc": {
       "generated": true,
@@ -5045,7 +5045,7 @@
     },
     "src/script/import_xrt.inc": {
       "generated": true,
-      "sha256": "80e62b69ba8d512f0e589f9243a0da52d755758c9e3bf7e84dae716f553c8943"
+      "sha256": "39e599a3738a8b1e9c3ad48e05ed8e79459820acbc85fcf21e5d37d82f5547b7"
     },
     "src/script/import_xrudp.inc": {
       "generated": true,
