@@ -1,5 +1,5 @@
 Source: xrt extlibs/xrudp
-Snapshot: 69c4d7c38d2695f4725a47e40ceeb7a90e805faa
+Snapshot: 59e1c77f4ac55151615cd7ec6ec7845d78276173
 Upstream source bytes and SHA256 are recorded in ../xrt_sources.lock.json.
 Native sources, public headers and module configuration are vendored.
 Native module sources compile separately; single-header implementations are not used.
