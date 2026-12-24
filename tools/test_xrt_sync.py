@@ -73,8 +73,12 @@ class SnapshotTests(unittest.TestCase):
         products = {Path(item["source"]).parts[1]
                     for item in json.loads(LOCK.read_text(encoding="utf-8"))["files"].values()
                     if item.get("source", "").startswith("extlibs/")}
-        self.assertEqual(products, set(LIBRARIES))
-        self.assertTrue(products <= load_registry().keys())
+        self.assertEqual(products, set(LIBRARIES) | {"xcp936"})
+        self.assertTrue(set(LIBRARIES) <= load_registry().keys())
+        self.assertNotIn("xcp936", load_registry())
+        files = json.loads(LOCK.read_text(encoding="utf-8"))["files"]
+        self.assertEqual({p for p in files if p.startswith("lib/xcp936/")},
+                         {"lib/xcp936/xcp936.h", "lib/xcp936/xcp936_table.h"})
 
     def test_drift_and_missing_file_are_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
