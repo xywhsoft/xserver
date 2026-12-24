@@ -86,6 +86,10 @@ def collect(source: Path) -> dict[str, tuple[Path, bytes]]:
     # upstream code, not declaration shims, and must retain their bytes.
     for path in sorted((source / "include/xrt/detail").rglob("*.h")):
         add(path, "lib/xrtshim/xrt/detail/" + path.relative_to(source / "include/xrt/detail").as_posix())
+    # xwork's shared, header-only codec has no loadable extension manifest.
+    if (source / "extlibs/xwork/src/internal/xwork_text.h").is_file():
+        for header in ("xcp936.h", "xcp936_table.h"):
+            add(source / "extlibs/xcp936" / header, "lib/xcp936/" + header)
     for name in library_names(source / "extlibs"):
         base = source / "extlibs" / name
         # Older snapshots had flat TUs; current snapshots use manifest sources.
@@ -313,7 +317,8 @@ def refresh_library_commit(source: Path, reference: str, library: str) -> None:
         snapshot = snapshot.resolve(strict=True)
         if library not in library_names(snapshot / "extlibs"):
             raise ValueError("extension missing in committed source")
-        files = {p: v for p, v in collect(snapshot).items() if p.startswith(f"lib/{library}/")}
+        prefixes = (f"lib/{library}/", "lib/xcp936/") if library == "xwork" else (f"lib/{library}/",)
+        files = {p: v for p, v in collect(snapshot).items() if p.startswith(prefixes)}
         derived = modular_registry(snapshot, json.loads(json.dumps(registry)))
         registry[library] = derived[library]
         entry = registry[library]
@@ -337,7 +342,7 @@ def refresh_library_commit(source: Path, reference: str, library: str) -> None:
                 raise ValueError("unsafe obsolete generated import")
             (ROOT / old_symbols).unlink()
             del record["files"][old_symbols]
-        obsolete = [p for p in record["files"] if p.startswith(f"lib/{library}/") and p not in files and p not in generated]
+        obsolete = [p for p in record["files"] if p.startswith(prefixes) and p not in files and p not in generated]
         for relative in obsolete:
             (ROOT / relative).unlink()
             del record["files"][relative]

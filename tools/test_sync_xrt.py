@@ -12,6 +12,23 @@ import sync_xrt as sync
 
 
 class CommitSnapshotTests(unittest.TestCase):
+    def test_xwork_collects_shared_codec_as_headers_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, _, _ = self.repository(Path(directory))
+            deps = root / "extlibs/xcp936"
+            deps.mkdir()
+            for name in ("xcp936_table.h", "xcp936.h", "test.c"):
+                (deps / name).write_bytes(name.encode())
+            text = root / "extlibs/xwork/src/internal/xwork_text.h"
+            text.parent.mkdir(parents=True)
+            text.touch()
+            files = sync.collect(root)
+            self.assertEqual({path for path in files if path.startswith("lib/xcp936/")},
+                             {"lib/xcp936/xcp936.h", "lib/xcp936/xcp936_table.h"})
+            (deps / "xcp936.h").unlink()
+            with self.assertRaises(FileNotFoundError):
+                sync.collect(root)
+
     def test_one_library_refresh_preserves_core_and_uses_committed_bytes(self):
         with tempfile.TemporaryDirectory(prefix="xs library SDK ") as directory:
             base=Path(directory); upstream, _, _=self.repository(base)

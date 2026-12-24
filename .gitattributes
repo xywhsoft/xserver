@@ -16,6 +16,7 @@
 /lib/xllm/** -text
 /lib/xllm-session/** -text
 /lib/xwork/** -text
+/lib/xcp936/** -text
 /lib/xhttp/** -text
 /lib/xhttp-client/** -text
 /lib/xhttp-policy/** -text
