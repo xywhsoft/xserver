@@ -1,5 +1,5 @@
 Source: xrt extlibs/xhttp-server
-Snapshot: 8914ec3d27406f093fb80adf60af2a48e51585d4
+Snapshot: a4d6474ab91f62ff37f68419c8001941d3d4d0df
 Upstream source bytes and SHA256 are recorded in ../xrt_sources.lock.json.
 Native sources, public headers and module configuration are vendored.
 Native module sources compile separately; single-header implementations are not used.
