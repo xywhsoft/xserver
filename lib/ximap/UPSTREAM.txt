@@ -1,5 +1,5 @@
 Source: xrt extlibs/ximap
-Snapshot: 3769827e21943b78060b2d4729d997ac23e2ba94
+Snapshot: c59c170421e1106c4dcf8729391e184be804f3dc
 Upstream source bytes and SHA256 are recorded in ../xrt_sources.lock.json.
 Native sources, public headers and module configuration are vendored.
 Native module sources compile separately; single-header implementations are not used.
