@@ -1,5 +1,9 @@
 # xwork 4.0
 
+For an independent [C consumer](tests/package/test_consumer.c), run
+`python tools/package.py --compiler gcc --manifest extlibs/xwork/config/modules.json --suite xwork --kind static --verify`
+from the repository root.
+
 ## Offline Skill and MCP example
 
 From the repository root run `python tools/build.py --compiler gcc --manifest extlibs/xwork/config/modules.json --suite xwork --jobs 8`.
@@ -18,6 +22,17 @@ resource version and confine opens to the authorized root. A tool requirement
 never grants permission to execute it. MCP selection storage is scoped by
 project and connection identity. Restore performs discovery and checks the
 current wire name, definition, effects and schema size before publication.
+
+## Interrupted turns
+
+Use `xworkAgentResumeWithOptions` for delivery. The current permission check
+precedes loading a saved receipt. A changed authority or a damaged receipt
+cannot authorize a new execution. When the user discards a turn instead,
+`xworkAgentFinishInterrupted` claims an idle agent and checks the exact tail
+sequence. It closes missing pairs as uncertain, never opens a result or runs
+a tool, and checkpoints the synthetic boundary when autosave is configured.
+After an I/O failure inspect the current sequence again. Earlier successful
+journal appends remain committed.
 
 ## Model attempts
 
@@ -262,6 +277,20 @@ provide implementations in dependency order: XRT, xhttp, xhttp-policy,
 xhttp-client, xllm, xllm-session, xwork. See
 `tests/single/test_single_xwork.c` for a complete example. Never embed another
 old XRT implementation through a transport bridge.
+
+Run the three-protocol crash and compaction probe with each of the two test
+executables below, adding the platform executable suffix where required.
+
+```text
+python extlibs/xwork/tests/continuity.py --exe out/gcc/native/xwork/test_xwork
+python extlibs/xwork/tests/continuity.py --exe out/gcc/native/xwork/test_single_xwork
+```
+
+Each protocol uses a new temporary workspace and loopback HTTP peer. The
+first child deliberately exits with code 77 after durable tool completion.
+Later processes must recover the same ordered results without rerunning the
+command, read the captured stream, preserve the prefix under pressure,
+survive a failed compaction, commit once and respect tool revocation.
 
 `test_single_xwork_mdo` adds the migrated v3 runtime/recovery fault fixtures.
 Its selectors include `--request-tokens`, `--result-files`,
