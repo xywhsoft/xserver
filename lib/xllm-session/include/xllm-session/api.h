@@ -58,7 +58,7 @@ typedef struct xllm_session_snapshot xllm_session_snapshot;
 #define XLLM_SESSION_VERSION_PRERELEASE ""
 #define XLLM_SESSION_PERSISTENCE_SCHEMA_VERSION 7u
 #define XLLM_SESSION_VERSION_STRING "4.0.0"
-#define XLLM_SESSION_ABI_VERSION 6u
+#define XLLM_SESSION_ABI_VERSION 7u
 #define XLLM_SESSION_BUDGET_ABI_VERSION 1u
 
 #define XLLM_SESSION_ENTRY_PINNED     0x00000001u
@@ -568,6 +568,13 @@ XRT_API bool xllmCompactionBegin(xllm_compaction* pCompaction, xllm_error* pErro
  * session state captured by Prepare. The compaction object becomes detached
  * and remains valid only for getters and Destroy. */
 XRT_API bool xllmCompactionAbort(xllm_compaction* pCompaction, xllm_error* pError);
+/* Preserve original roles, scoped items and tool pairs. Budget excludes tool
+ * definitions and the host instruction. Build produces an owned snapshot. */
+XRT_API xllm_compaction* xllmSessionPreparePrefixCompaction(xllm_session*, bool force, uint64_t budget, xllm_error*);
+/* Suppress soft retries on this window. Forced/hard recovery is still allowed. */
+XRT_API void xllmCompactionDefer(xllm_compaction*);
+XRT_API bool xllmCompactionUsesPrefix(const xllm_compaction*);
+XRT_API bool xllmCompactionBuildRequest(const xllm_compaction*, const char* instruction, xllm_request*, xllm_error*);
 XRT_API const char* xllmCompactionPrompt(const xllm_compaction* pCompaction);
 XRT_API uint64_t xllmCompactionThroughSequence(const xllm_compaction* pCompaction);
 XRT_API uint64_t xllmCompactionEstimatedTokens(const xllm_compaction* pCompaction);
@@ -580,6 +587,10 @@ XRT_API bool xllmCompactionNormalizeSummary(const xllm_compaction* pCompaction,
 XRT_API bool xllmCompactionSetUsage(xllm_compaction* pCompaction, const xllm_usage* pUsage);
 XRT_API bool xllmCompactionEvaluateSummary(const xllm_compaction* pCompaction, const char* sSummary,
     xllm_compaction_quality* pQuality, xllm_error* pError);
+/* Stronger policy for automatic checkpoints. Compare both complete
+ * windows with the same estimator before the journal is touched. */
+XRT_API bool xllmSessionCommitCompactResponse(xllm_session* session, xllm_compaction* plan,
+    const xllm_response* response, xllm_error* error);
 XRT_API bool xllmSessionCommitCompaction(xllm_session* pSession, xllm_compaction* pCompaction, const char* sSummary, xllm_error* pError);
 /* Destroy also aborts an active transaction for source compatibility. */
 XRT_API void xllmCompactionDestroy(xllm_compaction* pCompaction);
