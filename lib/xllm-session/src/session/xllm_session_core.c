@@ -1721,20 +1721,34 @@ static bool xllm_session__reference_valid(const xllm_session *Session,
                                           const xllm_session_result_ref *Ref)
 {
     size_t Bytes, i, j;
-    if (Message->eRole != XLLM_ROLE_TOOL || Ref->iAssetCount > XLLM_SESSION_MAX_RESULT_ASSETS)
+    if (Ref->iAssetCount > XLLM_SESSION_MAX_RESULT_ASSETS ||
+        (Ref->iAssetCount && !Ref->pAssets) ||
+        Ref->iDeliveryCount > XLLM_SESSION_MAX_DELIVERIES ||
+        (Ref->iDeliveryCount && (!Ref->pDeliveries || Ref->sSourceId[0])) ||
+        (Message->eRole != XLLM_ROLE_TOOL &&
+         (Message->eRole != XLLM_ROLE_USER || Ref->sSourceId[0] || !Message->sContent ||
+          !Message->sContent[0] || Message->iPartCount)))
         return false;
     for (i = 0; i < Ref->iAssetCount; ++i)
     {
-        const xllm_session_asset *Asset = &Ref->tAssets[i];
+        const xllm_session_asset *Asset = &Ref->pAssets[i];
         if (!Asset->sKey[0] || !memchr(Asset->sKey, 0, sizeof(Asset->sKey)) ||
             !xrtUtf8Valid(xrtStrView(Asset->sKey), NULL) || !xllm_session__digest_valid(Asset->sSha256))
             return false;
         for (j = 0; j < i; ++j)
-            if (!strcmp(Ref->tAssets[j].sKey, Asset->sKey))
+            if (!strcmp(Ref->pAssets[j].sKey, Asset->sKey))
                 return false;
     }
+    for (i = 0; i < Ref->iDeliveryCount; ++i)
+    {
+        const xllm_session_delivery *delivery = &Ref->pDeliveries[i];
+        if (!delivery->uTaskId || !xllm_session__digest_valid(delivery->sId) ||
+            (delivery->bIssued && Message->eRole != XLLM_ROLE_TOOL)) return false;
+        for (j = 0; j < i; ++j)
+            if (!strcmp(delivery->sId, Ref->pDeliveries[j].sId)) return false;
+    }
     if (!Ref->sSourceId[0])
-        return Ref->iAssetCount && !Ref->uBaseSequence && !Ref->uBodyStart && !Ref->uBodyBytes;
+        return (Ref->iAssetCount || Ref->iDeliveryCount) && !Ref->uBaseSequence && !Ref->uBodyStart && !Ref->uBodyBytes;
     if (!Message->sContent || Message->iPartCount || !xllm_session__digest_valid(Ref->sSourceId))
         return false;
     if (Ref->uBaseSequence)
@@ -1783,6 +1797,7 @@ bool xllm_session__append_message(xllm_session *pSession, uint64_t uTurn,
     {
         Ref = *pResultRef;
         if ((uFlags & XLLM_SESSION_ENTRY_PINNED) ||
+            (pMessage->eRole == XLLM_ROLE_USER && uFlags != XLLM_SESSION_ENTRY_SYNTHETIC) ||
             !xllm_session__reference_valid(pSession, pMessage, &Ref))
             return false;
     }
@@ -1818,12 +1833,20 @@ bool xllm_session__append_message(xllm_session *pSession, uint64_t uTurn,
     pEntry->uSequence = pSession->uNextSequence;
     if (pResultRef)
     {
-        pEntry->pResultRef = xllm_session__calloc(1u, sizeof(Ref));
+        size_t bytes = Ref.iAssetCount * sizeof(xllm_session_asset);
+        size_t deliveries = Ref.iDeliveryCount * sizeof(xllm_session_delivery);
+        pEntry->pResultRef = xllm_session__calloc(1u, sizeof(Ref) + bytes + deliveries);
         if (!pEntry->pResultRef)
         {
             xllmMessageUnit(&pEntry->tMessage);
             return false;
         }
+        xllm_session_asset *assets = bytes ? (xllm_session_asset *)(pEntry->pResultRef + 1) : NULL;
+        if (bytes) memcpy(assets, Ref.pAssets, bytes);
+        Ref.pAssets = assets;
+        char *end = (char *)(pEntry->pResultRef + 1) + bytes;
+        if (deliveries) memcpy(end, Ref.pDeliveries, deliveries);
+        Ref.pDeliveries = deliveries ? (const xllm_session_delivery *)end : NULL;
         *pEntry->pResultRef = Ref;
     }
     pEntry->uIssuedWindow = pSession->uRenderGeneration;
@@ -2246,7 +2269,7 @@ bool xllmSessionAddToolResultWithImage(xllm_session *pSession, uint64_t uTurn,
 }
 
 bool xllmSessionAddReference(xllm_session *pSession, uint64_t uTurn, const char *sSource,
-                             const char *sContent)
+                             const char *sContent, const xllm_session_result_ref *pAssets)
 {
     /* Frame text inherited verbatim from xllm-memory RenderContext; only the
      * tag was generalized from [retrieved-memory] to [retrieved-context]. */
@@ -2283,7 +2306,11 @@ bool xllmSessionAddReference(xllm_session *pSession, uint64_t uTurn, const char 
     {
         return false;
     }
-    bOk = xllmSessionAddText(pSession, uTurn, XLLM_ROLE_USER, sText, XLLM_SESSION_ENTRY_SYNTHETIC);
+    xllm_message message;
+    xllmMessageInit(&message, XLLM_ROLE_USER);
+    message.sContent = sText;
+    bOk = xllm_session__append_message(pSession, uTurn, &message, XLLM_SESSION_ENTRY_SYNTHETIC,
+                                       0u, true, NULL, pAssets);
     free(sText);
     return bOk;
 oom:

@@ -658,7 +658,8 @@ typedef struct xwork_delegate_args
     uint64_t uParentTurn; /* delegation origin turn (event tags) */
     uint64_t uParentRunId;
     char *sFinal; /* owned result */
-    xwork_retention *pRetention; /* foreground call only */
+    xwork_retention *pRetention;
+    xwork_delivery reportReceipt;
     xwork_result eResult;
     bool bSuccess;
     struct xwork_process_entry *pEntry; /* background target; NULL = foreground */
@@ -953,6 +954,9 @@ static bool xwork__delegate_compose(xwork_delegate_args *pArgs, xwork_error *pEr
     size_t FinalLimit=pType->iMaxFinalBytes;
     if (pArgs->pEntry && FinalLimit>pArgs->pParent->pRuntime->iMaxRetainedTaskBytes)
         FinalLimit=pArgs->pParent->pRuntime->iMaxRetainedTaskBytes;
+    /* Finalize once against the automatic delivery limit too. The task and
+     * an explicit wait must see the same preview, including its locator. */
+    if (pArgs->pEntry && FinalLimit > 8192u) FinalLimit = 8192u;
     if (!xwork__delegate_preview(pArgs->pParent,&pArgs->sFinal,FinalLimit,pArgs->pRetention))
         goto oom;
     bOk = true;
@@ -1202,6 +1206,35 @@ cleanup:
 /* Archetype registry and the `agent` tool.                            */
 /* ------------------------------------------------------------------ */
 
+bool xwork__report_text(xwork_buf *Text, const xwork_process_entry *Task)
+{
+    const char *body = Task->sResult ? Task->sResult : "";
+    const char *state = Task->eState == XWORK_TASK_SUCCEEDED ? "succeeded" :
+        Task->eState == XWORK_TASK_TIMED_OUT ? "timed_out" :
+        Task->eState == XWORK_TASK_CANCELLED ? "cancelled" : "failed";
+    return xwork__buf_appendf(Text, "[background agent completed] task_id=%llu state=%s%s\n",
+        (unsigned long long)Task->uId, state, Task->bResultDropped ? " truncated" : "") &&
+        xwork__buf_append_cstr(Text, body);
+}
+
+static bool xwork__save_report(xwork_delegate_args *Args, uint64_t ArtifactId)
+{
+    xwork_process_entry *task = Args->pEntry;
+    if (!task->report.uTaskId) return true;
+    xwork_tool_output output = {0};
+    xwork_buf text = {0};
+    xwork_error error = {0};
+    output.bSuccess = task->eState == XWORK_TASK_SUCCEEDED;
+    bool ok = xwork__report_text(&text, task) &&
+        xwork__track_delivery(&output.tSource, &task->report) &&
+        xwork__seal_assets(Args->pParent, &output.tSource, task->sReportArtifact, &error) &&
+        xwork__receipt_save(Args->pParent, &Args->reportReceipt, text.pData, &output, false, false,
+                            task->sReportArtifact, ArtifactId, &error);
+    xwork__buf_unit(&text);
+    xworkToolOutputUnit(&output);
+    return ok;
+}
+
 static int32_t xwork__delegate_threadProc(ptr pData)
 {
     xwork_delegate_args *pArgs = (xwork_delegate_args *)pData;
@@ -1211,7 +1244,16 @@ static int32_t xwork__delegate_threadProc(ptr pData)
     xwork_error tError;
     xworkErrorInit(&tError);
     /* The entry outlives the thread: the closer cancels + waits first. */
-    (void)xwork__delegate_compose(pArgs, &tError);
+    char *artifact = NULL;
+    uint64_t artifactId = 0;
+    xwork_retention retention = { &artifact, &artifactId };
+    pArgs->pRetention = &retention;
+    if (!xwork__delegate_compose(pArgs, &tError)) {
+        free(pArgs->sFinal);
+        pArgs->sFinal = NULL;
+        pArgs->bSuccess = false;
+        if (pArgs->eResult == XWORK_RESULT_OK) pArgs->eResult = XWORK_RESULT_ERROR;
+    }
     if (!pArgs->sFinal && tError.sMessage[0])
     {
         pArgs->sFinal = xwork__strdup(tError.sMessage);
@@ -1232,6 +1274,8 @@ static int32_t xwork__delegate_threadProc(ptr pData)
     {
         (void)xrtMutexLock(pArgs->pEntry->pStateLock);
         free(pArgs->pEntry->sResult);
+        pArgs->pEntry->sReportArtifact = artifact;
+        artifact = NULL;
         pArgs->pEntry->sResult = pArgs->sFinal;
         pArgs->sFinal = NULL;
         pArgs->pEntry->uResultBaseOffset = uResultBaseOffset;
@@ -1260,6 +1304,8 @@ static int32_t xwork__delegate_threadProc(ptr pData)
             }
             xwork__task_set_state_locked(pArgs->pEntry, eState);
         }
+        /* Terminal snapshots and notices must never outrun publication. */
+        pEntry->bReportSaveFailed = !xwork__save_report(pArgs, artifactId);
         if (pArgs->pEntry->uExitedUs == 0u)
         {
             pArgs->pEntry->uExitedUs = xllmClockUs();
@@ -1271,6 +1317,7 @@ static int32_t xwork__delegate_threadProc(ptr pData)
         xrtCondBroadcast(pEntry->pRuntime->pDelegateReady);
         xrtMutexUnlock(pEntry->pRuntime->pLock);
     }
+    free(artifact);
     /* The entry owns the cancel token and destroys it after joining this
      * thread; the foreground path destroys it in tool_agent cleanup. */
     xwork__delegate_args_unit(pArgs);
@@ -1465,6 +1512,19 @@ static xwork_result xwork__tool_agent(void *pUserData, const xwork_tool_context 
         pDelegate->bOwnCancel = false;
         if (!pBackgroundEntry->sCommand || !pBackgroundEntry->sLabel)
             goto entry_fail;
+        if (!xwork__buf_appendf(&tOutput, "task_id: %llu\nstate: running\ndelegation: %s\n",
+                                (unsigned long long)pBackgroundEntry->uId, sName) ||
+            !xworkToolOutputSet(pOutput, true, tOutput.pData))
+            goto entry_fail;
+        if (pContext && pContext->bDurableCall && pAgent->pArtifactStore && pAgent->bAllowArtifactWrites) {
+            xllm_session_delivery issued = {0};
+            issued.uTaskId = pBackgroundEntry->uId;
+            memcpy(issued.sId, pContext->sExecutionId, sizeof(issued.sId));
+            pBackgroundEntry->report = issued;
+            issued.bIssued = true;
+            if (!xwork__report_identity(pAgent, &issued, &pDelegate->reportReceipt) ||
+                !xwork__track_delivery(&pOutput->tSource, &issued)) goto entry_fail;
+        }
         xwork__task_entry_ref(pBackgroundEntry); /* worker keeps stable storage */
         pBackgroundEntry->pThread = xrtThreadCreate(xwork__delegate_threadProc, (ptr)pDelegate, 0u);
         if (!pBackgroundEntry->pThread)
@@ -1476,10 +1536,6 @@ static xwork_result xwork__tool_agent(void *pUserData, const xwork_tool_context 
          * cancel token. */
         pDelegate = NULL;
         xwork__atomic_store(&pBackgroundEntry->iReady, 1);
-        if (!xwork__buf_appendf(&tOutput, "task_id: %llu\nstate: running\ndelegation: %s\n",
-                                (unsigned long long)pBackgroundEntry->uId, sName) ||
-            !xworkToolOutputSet(pOutput, true, tOutput.pData))
-            goto oom;
         eResult = XWORK_RESULT_OK;
         goto cleanup;
     }
