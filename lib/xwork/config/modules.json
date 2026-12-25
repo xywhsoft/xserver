@@ -89,6 +89,8 @@
 				"extlibs/xwork/src/work/xwork_tools.c",
 				"extlibs/xwork/src/work/xwork_tool_receipts.c",
 				"extlibs/xwork/src/work/xwork_request_tokens.c",
+				"extlibs/xwork/src/skill/xwork_skill.c",
+				"extlibs/xwork/src/skill/xwork_skill_catalog.c",
 				"extlibs/xwork/src/work/xwork_mcp.c",
 				"extlibs/xwork/src/work/xwork_recovery.c",
 				"extlibs/xwork/src/work/xwork_agent.c",
@@ -108,7 +110,9 @@
 				"extlibs/xwork/tests/single/test_single_xwork.c",
 				"extlibs/xwork/tests/single/test_single_xwork_mdo.c"
 			],
-			"examples": [],
+			"examples": [
+				"extlibs/xwork/examples/skill_mcp.c"
+			],
 			"benchmarks": [
 				"extlibs/xwork/bench/bench_xwork.c"
 			],

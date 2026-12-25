@@ -87,10 +87,8 @@
   "macro": "XS_USE_XLLM",
   "headers": {
    "xllm/api.h": "lib/xllm/include/xllm/api.h",
-   "xllm/executor.h": "lib/xllm/include/xllm/executor.h",
    "xllm/features.h": "lib/xllm/include/xllm/features.h",
-   "xllm.h": "lib/xllm/include/xllm.h",
-   "xllm-executor.h": "lib/xllm/include/xllm/executor.h"
+   "xllm.h": "lib/xllm/include/xllm.h"
   },
   "sources": [
    {
@@ -160,9 +158,6 @@
     "path": "lib/xllm-session/src/session/xllm_session_core.c"
    },
    {
-    "path": "lib/xllm-session/src/session/xllm_session_easy.c"
-   },
-   {
     "path": "lib/xllm-session/src/session/xllm_session_govern.c"
    },
    {
@@ -176,9 +171,6 @@
    },
    {
     "path": "lib/xllm-session/src/session/xllm_session_render.c"
-   },
-   {
-    "path": "lib/xllm-session/src/session/xllm_session_run.c"
    },
    {
     "path": "lib/xllm-session/src/session/xllm_session_snapshot.c"
@@ -216,6 +208,12 @@
    "xwork.h": "lib/xwork/include/xwork.h"
   },
   "sources": [
+   {
+    "path": "lib/xwork/src/skill/xwork_skill.c"
+   },
+   {
+    "path": "lib/xwork/src/skill/xwork_skill_catalog.c"
+   },
    {
     "path": "lib/xwork/src/work/xwork_agent.c"
    },

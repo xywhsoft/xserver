@@ -82,6 +82,8 @@ static void xllm__capture_diagnostics(xllm_call *pCall, xllm_diagnostics *pOut)
     pHttp = &pCall->tHttpDiagnostics;
     pOut->uAttemptCount = pCall->uAttempt ? pCall->uAttempt : 1u;
     pOut->uMaxAttempts = pCall->pClient ? pCall->pClient->uMaxAttempts : 1u;
+    if (pCall->uAttemptLimit && pCall->uAttemptLimit < pOut->uMaxAttempts)
+        pOut->uMaxAttempts = pCall->uAttemptLimit;
     pOut->uRetryAfterMs = pCall->uRetryAfterMs;
     pOut->bResponseStarted = pCall->uHttpStatus != 0u;
     pOut->bModelDataDelivered =
@@ -454,8 +456,7 @@ void xllmClientConfigInit(xllm_client_config *pConfig)
         return;
     }
     memset(pConfig, 0, sizeof(*pConfig));
-    pConfig->sReasoningEffort = "max";
-    pConfig->sUserAgent = "xllm/3.0";
+    pConfig->sUserAgent = "xllm/4.0";
     pConfig->uMaxOutputTokens = 65536u;
     pConfig->uTimeoutMs = 30u * 60u * 1000u;
     pConfig->uIdleTimeoutMs = 5u * 60u * 1000u;
@@ -543,12 +544,14 @@ xllm_client *xllmClientCreate(const xllm_client_config *pConfig, xllm_error *pEr
     pClient->sModel = xllm__strdup(sModel);
     pClient->sReasoningEffort =
         xllm__strdup(pConfig->sReasoningEffort ? pConfig->sReasoningEffort : "");
-    pClient->sUserAgent = xllm__strdup(pConfig->sUserAgent ? pConfig->sUserAgent : "xllm/3.0");
+    pClient->sUserAgent = xllm__strdup(pConfig->sUserAgent ? pConfig->sUserAgent : "xllm/4.0");
     pClient->uMaxOutputTokens = pConfig->uMaxOutputTokens
                                     ? pConfig->uMaxOutputTokens
                                     : (pProfile ? pProfile->uMaxOutputTokens : 65536u);
     pClient->uTimeoutMs = pConfig->uTimeoutMs;
     pClient->uIdleTimeoutMs = pConfig->uIdleTimeoutMs;
+    pClient->OnExchange = pConfig->OnExchange;
+    pClient->pExchangeData = pConfig->pExchangeData;
     pClient->uMaxAttempts = pConfig->uMaxAttempts ? pConfig->uMaxAttempts : 1u;
     if (pClient->uMaxAttempts > XLLM_MAX_ATTEMPTS)
     {
@@ -962,6 +965,10 @@ bool xllm__request_clone(xllm_request *pDst, const xllm_request *pSrc)
     pDst->uStablePrefixStamp = 0u;
     pDst->iStableMessages = 0u;
     memcpy(pDst->sReplayIdentity, pSrc->sReplayIdentity, sizeof(pDst->sReplayIdentity));
+    pDst->bAllowOptionalControls = pSrc->bAllowOptionalControls;
+    pDst->bRequireStrictTools = pSrc->bRequireStrictTools;
+    pDst->iMaxRequestBodyBytes = pSrc->iMaxRequestBodyBytes;
+    pDst->uAttemptLimit = pSrc->uAttemptLimit;
     pDst->uReasoningBudgetTokens = pSrc->uReasoningBudgetTokens;
     pDst->uMaxOutputTokens = pSrc->uMaxOutputTokens;
     pDst->fTemperature = pSrc->fTemperature;
@@ -1009,11 +1016,217 @@ bool xllm__request_clone(xllm_request *pDst, const xllm_request *pSrc)
     return true;
 }
 
+/* Fingerprints are opaque comparison keys, never transport or auth data.
+ * All variable-length fields are length framed, including binary media. */
+static bool xllm__stamp_u64(xsha256 *Hash, uint64_t Value)
+{
+    unsigned char Bytes[8];
+    for (unsigned i = 0u; i < 8u; ++i)
+        Bytes[i] = (unsigned char)(Value >> (8u * i));
+    return xrtSha256Update(Hash, Bytes, sizeof(Bytes));
+}
+
+static bool xllm__stamp_text(xsha256 *Hash, const char *Text)
+{
+    size_t Length = Text ? strlen(Text) : 0u;
+    return xllm__stamp_u64(Hash, Length) &&
+           (!Length || xrtSha256Update(Hash, Text, Length));
+}
+
+static bool xllm__stamp_message(xsha256 *Hash, const xllm_message *Message)
+{
+    if ((Message->iToolCallCount && !Message->pToolCalls) ||
+        (Message->iPartCount && !Message->pParts) ||
+        !xllm__stamp_u64(Hash, Message->eRole) ||
+        !xllm__stamp_text(Hash, Message->sContent) ||
+        !xllm__stamp_text(Hash, Message->sReasoningContent) ||
+        !xllm__stamp_text(Hash, Message->sToolCallId) ||
+        !xllm__stamp_text(Hash, Message->sNative) ||
+        !xllm__stamp_u64(Hash, Message->iToolCallCount))
+        return false;
+    for (size_t i = 0u; i < Message->iToolCallCount; ++i)
+    {
+        const xllm_tool_call *Call = &Message->pToolCalls[i];
+        if (!xllm__stamp_text(Hash, Call->sId) || !xllm__stamp_text(Hash, Call->sName) ||
+            !xllm__stamp_text(Hash, Call->sArgumentsJson))
+            return false;
+    }
+    if (!xllm__stamp_u64(Hash, Message->iPartCount))
+        return false;
+    for (size_t i = 0u; i < Message->iPartCount; ++i)
+    {
+        const xllm_part *Part = &Message->pParts[i];
+        if (!xllm__stamp_u64(Hash, Part->eKind) || !xllm__stamp_text(Hash, Part->sText) ||
+            !xllm__stamp_text(Hash, Part->sNativeType) || !xllm__stamp_text(Hash, Part->sMediaType) ||
+            !xllm__stamp_text(Hash, Part->sSourceUrl) || !xllm__stamp_text(Hash, Part->sDetail) ||
+            !xllm__stamp_u64(Hash, Part->iDataSize) ||
+            (Part->iDataSize && (!Part->pData || !xrtSha256Update(Hash, Part->pData, Part->iDataSize))))
+            return false;
+    }
+    return true;
+}
+
+static uint64_t xllm__stamp_finish(xsha256 *Hash)
+{
+    unsigned char Digest[32];
+    uint64_t Value = 0;
+    if (!xrtSha256Final(Hash, Digest))
+        return 0;
+    for (unsigned i = 0u; i < 8u; ++i)
+        Value = (Value << 8u) | Digest[i];
+    return Value ? Value : 1u;
+}
+
+/* Host-supplied identities remain stable across credential refresh. When a
+ * generic client receives raw per-call auth, isolate those calls by default. */
+static bool xllm__bind_identity(const xllm_request *Request, xllm_request *Bound)
+{
+    static const char *Names[] = {"authorization", "x-api-key", "api-key",
+                                  "x-goog-api-key", "cookie", "chatgpt-account-id"};
+    static const char Digits[] = "0123456789abcdef";
+    unsigned char Digest[32];
+    xsha256 Hash;
+    bool HasAuth = false;
+    *Bound = *Request;
+    if (!memchr(Request->sReplayIdentity, 0, sizeof(Request->sReplayIdentity)) ||
+        (Request->iExtraHeaderCount && !Request->pExtraHeaders))
+        return false;
+    if (Request->sReplayIdentity[0] || !Request->iExtraHeaderCount)
+        return true;
+    xrtSha256Init(&Hash);
+    for (size_t i = 0u; i < Request->iExtraHeaderCount; ++i)
+    {
+        const xllm_header *Header = &Request->pExtraHeaders[i];
+        if (!Header->sName || !Header->sValue)
+            return false;
+        for (size_t j = 0u; j < sizeof(Names) / sizeof(Names[0]); ++j)
+        {
+            size_t Length = strlen(Names[j]);
+            if (strlen(Header->sName) == Length && xllm__ascii_equal(Header->sName, Names[j], Length))
+            {
+                if (!xllm__stamp_text(&Hash, Names[j]) || !xllm__stamp_text(&Hash, Header->sValue))
+                    return false;
+                HasAuth = true;
+                break;
+            }
+        }
+    }
+    if (!HasAuth)
+        return true;
+    if (!xrtSha256Final(&Hash, Digest))
+        return false;
+    for (size_t i = 0u; i < sizeof(Digest); ++i)
+    {
+        Bound->sReplayIdentity[2u*i] = Digits[Digest[i] >> 4];
+        Bound->sReplayIdentity[2u*i+1u] = Digits[Digest[i] & 15u];
+    }
+    Bound->sReplayIdentity[64] = 0;
+    return true;
+}
+
+static uint64_t xllm__request_stamp(const xllm_client *Client, const xllm_request *Request)
+{
+    xsha256 Hash;
+    char Scope[65];
+    if (!Request || (Request->iMessageCount && !Request->pMessages) ||
+        (Request->iToolCount && !Request->pTools))
+        return 0;
+    xrtSha256Init(&Hash);
+    if (Client)
+    {
+        const char *Model = Request->sModel && *Request->sModel ? Request->sModel : Client->sModel;
+        if (!xllm__replay_scope(Client, Model, Request->sReplayIdentity, Scope) ||
+            !xllm__stamp_text(&Hash, Scope) ||
+            !xllm__stamp_text(&Hash, xllm__effort(Client, Request)) ||
+            !xllm__stamp_u64(&Hash, Client->bHasModelProfile) ||
+            !xllm__stamp_u64(&Hash, Client->tModelProfile.uCapabilities) ||
+            !xllm__stamp_text(&Hash, Client->sProfileId) ||
+            !xllm__stamp_u64(&Hash, Request->uMaxOutputTokens ?
+                             Request->uMaxOutputTokens : Client->uMaxOutputTokens))
+            return 0;
+    }
+    else if (!xllm__stamp_text(&Hash, Request->sModel) ||
+             !xllm__stamp_text(&Hash, Request->sReasoningEffort) ||
+             !xllm__stamp_u64(&Hash, Request->uMaxOutputTokens))
+        return 0;
+    if (!xllm__stamp_u64(&Hash, Request->uReasoningBudgetTokens) ||
+        !xllm__stamp_u64(&Hash, Request->bParallelToolCalls) ||
+        !xllm__stamp_u64(&Hash, Request->bRequireStrictTools) ||
+        !xllm__stamp_u64(&Hash, Request->bAllowOptionalControls) ||
+        !xllm__stamp_u64(&Hash, Request->eToolChoice) ||
+        !xllm__stamp_text(&Hash, Request->sNamedTool) ||
+        !xllm__stamp_u64(&Hash, Request->eJsonMode) ||
+        !xllm__stamp_text(&Hash, Request->sStop) ||
+        !xllm__stamp_text(&Hash, Request->sExtraBodyJson) ||
+        !xllm__stamp_u64(&Hash, Request->bHasTemperature) ||
+        (Request->bHasTemperature && !xrtSha256Update(&Hash, &Request->fTemperature, sizeof(double))) ||
+        !xllm__stamp_u64(&Hash, Request->bHasTopP) ||
+        (Request->bHasTopP && !xrtSha256Update(&Hash, &Request->fTopP, sizeof(double))) ||
+        !xllm__stamp_u64(&Hash, Request->iToolCount))
+        return 0;
+    for (size_t i = 0u; i < Request->iToolCount; ++i)
+    {
+        const xllm_tool *Tool = &Request->pTools[i];
+        if (!xllm__stamp_text(&Hash, Tool->sName) || !xllm__stamp_text(&Hash, Tool->sDescription) ||
+            !xllm__stamp_text(&Hash, Tool->sParametersJson) || !xllm__stamp_u64(&Hash, Tool->bStrict))
+            return 0;
+    }
+    for (size_t i = 0u; i < Request->iMessageCount; ++i)
+    {
+        const xllm_message *Message = &Request->pMessages[i];
+        if ((!Client || Message->eRole == XLLM_ROLE_SYSTEM) && !xllm__stamp_message(&Hash, Message))
+            return 0;
+    }
+    return xllm__stamp_finish(&Hash);
+}
+
+uint64_t xllmRequestFingerprint(const xllm_request *Request)
+{
+    return xllm__request_stamp(NULL, Request);
+}
+
+bool xllmClientRequestConditions(xllm_client *Client, const xllm_request *Request,
+                                  xllm_request_conditions *Conditions, xllm_error *Error)
+{
+    xllm_request Bound;
+    if (Error) xllmErrorInit(Error);
+    if (Conditions) memset(Conditions, 0, sizeof(*Conditions));
+    if (!Client || !Request || !Conditions || !xllm__bind_identity(Request, &Bound) ||
+        !Client->bConfigMutexInit || !xrtMutexLock(&Client->ConfigMutex))
+        goto invalid;
+    Client->bConfigSealed = true;
+    Conditions->uFingerprint = xllm__request_stamp(Client, &Bound);
+    (void)xrtMutexUnlock(&Client->ConfigMutex);
+    if (!Conditions->uFingerprint)
+        goto invalid;
+    Conditions->uToolTokens = xllmEstimateToolTokens(&Bound);
+    return true;
+invalid:
+    xllm__error_set(Error, XLLM_ERROR_INVALID_ARGUMENT, "invalid request conditions");
+    return false;
+}
+
 /* Wire replacement contract: NUL-terminated, no embedded NUL. */
 static bool xllm__wire_valid(const xllm_wire *pWire)
 {
     return pWire->sBody != NULL && pWire->iBodySize == strlen(pWire->sBody) &&
            pWire->sBody[pWire->iBodySize] == '\0';
+}
+
+static bool xllm__body_fits(const char *body, size_t limit, xllm_error *error)
+{
+    char message[128];
+    if (!limit || strlen(body) <= limit)
+        return true;
+    snprintf(message, sizeof(message), "serialized model request exceeds the limit of %zu bytes", limit);
+    xllm__error_set(error, XLLM_ERROR_LIMIT, message);
+    if (error)
+    {
+        xllm__copy_text(error->sProviderCode, sizeof(error->sProviderCode), "request_too_large");
+        xllm__error_cause_set(error, XLLM_ERROR_DOMAIN_RESOURCE, XLLM_ERROR_STAGE_BUILD_REQUEST,
+                              0, 0, 0, "serialize", message);
+    }
+    return false;
 }
 
 static xllm_call *xllm__client_start(xllm_client *pClient, const xllm_request *pRequest,
@@ -1029,6 +1242,14 @@ char *xllm__client_serialize_body(xllm_client *pClient, const xllm_request *pReq
                                   xllm_error *pError)
 {
     char *sBody;
+    xllm_request view;
+    if (pRequest->bAllowOptionalControls && pClient->bHasModelProfile &&
+        !(pClient->tModelProfile.uCapabilities & XLLM_CAP_PARALLEL_TOOL_CALL))
+    {
+        view = *pRequest;
+        view.bParallelToolCalls = false;
+        pRequest = &view;
+    }
     if (pClient->pDialect->BuildRequestCached && pRequest->pStablePrefixOwner)
     {
         char scope[65] = {0};
@@ -1092,6 +1313,7 @@ static xllm_call *xllm__client_start(xllm_client *pClient, const xllm_request *p
     const xllm_hooks *pHooks = NULL;
     xllm_request *pClone = NULL;
     const xllm_request *pEffective = pRequest;
+    xllm_request Bound;
     if (pError)
     {
         xllmErrorInit(pError);
@@ -1123,6 +1345,17 @@ static xllm_call *xllm__client_start(xllm_client *pClient, const xllm_request *p
         }
         pEffective = pClone;
     }
+    if (!xllm__bind_identity(pEffective, &Bound))
+    {
+        if (pClone)
+        {
+            xllmRequestUnit(pClone);
+            xllm__free(pClone);
+        }
+        xllm__error_set(pError, XLLM_ERROR_INVALID_ARGUMENT, "invalid request identity");
+        return NULL;
+    }
+    pEffective = &Bound;
     if (!xrtMutexLock(&pClient->ConfigMutex))
     {
         if (pClone)
@@ -1191,6 +1424,16 @@ static xllm_call *xllm__client_start(xllm_client *pClient, const xllm_request *p
             sBody = tWire.sBody;
         }
     }
+    if (!xllm__body_fits(sBody, pRequest->iMaxRequestBodyBytes, pError))
+    {
+        xllm__free(sBody);
+        if (pClone)
+        {
+            xllmRequestUnit(pClone);
+            xllm__free(pClone);
+        }
+        return NULL;
+    }
     pCall = (xllm_call *)xllm__calloc(1u, sizeof(*pCall));
     if (!pCall)
         goto oom;
@@ -1199,6 +1442,7 @@ static xllm_call *xllm__client_start(xllm_client *pClient, const xllm_request *p
     pCall->bOpMutexInit = xrtMutexInit(&pCall->OpMutex);
     pCall->bTransportMutexInit = xrtMutexInit(&pCall->TransportMutex);
     pCall->uAttempt = uAttempt;
+    pCall->uAttemptLimit = pEffective->uAttemptLimit;
     pCall->bStreamWanted = pEffective->bStream;
     pCall->uMaxHttpHeadBytes = pClient->uMaxHttpHeadBytes;
     pCall->uMaxResponseBodyBytes = pClient->uMaxResponseBodyBytes;
@@ -1246,7 +1490,34 @@ static xllm_call *xllm__client_start(xllm_client *pClient, const xllm_request *p
         goto oom;
     xllm__free(sBody);
     sBody = NULL;
-    if (pHooks && pHooks->pOnResponseBody)
+    if (pClient->OnExchange)
+    {
+        xllm_exchange_request request = {pCall->sRequestBody, strlen(pCall->sRequestBody),
+                                         pCall->pCancel, pCall->uDeadline, uAttempt};
+        xllm_exchange_response response = {0};
+        bool ok = pClient->OnExchange(pClient->pExchangeData, &request, &response, pError);
+        if (!ok || !response.sBody || response.uHttpStatus < 100 || response.uHttpStatus > 599 ||
+            response.iBodySize > pCall->uMaxResponseBodyBytes ||
+            response.iBodySize != strlen(response.sBody) ||
+            !memchr(response.sRequestId, 0, sizeof(response.sRequestId)))
+        {
+            xllm__free(response.sBody);
+            if (ok || !pError || pError->eCode == XLLM_ERROR_NONE)
+                xllm__error_set(pError, !ok ? XLLM_ERROR_NETWORK :
+                    response.iBodySize > pCall->uMaxResponseBodyBytes ? XLLM_ERROR_LIMIT : XLLM_ERROR_PROTOCOL,
+                    "model exchange failed or returned an invalid response");
+            xllmCallDestroy(pCall);
+            return NULL;
+        }
+        xllm__copy_text(pCall->sRequestId, sizeof(pCall->sRequestId), response.sRequestId);
+        pCall->tRawBody.pData = response.sBody;
+        pCall->tRawBody.iLen = response.iBodySize;
+        pCall->tRawBody.iCap = response.iBodySize + 1u;
+        pCall->uHttpStatus = response.uHttpStatus;
+        pCall->bDeferParse = pCall->bOfflineBody = true;
+        pCall->tHttpDiagnostics.eResult = XLLM_TRANSPORT_OK;
+    }
+    else if (pHooks && pHooks->pOnResponseBody)
     {
         /* Pre-send probe: sBody arrives NULL. Assigning a body short-
          * circuits the network entirely (offline replay); leaving it NULL
@@ -1545,6 +1816,25 @@ void xllmCallDestroy(xllm_call *pCall)
     {
         xrtSleep(1u);
     }
+    /* No notifier can claim the stream now. Dropping a successful dial
+     * future releases its reference but leaves the socket open. */
+    if (pCall->pUnclaimedDial)
+    {
+        xfuture *pDial = pCall->pUnclaimedDial;
+        if (xrtFutureState(pDial) == XFUTURE_PENDING)
+        {
+            (void)xrtFutureCancel(pDial);
+            (void)xrtFutureWait(pDial);
+        }
+        if (xrtFutureState(pDial) == XFUTURE_RESOLVED)
+        {
+            if (pCall->pClient->bTls)
+                (void)xrtTlsStreamAbort((xtlsstream *)xrtFutureValue(pDial));
+            else
+                (void)xrtNetStreamAbort((xnetstream *)xrtFutureValue(pDial));
+        }
+        xrtFutureDestroy(pDial);
+    }
     if (pCall->pClonedRequest)
     {
         xllmRequestUnit(pCall->pClonedRequest);
@@ -1653,6 +1943,8 @@ static xllm_result xllm__client_complete(xllm_client *pClient, const xllm_reques
     tOperationRequest.pHooks = bHasOperationHooks ? &tOperationHooks : NULL;
     pRequest = &tOperationRequest;
     uMaxAttempts = pClient->uMaxAttempts ? pClient->uMaxAttempts : 1u;
+    if (pRequest->uAttemptLimit && pRequest->uAttemptLimit < uMaxAttempts)
+        uMaxAttempts = pRequest->uAttemptLimit;
     for (uAttempt = 1u; uAttempt <= uMaxAttempts; ++uAttempt)
     {
         uint32_t uDelayMs;
@@ -1670,6 +1962,8 @@ static xllm_result xllm__client_complete(xllm_client *pClient, const xllm_reques
         if (!pCall)
         {
             xllm__error_copy(pError, &tAttemptError);
+            if (tAttemptError.eCode == XLLM_ERROR_CANCELLED) return XLLM_RESULT_CANCELLED;
+            if (tAttemptError.eCode == XLLM_ERROR_TIMEOUT) return XLLM_RESULT_TIMEOUT;
             return XLLM_RESULT_ERROR;
         }
         pCall->uAttempt = uAttempt;
@@ -1749,6 +2043,13 @@ char *xllmClientBuildRequestJson(xllm_client *pClient, const xllm_request *pRequ
         xllm__error_set(pError, XLLM_ERROR_INVALID_ARGUMENT, "client and request are required");
         return NULL;
     }
+    xllm_request Bound;
+    if (!xllm__bind_identity(pRequest, &Bound))
+    {
+        xllm__error_set(pError, XLLM_ERROR_INVALID_ARGUMENT, "invalid request identity");
+        return NULL;
+    }
+    pRequest = &Bound;
     if (!pClient->bConfigMutexInit || !xrtMutexLock(&pClient->ConfigMutex))
     {
         xllm__error_set(pError, XLLM_ERROR_PROTOCOL, "client configuration lock failed");
@@ -1763,6 +2064,11 @@ char *xllmClientBuildRequestJson(xllm_client *pClient, const xllm_request *pRequ
     }
     sBody = xllm__client_serialize_body(pClient, pRequest, pError);
     (void)xrtMutexUnlock(&pClient->ConfigMutex);
+    if (sBody && !xllm__body_fits(sBody, pRequest->iMaxRequestBodyBytes, pError))
+    {
+        xllm__free(sBody);
+        return NULL;
+    }
     if (!sBody && pError && pError->eCode == XLLM_ERROR_NONE)
     {
         xllm__error_set(pError, XLLM_ERROR_OUT_OF_MEMORY, "failed to serialize model request");

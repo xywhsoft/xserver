@@ -163,9 +163,6 @@ def modular_registry(source: Path, registry: dict) -> dict:
                    for p in sorted((base / "include").rglob("*.h"))}
         if not headers:
             raise ValueError(f"{name}: no public headers")
-        # Retain the former flat TCC spelling for existing consumer scripts.
-        if name == "xllm":
-            headers["xllm-executor.h"] = headers["xllm/executor.h"]
         sources = sorted({target(p) for m in manifest["modules"] for p in m.get("sources", [])})
         if not sources:
             raise ValueError(f"{name}: no native sources")

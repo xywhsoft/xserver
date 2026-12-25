@@ -646,7 +646,14 @@ bool xwork__list_directory(const char *sDirectory, bool bLong, bool bAll, xwork_
     return true;
 }
 
-static bool xwork__listing_output(xwork_agent *Agent, const char *Tool,
+static size_t xwork__explore_budget(const xwork_agent *Agent, const xwork_tool_context *Context)
+{
+    return Context && Context->iInlineBytes ? Context->iInlineBytes :
+           xwork__result_budget(Agent, "grep", 0u, 1u);
+}
+
+static bool xwork__listing_output(xwork_agent *Agent, const xwork_tool_context *Context,
+                                    const char *Tool,
                                     xwork_tool_output *Output, xwork_buf *Text,
                                     size_t Preview, size_t Footer, bool Partial)
 {
@@ -659,7 +666,7 @@ static bool xwork__listing_output(xwork_agent *Agent, const char *Tool,
         return false;
     }
     char *Index=xwork__retained_preview(Agent,Tool,Text->pData,Footer,Page.pData,Page.iLen,
-                                         Agent->iMaxInlineToolBytes,Partial,NULL,NULL);
+                                         xwork__explore_budget(Agent,Context),Partial,NULL,NULL);
     xwork__buf_unit(&Page);
     bool Ok=Index && xworkToolOutputSet(Output,true,Index);
     free(Index);
@@ -799,7 +806,7 @@ static xwork_result xwork__tool_ls(void *pUserData, const xwork_tool_context *pC
         eResult = xwork__explore_status_result(XWORK_EXPLORE_OUT_OF_MEMORY, NULL, pError);
         goto cleanup;
     }
-    if (!xwork__listing_output(pAgent,"ls",pOutput,&tOutput,Preview,Footer,
+    if (!xwork__listing_output(pAgent,pContext,"ls",pOutput,&tOutput,Preview,Footer,
                                 i<tEntries.iCount || tEntries.iInvalidUtf8))
     {
         eResult = xwork__explore_status_result(XWORK_EXPLORE_OUT_OF_MEMORY, NULL, pError);
@@ -1158,7 +1165,7 @@ static xwork_result xwork__tool_glob(void *pUserData, const xwork_tool_context *
         eResult = xwork__explore_status_result(XWORK_EXPLORE_OUT_OF_MEMORY, NULL, pError);
         goto cleanup;
     }
-    if (!xwork__listing_output(pAgent,"glob",pOutput,&tOutput,Preview,Footer,Partial))
+    if (!xwork__listing_output(pAgent,pContext,"glob",pOutput,&tOutput,Preview,Footer,Partial))
     {
         eResult = xwork__explore_status_result(XWORK_EXPLORE_OUT_OF_MEMORY, NULL, pError);
         goto cleanup;
@@ -1652,9 +1659,9 @@ static xwork_result xwork__tool_grep(void *pUserData, const xwork_tool_context *
     }
     char *Index=NULL;
     if (tGrep.Retained.iLen && (Partial || tGrep.bClippedLine || tGrep.bTruncated ||
-                               tOutput.iLen>pAgent->iMaxInlineToolBytes)) {
+                               tOutput.iLen>xwork__explore_budget(pAgent,pContext))) {
         Index=xwork__retained_preview(pAgent,"grep",tGrep.Retained.pData,tGrep.Retained.iLen,
-                                       tOutput.pData,tOutput.iLen,pAgent->iMaxInlineToolBytes,
+                                       tOutput.pData,tOutput.iLen,xwork__explore_budget(pAgent,pContext),
                                        Partial,NULL,NULL);
         if (!Index) goto cleanup;
     }
@@ -1696,7 +1703,7 @@ bool xwork__register_explore_tools(xwork_agent *pAgent, xwork_error *pError)
          "\"max_results\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":2000}},"
          "\"additionalProperties\":false}",
          true, XWORK_TOOL_EFFECT_READ_ONLY, xwork__tool_ls, NULL, NULL, NULL, NULL, 0u, NULL, NULL,
-         false, NULL},
+         false, NULL, 1u},
         {"glob",
          "Find regular workspace files with deterministic native globbing. "
          "'*' and '?' stay within one path segment; a complete '**' segment "
@@ -1709,7 +1716,7 @@ bool xwork__register_explore_tools(xwork_agent *pAgent, xwork_error *pError)
          "\"max_results\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000}},"
          "\"required\":[\"pattern\"],\"additionalProperties\":false}",
          true, XWORK_TOOL_EFFECT_READ_ONLY, xwork__tool_glob, NULL, NULL, NULL, NULL, 0u, NULL,
-         NULL, false, NULL},
+         NULL, false, NULL, 1u},
         {"grep",
          "Search text in regular workspace files without external "
          "programs. Results are deterministic workspace-relative "
@@ -1725,7 +1732,7 @@ bool xwork__register_explore_tools(xwork_agent *pAgent, xwork_error *pError)
          "\"minimum\":1,\"maximum\":500}},\"required\":[\"pattern\"],"
          "\"additionalProperties\":false}",
          true, XWORK_TOOL_EFFECT_READ_ONLY, xwork__tool_grep, NULL, NULL, NULL, NULL, 0u, NULL,
-         NULL, false, NULL}};
+         NULL, false, NULL, 1u}};
     xwork_tool_definition arrBound[sizeof(arrTools) / sizeof(arrTools[0])];
     size_t i;
     size_t iRemoved = 0u;

@@ -719,7 +719,6 @@ static bool xwork__delegate_compose(xwork_delegate_args *pArgs, xwork_error *pEr
         xwork__set_error(pError, XWORK_ERROR_CONTEXT, "failed to clone the session config");
         return false;
     }
-    tSessionConfig.sSnapshotPath = NULL; /* Never reuse a parent checkpoint path. */
     if (pType->uContextWindowTokens)
     {
         tSessionConfig.uContextWindowTokens = pType->uContextWindowTokens;
@@ -779,13 +778,6 @@ static bool xwork__delegate_compose(xwork_delegate_args *pArgs, xwork_error *pEr
                                                : "failed to create the delegation session");
         return false;
     }
-    if (!pArgs->pParent->pClient && !pArgs->pParent->OnModelComplete &&
-        !xllmSessionForwardDriver(pChildSession, pArgs->pParent->pSession))
-    {
-        xwork__set_error(pError, XWORK_ERROR_CONTEXT,
-                         "failed to inherit the parent model boundary");
-        goto cleanup;
-    }
     /* 2. Immutable child definition and bindings on the parent's runtime. */
     xworkAgentDefinitionConfigInit(&tDefinitionConfig);
     tDefinitionConfig.sId = pType->sName;
@@ -807,7 +799,8 @@ static bool xwork__delegate_compose(xwork_delegate_args *pArgs, xwork_error *pEr
     tDefinitionConfig.uCompletionVerificationRetries =
         pArgs->pParent->uCompletionVerificationRetries;
     tDefinitionConfig.uCompactionQualityRetries = pArgs->pParent->uCompactionQualityRetries;
-    tDefinitionConfig.iMaxInlineToolBytes = pArgs->pParent->iMaxInlineToolBytes;
+    tDefinitionConfig.uModelRetries = pArgs->pParent->uModelRetries;
+    tDefinitionConfig.ResultLimits = pArgs->pParent->ResultLimits;
     tDefinitionConfig.ProcessLimits = pArgs->pParent->ProcessLimits;
     tDefinitionConfig.ReadRecovery = pArgs->pParent->ReadRecovery;
     tDefinitionConfig.iMaxCapturedCommandBytes = pArgs->pParent->iMaxCapturedCommandBytes;
@@ -826,6 +819,7 @@ static bool xwork__delegate_compose(xwork_delegate_args *pArgs, xwork_error *pEr
     tOptions.pClient = pArgs->pParent->pClient;
     tOptions.pSession = pChildSession;
     tOptions.sWorkspaceRoot = pArgs->pParent->sWorkspaceRoot;
+    tOptions.sExecutionScope = pArgs->pParent->sExecutionScope;
     tOptions.sArtifactDirectory = pArgs->pParent->sArtifactDirectory;
     tOptions.pArtifactStore = pArgs->pParent->pArtifactStore;
     tOptions.pCancel = pArgs->pCancel;
@@ -838,7 +832,7 @@ static bool xwork__delegate_compose(xwork_delegate_args *pArgs, xwork_error *pEr
     tOptions.pHookUserData = pArgs->pParent->pHookUserData;
     tOptions.OnEvent = pArgs->pParent->OnEvent;
     tOptions.pEventUserData = pArgs->pParent->pEventUserData;
-    tOptions.OnModelComplete = pArgs->pParent->OnModelComplete;
+    tOptions.OnAcquireModel = pArgs->pParent->OnAcquireModel;
     tOptions.pModelUserData = pArgs->pParent->pModelUserData;
     tOptions.OnExtension = pArgs->pParent->OnExtension;
     tOptions.pExtensionUserData = pArgs->pParent->pExtensionUserData;
@@ -1104,6 +1098,7 @@ xwork_result xworkAgentRunReadOnlySubagent(xwork_agent *pParent,
     tAgentConfig.pClient = pParent->pClient;
     tAgentConfig.pSession = pSession;
     tAgentConfig.sWorkspaceRoot = pParent->sWorkspaceRoot;
+    tAgentConfig.sExecutionScope = pParent->sExecutionScope;
     tAgentConfig.sSystemPrompt = pConfig->sSystemPrompt ? pConfig->sSystemPrompt : sDefaultPrompt;
     tAgentConfig.bInjectSystemPrompt = true;
     tAgentConfig.sArtifactDirectory = pParent->sArtifactDirectory;
@@ -1125,7 +1120,7 @@ xwork_result xworkAgentRunReadOnlySubagent(xwork_agent *pParent,
     tAgentConfig.pPermissionUserData = &tPolicy;
     tAgentConfig.OnEvent = pConfig->OnEvent;
     tAgentConfig.pEventUserData = pConfig->pEventUserData;
-    tAgentConfig.OnModelComplete = pParent->OnModelComplete;
+    tAgentConfig.OnAcquireModel = pParent->OnAcquireModel;
     tAgentConfig.pModelUserData = pParent->pModelUserData;
     tAgentConfig.pOwnerUserData = pParent->pOwnerUserData;
     tAgentConfig.OnOwnerRetain = pParent->OnOwnerRetain;
@@ -1137,7 +1132,8 @@ xwork_result xworkAgentRunReadOnlySubagent(xwork_agent *pParent,
     tAgentConfig.uMaxManagedProcesses = 1u;
     tAgentConfig.uCompletionVerificationRetries = 1u;
     tAgentConfig.uCompactionQualityRetries = pParent->uCompactionQualityRetries;
-    tAgentConfig.iMaxInlineToolBytes = pParent->iMaxInlineToolBytes;
+    tAgentConfig.uModelRetries = pParent->uModelRetries;
+    tAgentConfig.ResultLimits = pParent->ResultLimits;
     tAgentConfig.ProcessLimits = pParent->ProcessLimits;
     tAgentConfig.ReadRecovery = pParent->ReadRecovery;
     tAgentConfig.iMaxCapturedCommandBytes = pParent->iMaxCapturedCommandBytes;

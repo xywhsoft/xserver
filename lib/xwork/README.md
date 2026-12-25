@@ -1,4 +1,36 @@
-# xwork v3.12
+# xwork 4.0
+
+## Offline Skill and MCP example
+
+From the repository root run `python tools/build.py --compiler gcc --manifest extlibs/xwork/config/modules.json --suite xwork --jobs 8`.
+The build runs [skill_mcp.c](examples/skill_mcp.c) along with both library forms.
+It uses only the public headers, an in-memory Skill, a local stdio child and a
+scripted Responses exchange. No account or network service is required.
+The model loads and invokes one discovered tool. The example checks the
+original reasoning item, message phase, receipt and tool output on the wire,
+then revokes the server and checks both the saved selection and dependent Skill.
+
+Skill catalogs copy their inputs and pin the highest priority source per ID.
+The host checks live access at search, invocation and resource read, including
+after a blocking read. Keep the catalog alive while using any selection.
+A document digest identifies its exact text. The host must supply the matching
+resource version and confine opens to the authorized root. A tool requirement
+never grants permission to execute it. MCP selection storage is scoped by
+project and connection identity. Restore performs discovery and checks the
+current wire name, definition, effects and schema size before publication.
+
+## Model attempts
+
+The agent uses a borrowed xllm client or obtains a lease from `OnAcquireModel`.
+The selection receives the model, purpose, budget, deadline and cancellation
+token. The lease supplies the client, authorization headers, replay identity
+and provider limits. Its release callback settles the attempt exactly once.
+Both normal and summary requests use `xllmClientComplete` with one transport
+attempt, no client mutation hooks and a shared `uModelRetries` budget. The run
+records logical turns, physical calls and retries separately. A retry discards
+an incomplete draft before a new attempt. Only a final validated response
+can produce tool execution. Use `xllm_client_config.OnExchange` for an offline
+wire peer.
 
 xwork is the C runtime above xllm-session: runtime/agent/run lifetimes, immutable
 catalogs, tool permissions, bounded tool results, asynchronous tasks, subagents,

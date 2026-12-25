@@ -115,8 +115,8 @@
 extern "C" {
 #endif
 
-#define XLLM_VERSION_MAJOR 3
-#define XLLM_VERSION_MINOR 2
+#define XLLM_VERSION_MAJOR 4
+#define XLLM_VERSION_MINOR 0
 #define XLLM_VERSION_PATCH 0
 
 /* Compatibility APIs remain source compatible in 3.1. Define
@@ -383,6 +383,18 @@ typedef enum xllm_tool_choice {
 /* Usage, finish, response                                             */
 /* ------------------------------------------------------------------ */
 
+/* A missing field is unknown, even when its storage is zero. Normalized
+ * input includes cache reads and writes. Output includes reasoning. Total
+ * may be computed locally when both inclusive counts are known. */
+typedef enum xllm_usage_field {
+    XLLM_USAGE_INPUT       = 1u << 0,
+    XLLM_USAGE_OUTPUT      = 1u << 1,
+    XLLM_USAGE_TOTAL       = 1u << 2,
+    XLLM_USAGE_CACHE_READ  = 1u << 3,
+    XLLM_USAGE_CACHE_WRITE = 1u << 4,
+    XLLM_USAGE_REASONING   = 1u << 5
+} xllm_usage_field;
+
 typedef struct xllm_usage {
     uint64_t uInputTokens; /* inclusive input: cache reads/writes are subsets */
     uint64_t uOutputTokens;
@@ -390,6 +402,7 @@ typedef struct xllm_usage {
     uint64_t uCachedInputTokens;
     uint64_t uCacheWriteTokens;
     uint64_t uReasoningTokens;
+    uint32_t uReported; /* bit set for each provider-reported counter */
 } xllm_usage;
 
 typedef enum xllm_finish {
@@ -563,6 +576,9 @@ XRT_API bool xllmModelProfileValidateRequest(const xllm_model_profile* pProfile,
     const xllm_request* pRequest, xllm_error* pError);
 
 XRT_API void xllmErrorInit(xllm_error* pError);
+/* A provider input limit or a locally rejected serialized request. Does not
+ * classify an output cap, cancellation or partial response as input pressure. */
+XRT_API bool xllmErrorIsContextLimit(const xllm_error* pError);
 XRT_API const char* xllmErrorCodeName(xllm_error_code eCode);
 XRT_API const char* xllmErrorDomainName(xllm_error_domain eDomain);
 XRT_API const char* xllmErrorStageName(xllm_error_stage eStage);
@@ -625,7 +641,17 @@ typedef struct xllm_request {
     bool* pbMessageBorrowed;           /* parallel to pMessages; may be NULL */
     bool* pbToolBorrowed;              /* parallel to pTools; may be NULL */
     char* sModel;
+    /* Empty inherits the client, "default" leaves the control to the
+     * provider, "none" explicitly disables reasoning where supported. */
     char* sReasoningEffort;
+    /* Resolve an unavailable parallel preference or neutral "none" without
+     * rejecting the request. Explicit positive efforts still require support. */
+    bool bAllowOptionalControls;
+    /* Fail if a tool marked bStrict cannot be expressed without changing its
+     * schema. Otherwise encode that tool in best-effort mode. */
+    bool bRequireStrictTools;
+    uint32_t uAttemptLimit; /* zero inherits the client, one disables internal retries */
+    size_t iMaxRequestBodyBytes; /* serialized body cap, zero means unlimited */
     char* sNamedTool;
     uint32_t uReasoningBudgetTokens;   /* thinking budget for dialects that take one */
     uint32_t uMaxOutputTokens;
@@ -657,7 +683,9 @@ typedef struct xllm_request {
     uint64_t uStablePrefixStamp;
     size_t iStableMessages;
     /* Optional host-supplied non-secret identity digest for per-request
-     * authentication. Empty uses the configured API key. Never serialized. */
+     * authentication. Empty scopes standard authentication headers or the
+     * configured API key. Custom credentials need an explicit identity.
+     * Never serialized. */
     char sReplayIdentity[65];
 } xllm_request;
 
@@ -689,6 +717,19 @@ XRT_API void xllmResponseDestroy(xllm_response* pResponse);
 /* Deterministic lexical token estimates used by budget governance. */
 XRT_API uint64_t xllmEstimateTextTokens(const char* sText);
 XRT_API uint64_t xllmEstimateMessageTokens(const xllm_message* pMessage);
+XRT_API uint64_t xllmEstimateToolTokens(const xllm_request* pRequest);
+
+/* Input conditions are stable across ordinary tail appends. Their opaque
+ * digest binds the provider, model, authority, options, system and ordered
+ * tool definitions. It contains no credential or provider-native payload.
+ * The separate content digest includes messages, native replay and media. */
+typedef struct xllm_request_conditions {
+    uint64_t uFingerprint;
+    uint64_t uToolTokens;
+} xllm_request_conditions;
+XRT_API bool xllmClientRequestConditions(xllm_client* pClient, const xllm_request* pRequest,
+    xllm_request_conditions* pConditions, xllm_error* pError);
+XRT_API uint64_t xllmRequestFingerprint(const xllm_request* pRequest);
 
 /* ------------------------------------------------------------------ */
 /* Lifecycle hooks: mutable data seams around one model call          */
@@ -770,6 +811,30 @@ XRT_API bool xllmHistoryAppendInto(const xllm_history* pHistory, xllm_request* p
 /* Client lifecycle                                                    */
 /* ------------------------------------------------------------------ */
 
+/* Optional synchronous transport for an embedded endpoint or offline peer.
+ * The exchange receives the final body, never the ledger or HTTP credentials.
+ * It owns no input and must honor cancellation/deadline. The returned body
+ * transfers to xllm (xllmFree-compatible, NUL terminated, exact byte length).
+ * HTTP failures are valid replies. Return false for transport failure only.
+ * A configured exchange never falls through to the network. */
+typedef struct xllm_exchange_request {
+    const char* sBody;
+    size_t iBodySize;
+    xcancel* pCancel;
+    uint64_t uDeadline;
+    uint32_t uAttempt;
+} xllm_exchange_request;
+
+typedef struct xllm_exchange_response {
+    char* sBody;
+    size_t iBodySize;
+    uint32_t uHttpStatus;
+    char sRequestId[160];
+} xllm_exchange_response;
+
+typedef bool (*xllm_exchange_fn)(void* pData, const xllm_exchange_request* pRequest,
+    xllm_exchange_response* pResponse, xllm_error* pError);
+
 typedef struct xllm_client_config {
     const char* sBaseUrl;
     const char* sApiKey;
@@ -814,6 +879,8 @@ typedef struct xllm_client_config {
     uint32_t uMaxResponseBodyBytes;   /* default/hard max: 64 MiB */
     uint32_t uMaxSseLineBytes;        /* default/hard max: 1 MiB */
     uint32_t uMaxSseEventBytes;       /* default/hard max: 16 MiB */
+    xllm_exchange_fn OnExchange;
+    void* pExchangeData; /* borrowed for the client lifetime */
 } xllm_client_config;
 
 XRT_API void xllmClientConfigInit(xllm_client_config* pConfig);
