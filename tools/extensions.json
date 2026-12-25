@@ -239,6 +239,9 @@
     "path": "lib/xwork/src/work/xwork_observability.c"
    },
    {
+    "path": "lib/xwork/src/work/xwork_progress.c"
+   },
+   {
     "path": "lib/xwork/src/work/xwork_python.c"
    },
    {
