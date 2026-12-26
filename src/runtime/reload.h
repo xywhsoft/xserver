@@ -884,6 +884,8 @@ static void XS_ReloadDiscardCandidate(XS_ReloadPlanItem* item)
 		return;
 	}
 	if ( pServer->Runtime ) XS_ServerDriverStop(pServer);
+	if ( g_XS_ReloadCurrent && !g_XS_ReloadCurrent->bStaging )
+		XS_GenerationRouteRollback(pServer->Generation);
 	(void)XS_GcRetireServer(pServer, true);
 }
 

@@ -61,6 +61,7 @@ struct XS_ServerGeneration {
 	XS_VHostTable		tVHosts;	/* 脚本初始化前校验，发布后只读 */
 	void*			pDriverRuntime;
 	bool			bFreeServer;
+	bool			bRollback;	/* 仅未进入 Swap/Init 的私有候选，撤销管理引用前确定 */
 	XS_GenerationQuiesceProc	procQuiesce;
 	XS_GenerationFinalizeProc	procFinalize;
 	XS_GenerationReaperWork	iReaperWork;
@@ -78,6 +79,7 @@ typedef struct XS_GenerationReaper {
 } XS_GenerationReaper;
 
 static XS_GenerationReaper g_XS_GenerationReaper;
+static XS_GenerationReaper g_XS_RollbackReaper;
 static xatomic64 g_XS_ServerGenerationCookie;
 static xatomic32 g_XS_RetiredGenerations;
 static uint32 g_XS_RetiredLimit = XS_RETIRED_GENERATIONS_LIMIT;
@@ -116,67 +118,74 @@ static void XS_GenerationReaperRun(
 
 static int32 XS_GenerationReaperProc(ptr pData)
 {
-	(void)pData;
+	XS_GenerationReaper* r = pData;
 	for ( ;; ) {
 		XS_ServerGeneration* pGeneration;
 		XS_GenerationReaperWork iWork;
 
-		xrtMutexLock(g_XS_GenerationReaper.pLock);
-		while ( !g_XS_GenerationReaper.bStopping &&
-		        g_XS_GenerationReaper.pHead == NULL ) {
-			if ( xrtCondWait(g_XS_GenerationReaper.pCond,
-				g_XS_GenerationReaper.pLock) == XWAIT_ERROR ) {
-				g_XS_GenerationReaper.bStopping = true;
+		xrtMutexLock(r->pLock);
+		while ( !r->bStopping && r->pHead == NULL ) {
+			if ( xrtCondWait(r->pCond, r->pLock) == XWAIT_ERROR ) {
+				r->bStopping = true;
 				break;
 			}
 		}
-		if ( g_XS_GenerationReaper.pHead == NULL &&
-		     g_XS_GenerationReaper.bStopping ) {
-			xrtMutexUnlock(g_XS_GenerationReaper.pLock);
+		if ( r->pHead == NULL && r->bStopping ) {
+			xrtMutexUnlock(r->pLock);
 			break;
 		}
-		pGeneration = g_XS_GenerationReaper.pHead;
-		g_XS_GenerationReaper.pHead = pGeneration->pReaperNext;
-		if ( g_XS_GenerationReaper.pHead == NULL ) {
-			g_XS_GenerationReaper.pTail = NULL;
+		pGeneration = r->pHead;
+		r->pHead = pGeneration->pReaperNext;
+		if ( r->pHead == NULL ) {
+			r->pTail = NULL;
 		}
 		pGeneration->pReaperNext = NULL;
 		iWork = pGeneration->iReaperWork;
 		pGeneration->iReaperWork = XS_GENERATION_REAPER_NONE;
-		g_XS_GenerationReaper.iActive++;
-		xrtMutexUnlock(g_XS_GenerationReaper.pLock);
+		r->iActive++;
+		xrtMutexUnlock(r->pLock);
 
 		XS_GenerationReaperRun(pGeneration, iWork);
 
-		xrtMutexLock(g_XS_GenerationReaper.pLock);
-		g_XS_GenerationReaper.iActive--;
-		(void)xrtCondBroadcast(g_XS_GenerationReaper.pCond);
-		xrtMutexUnlock(g_XS_GenerationReaper.pLock);
+		xrtMutexLock(r->pLock);
+		r->iActive--;
+		(void)xrtCondBroadcast(r->pCond);
+		xrtMutexUnlock(r->pLock);
 	}
 	return 0;
 }
 
-static bool XS_GenerationReaperInit(void)
+static bool XS_GenerationReaperStart(XS_GenerationReaper* r)
 {
-	memset(&g_XS_GenerationReaper, 0, sizeof(g_XS_GenerationReaper));
-	xrtAtomic64Init(&g_XS_ServerGenerationCookie, 0);
-	xrtAtomic32Init(&g_XS_RetiredGenerations, 0);
-	g_XS_GenerationReaper.pLock = xrtMutexCreate();
-	g_XS_GenerationReaper.pCond = xrtCondCreate();
-	if ( g_XS_GenerationReaper.pLock == NULL ||
-	     g_XS_GenerationReaper.pCond == NULL ) goto failed;
-	g_XS_GenerationReaper.pThread = xrtThreadCreate(
-		XS_GenerationReaperProc, NULL, 0);
-	if ( g_XS_GenerationReaper.pThread == NULL ) goto failed;
+	memset(r, 0, sizeof(*r));
+	r->pLock = xrtMutexCreate();
+	r->pCond = xrtCondCreate();
+	if ( r->pLock == NULL || r->pCond == NULL ) goto failed;
+	r->pThread = xrtThreadCreate(XS_GenerationReaperProc, r, 0);
+	if ( r->pThread == NULL ) goto failed;
 	return true;
 
 failed:
-	if ( g_XS_GenerationReaper.pCond != NULL )
-		xrtCondDestroy(g_XS_GenerationReaper.pCond);
-	if ( g_XS_GenerationReaper.pLock != NULL )
-		xrtMutexDestroy(g_XS_GenerationReaper.pLock);
-	memset(&g_XS_GenerationReaper, 0, sizeof(g_XS_GenerationReaper));
+	if ( r->pCond != NULL ) xrtCondDestroy(r->pCond);
+	if ( r->pLock != NULL ) xrtMutexDestroy(r->pLock);
+	memset(r, 0, sizeof(*r));
 	return false;
+}
+
+static bool XS_GenerationReaperInit(void)
+{
+	xrtAtomic64Init(&g_XS_ServerGenerationCookie, 0);
+	xrtAtomic32Init(&g_XS_RetiredGenerations, 0);
+	return XS_GenerationReaperStart(&g_XS_GenerationReaper);
+}
+
+/* 仅重载控制线程在准备阶段回滚时调用。私有候选没有运行过脚本，
+ * 不必排在旧服务的 ServiceUnit 后面。创建失败仍由原回收线程处理。
+ * 停机先 join 控制线程，再排空两个队列。 */
+static void XS_GenerationRouteRollback(XS_ServerGeneration* gen)
+{
+	XS_GenerationReaper* r = &g_XS_RollbackReaper;
+	gen->bRollback = r->pThread != NULL || XS_GenerationReaperStart(r);
 }
 
 static void XS_GenerationReaperEnqueue(
@@ -184,55 +193,66 @@ static void XS_GenerationReaperEnqueue(
 	XS_GenerationReaperWork iWork)
 {
 	if ( pGeneration == NULL || iWork == XS_GENERATION_REAPER_NONE ) return;
-	if ( g_XS_GenerationReaper.pLock == NULL ) {
+	XS_GenerationReaper* r = pGeneration->bRollback ? &g_XS_RollbackReaper : &g_XS_GenerationReaper;
+	if ( r->pLock == NULL ) {
 		XS_GenerationReaperRun(pGeneration, iWork);
 		return;
 	}
-	xrtMutexLock(g_XS_GenerationReaper.pLock);
-	if ( g_XS_GenerationReaper.bStopping ) {
-		xrtMutexUnlock(g_XS_GenerationReaper.pLock);
+	xrtMutexLock(r->pLock);
+	if ( r->bStopping ) {
+		xrtMutexUnlock(r->pLock);
 		XS_GenerationReaperRun(pGeneration, iWork);
 		return;
 	}
 	pGeneration->iReaperWork = iWork;
 	pGeneration->pReaperNext = NULL;
-	if ( g_XS_GenerationReaper.pTail != NULL ) {
-		g_XS_GenerationReaper.pTail->pReaperNext = pGeneration;
+	if ( r->pTail != NULL ) {
+		r->pTail->pReaperNext = pGeneration;
 	} else {
-		g_XS_GenerationReaper.pHead = pGeneration;
+		r->pHead = pGeneration;
 	}
-	g_XS_GenerationReaper.pTail = pGeneration;
-	(void)xrtCondSignal(g_XS_GenerationReaper.pCond);
-	xrtMutexUnlock(g_XS_GenerationReaper.pLock);
+	r->pTail = pGeneration;
+	(void)xrtCondSignal(r->pCond);
+	xrtMutexUnlock(r->pLock);
+}
+
+static void XS_GenerationReaperDrainQueue(XS_GenerationReaper* r)
+{
+	if ( r->pLock == NULL ) return;
+	xrtMutexLock(r->pLock);
+	while ( r->pHead != NULL || r->iActive != 0 ) {
+		if ( xrtCondWait(r->pCond, r->pLock) == XWAIT_ERROR ) break;
+	}
+	xrtMutexUnlock(r->pLock);
 }
 
 static void XS_GenerationReaperDrain(void)
 {
-	if ( g_XS_GenerationReaper.pLock == NULL ) return;
-	xrtMutexLock(g_XS_GenerationReaper.pLock);
-	while ( g_XS_GenerationReaper.pHead != NULL ||
-	        g_XS_GenerationReaper.iActive != 0 ) {
-		if ( xrtCondWait(g_XS_GenerationReaper.pCond,
-			g_XS_GenerationReaper.pLock) == XWAIT_ERROR ) break;
+	XS_GenerationReaperDrainQueue(&g_XS_RollbackReaper);
+	XS_GenerationReaperDrainQueue(&g_XS_GenerationReaper);
+}
+
+static void XS_GenerationReaperStop(XS_GenerationReaper* r)
+{
+	if ( r->pLock == NULL ) return;
+	XS_GenerationReaperDrainQueue(r);
+	xrtMutexLock(r->pLock);
+	r->bStopping = true;
+	(void)xrtCondBroadcast(r->pCond);
+	xrtMutexUnlock(r->pLock);
+	if ( r->pThread != NULL ) {
+		(void)xrtThreadWait(r->pThread);
+		xrtThreadDestroy(r->pThread);
 	}
-	xrtMutexUnlock(g_XS_GenerationReaper.pLock);
+	xrtCondDestroy(r->pCond);
+	xrtMutexDestroy(r->pLock);
+	memset(r, 0, sizeof(*r));
 }
 
 static void XS_GenerationReaperUnit(void)
 {
-	if ( g_XS_GenerationReaper.pLock == NULL ) return;
-	XS_GenerationReaperDrain();
-	xrtMutexLock(g_XS_GenerationReaper.pLock);
-	g_XS_GenerationReaper.bStopping = true;
-	(void)xrtCondBroadcast(g_XS_GenerationReaper.pCond);
-	xrtMutexUnlock(g_XS_GenerationReaper.pLock);
-	if ( g_XS_GenerationReaper.pThread != NULL ) {
-		(void)xrtThreadWait(g_XS_GenerationReaper.pThread);
-		xrtThreadDestroy(g_XS_GenerationReaper.pThread);
-	}
-	xrtCondDestroy(g_XS_GenerationReaper.pCond);
-	xrtMutexDestroy(g_XS_GenerationReaper.pLock);
-	memset(&g_XS_GenerationReaper, 0, sizeof(g_XS_GenerationReaper));
+	XS_GenerationReaperStop(&g_XS_RollbackReaper);
+	XS_GenerationReaperStop(&g_XS_GenerationReaper);
 }
 
 /* 为脚本诊断预留代号，重载在整批脚本编译通过后才创建实际的代。 */

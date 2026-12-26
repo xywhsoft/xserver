@@ -378,12 +378,16 @@ static XS_ByteBudget shared_budget;
 
 static void test_quiesce(XS_ServerGeneration* generation)
 {
+	assert(xrtThreadCurrent() == (generation->bRollback ?
+		g_XS_RollbackReaper.pThread : g_XS_GenerationReaper.pThread));
 	assert(xrtAtomic32Load(&generation->tActivities, XMEMORY_ACQUIRE) == 0);
 	xrtAtomic32FetchAdd(&quiesced, 1, XMEMORY_ACQ_REL);
 }
 
 static void test_finalize(XS_ServerGeneration* generation)
 {
+	assert(xrtThreadCurrent() == (generation->bRollback ?
+		g_XS_RollbackReaper.pThread : g_XS_GenerationReaper.pThread));
 	assert(XS_GenerationConnectionCount(generation) == 0);
 	assert(xrtAtomic32Load(&generation->tActivities, XMEMORY_ACQUIRE) == 0);
 	xrtMutexDestroy(generation->pTimerLock);
@@ -419,6 +423,45 @@ static int32 release_last_connection(ptr data)
 	while ( !xrtAtomic32Load(&run_workers, XMEMORY_ACQUIRE) ) xrtSleep(0);
 	XS_GenerationConnectionRelease(data);
 	return 0;
+}
+
+static void check_rollback_reaper(void)
+{
+	/* No extra thread for ordinary retirements. A failed lazy start must
+	 * preserve the original reaper and its accounting. */
+	assert(!g_XS_RollbackReaper.pThread);
+	xthread* worker = NULL;
+	for ( unsigned i = 0; i < 5; ++i ) {
+		XS_ServerInfo server = {0};
+		uint32 before = xrtAtomic32Load(&finalized, XMEMORY_ACQUIRE);
+		XS_ServerGeneration* gen = XS_GenerationCreate(&server, XS_GenerationNextCookie());
+		assert(gen && XS_GenerationRetain(gen));
+		XS_GenerationDiscard(gen);
+		if ( i < 3 ) assert(xrtMemDebugFailAfter(i));
+		XS_GenerationRouteRollback(gen);
+		if ( i < 3 ) {
+			assert(xrtMemDebugFailTriggered());
+			xrtMemDebugFailClear();
+			xrtClearError();
+			assert(!gen->bRollback && !g_XS_RollbackReaper.pThread);
+			assert(!g_XS_RollbackReaper.pCond && !g_XS_RollbackReaper.pLock);
+		} else {
+			assert(gen->bRollback && g_XS_RollbackReaper.pThread);
+			if ( !worker ) worker = g_XS_RollbackReaper.pThread;
+			assert(worker == g_XS_RollbackReaper.pThread && worker != g_XS_GenerationReaper.pThread);
+		}
+		XS_GenerationRetire(gen, NULL, false, test_quiesce, test_finalize);
+		XS_GenerationReaperDrain();
+		/* The listener's final reference may outlive quiescence. */
+		assert(xrtAtomic32Load(&quiesced, XMEMORY_ACQUIRE) == before + 1);
+		assert(xrtAtomic32Load(&finalized, XMEMORY_ACQUIRE) == before);
+		assert(xrtAtomic32Load(&g_XS_RetiredGenerations, XMEMORY_ACQUIRE) == 1);
+		XS_GenerationRelease(gen);
+		XS_GenerationReaperDrain();
+		assert(xrtAtomic32Load(&finalized, XMEMORY_ACQUIRE) == before + 1);
+		assert(xrtAtomic32Load(&g_XS_RetiredGenerations, XMEMORY_ACQUIRE) == 0);
+	}
+	puts("PASS rollback reaper lazy start, allocation fallback, reuse and last-reference accounting");
 }
 
 static void check_last_activity(void)
@@ -512,11 +555,13 @@ static void check_lifetimes(void)
 		assert(xrtAtomic64Load(&shared_budget.Used, XMEMORY_ACQUIRE) == 0);
 	}
 	check_last_activity();
+	check_rollback_reaper();
 	xrtAtomic32Store(&g_XS_RetiredGenerations, XS_RETIRED_GENERATIONS_LIMIT, XMEMORY_RELEASE);
 	assert(!XS_GenerationRetirementFits(1));
 	assert(XS_GenerationRetirementFits(0));
 	xrtAtomic32Store(&g_XS_RetiredGenerations, 0, XMEMORY_RELEASE);
 	XS_GenerationReaperUnit();
+	assert(!g_XS_RollbackReaper.pThread && !g_XS_GenerationReaper.pThread);
 	puts("PASS 40 publication/retirement races, connection limits, exactly-once finalizers and byte budgets");
 }
 

@@ -308,11 +308,25 @@ def interrupted_preparation(exe, packed, shutdown):
         assert "candidate failed:" not in trace, trace
 
 
-def failed_batch_preparation(exe, packed):
-    # A slow ServiceUnit keeps the reaper busy. A late script error must leave
-    # the other retirement slot available for an immediate, corrected batch.
+def reload_after_finalization(site, path, count):
+    # The finalizer logs before it releases the budget slot. Only that
+    # transient rejection can be retried after all expected log entries.
+    site.wait("generation finalized:", count)
+    deadline = time.monotonic() + 5
+    while True:
+        result = wait_reload(site.port, submit_reload(site.port, path))
+        if result["status"] == "succeeded":
+            return
+        assert result["status"] == "failed" and "retired generation budget" in result["message"], result
+        assert time.monotonic() < deadline, result
+        time.sleep(.03)
+
+
+def failed_batch_preparation(exe, packed, bind_conflict):
+    # Keep the main reaper inside ServiceUnit. Both a late compile error and
+    # a partial bind must allow recovery before this callback returns.
     from test_guard import Site
-    with tempfile.TemporaryDirectory(prefix="xs-compile-rollback-") as raw:
+    with tempfile.TemporaryDirectory(prefix="xs-prepare-rollback-") as raw:
         site = Site(exe, Path(raw))
         release = Path(raw) / "release.flag"
         command = (ROOT / "release/script/http_main.c").read_text(encoding="utf8")
@@ -345,23 +359,33 @@ def failed_batch_preparation(exe, packed):
             try:
                 assert reload_all_now()["status"] == "succeeded"
                 site.wait("Holding first Unit")
-                extra = dict(site.service, name="extra", port=free_port())
-                last = dict(site.service, name="last", port=free_port(),
-                            host_default=dict(site.service["host_default"], devfile="bad.c"))
-                while last["port"] == extra["port"]:
-                    last["port"] = free_port()
-                site.data["services"].extend([extra, last])
-                site.save()
-                result = reload_all_now()
-                assert result["status"] == "failed" and "script compile failed" in result["message"], result
-                assert "server 'extra' http bound" not in site.log(), site.log()
-                with admitted_http(site.port):
-                    pass
+                with socket.socket() as blocker:
+                    if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                        blocker.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                    blocker.bind(("127.0.0.1", 0))
+                    blocker.listen()
+                    extra = dict(site.service, name="extra", port=free_port())
+                    last = dict(site.service, name="last", port=blocker.getsockname()[1],
+                                host_default=site.service["host_default"].copy())
+                    if not bind_conflict:
+                        last["host_default"]["devfile"] = "bad.c"
+                    site.data["services"].extend([extra, last])
+                    site.save()
+                    result = reload_all_now()
+                    reason = "listen failed" if bind_conflict else "script compile failed"
+                    assert result["status"] == "failed" and reason in result["message"], result
+                    assert ("server 'extra' http bound" in site.log()) == bind_conflict, site.log()
+                    with admitted_http(site.port):
+                        pass
 
-                last["host_default"]["devfile"] = "app.c"
-                site.save()
-                result = reload_all_now()
-                assert result["status"] == "succeeded", result
+                if bind_conflict:
+                    # Only the three unpublished candidates may finalize here.
+                    reload_after_finalization(site, "/reload-all", 3)
+                else:
+                    last["host_default"]["devfile"] = "app.c"
+                    site.save()
+                    result = reload_all_now()
+                    assert result["status"] == "succeeded", result
                 for port in (site.port, extra["port"], last["port"]):
                     with admitted_http(port):
                         pass
@@ -372,7 +396,7 @@ def failed_batch_preparation(exe, packed):
             finally:
                 release.touch()
         assert site.proc.returncode == 0, site.log()
-        assert site.log().count("generation finalized:") == 5, site.log()
+        assert site.log().count("generation finalized:") == (8 if bind_conflict else 5), site.log()
 
 
 def retirement_preflight(exe, packed):
@@ -401,16 +425,7 @@ def retirement_preflight(exe, packed):
                 assert reply.status == 200 and reply.read() == BODY and old.sock is original
                 assert site.log().count("[xs] script loaded:") == 2, site.log()
 
-            # The finalizer logs before it releases the budget slot.
-            site.wait("generation finalized:")
-            deadline = time.monotonic() + 5
-            while True:
-                result = reload_path("/reload-svr")
-                if result["status"] == "succeeded":
-                    break
-                assert result["status"] == "failed" and "retired generation budget" in result["message"], result
-                assert time.monotonic() < deadline, result
-                time.sleep(.03)
+            reload_after_finalization(site, "/reload-svr", 1)
             with admitted_http(site.port):
                 pass
         assert site.proc.returncode == 0, site.log()
@@ -552,9 +567,10 @@ def main():
             interrupted_preparation(args.exe.resolve(), packed, shutdown)
     print("PASS superseded preparation, shutdown cancellation and generation cleanup")
     for packed in (False, True):
-        failed_batch_preparation(args.exe.resolve(), packed)
+        for bind_conflict in (False, True):
+            failed_batch_preparation(args.exe.resolve(), packed, bind_conflict)
         retirement_preflight(args.exe.resolve(), packed)
-    print("PASS failed batch rollback, host/server/all retirement budget preflight and recovery")
+    print("PASS compile and bind rollback, host/server/all retirement budget preflight and recovery")
     for packed in (False, True):
         head_limits_and_retirement(args.exe.resolve(), packed)
     print("PASS HTTP/TLS head limits, concurrent file downloads and retiring TLS deadlines")
