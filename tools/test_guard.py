@@ -272,16 +272,17 @@ def relative_config(s):
     with s.running(relative=True):
         s.wait('probe ok service=http')
         assert get(s.port, '/local.txt') == (200, b'from site')
-        fresh = SCRIPT.replace('xsGuardProgress(req->host);', r'printf("relative script reloaded\n");')
+        # Parent and child share the trace. A supervisor write can split a
+        # script printf, so verify a route served only by the new script.
+        assert get(s.port, '/reloaded')[0] == 404
+        fresh = SCRIPT.replace('"/touch"', '"/reloaded"')
         (s.site/'app.c').write_text(fresh, encoding='utf8')
         assert get(s.port, '/reload') == (200, b'ready')
         s.wait('probe ok service=http', 2)
-        assert get(s.port, '/touch') == (200, b'ready')
-        s.wait('relative script reloaded')
+        assert get(s.port, '/reloaded') == (200, b'ready')
         fire(s.port, '/exit')
         s.wait('ready workers=', 2)
-        assert get(s.port, '/touch') == (200, b'ready')
-        s.wait('relative script reloaded', 2)
+        assert get(s.port, '/reloaded') == (200, b'ready')
         assert get(s.port, '/local.txt') == (200, b'from site')
         assert len(set(s.pids())) == 2, s.log()
 
