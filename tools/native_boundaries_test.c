@@ -368,6 +368,113 @@ const char* xsAppPath(void) {
 }
 bool g_XS_VfsDisabled = false;
 
+/* Exercise the production guard with a synthetic mailbox and explicit times.
+ * Capture incident reasons without writing dumps, starting a child or sleeping. */
+#include "src/core/async_log.h"
+#define XS_AppPath xsAppPath
+#include "src/guard/config.h"
+#undef XS_AppPath
+#include "src/guard/channel.h"
+#include "src/guard/probe.h"
+#include <signal.h>
+#ifdef _WIN32
+#include "src/core/win_dump.h"
+#define XS_ConsoleProc NULL
+#endif
+#define XS_BUILD_COMMIT "native-test"
+#define XS_SignalProc SIG_DFL
+volatile sig_atomic_t g_XS_Stop;
+#include "src/guard/diagnostics.h"
+static unsigned guardCaptures;
+static const char* guardReason;
+#define XS_GIncident(g,reason,...) ((void)(++guardCaptures, guardReason = (reason)))
+#define XS_GLog(...) ((void)0)
+#include "src/guard/supervisor.h"
+#undef XS_GIncident
+#undef XS_GLog
+#undef XS_SignalProc
+#undef XS_BUILD_COMMIT
+#ifdef _WIN32
+#undef XS_ConsoleProc
+#endif
+
+static XS_GSupervisor guard;
+static XS_GShared mailbox;
+
+static void reset_guard(void)
+{
+	memset(&guard, 0, sizeof(guard));
+	memset(&mailbox, 0, sizeof(mailbox));
+	memset(&g_GuardPlan, 0, sizeof(g_GuardPlan));
+	guard.channel.data = &mailbox;
+	mailbox.workers = 2;
+	g_GuardPlan.warn = 100;
+	g_GuardPlan.capture = 200;
+	g_GuardPlan.restartAfter = g_GuardPlan.progressGrace = 400;
+	g_GuardPlan.single = g_GuardPlan.all = G_RESTART;
+	guardCaptures = 0;
+	guardReason = NULL;
+}
+
+static void check_guard_heartbeats(void)
+{
+	XS_GWorker* w = &mailbox.worker[0];
+	/* The supervisor misses the healthy interval between two stalls. One
+	 * replacement invalidates group evidence even if the other post is old. */
+	enum { MAIN_TICK, SINGLE, ALL_WORKERS, WARN_AGAIN };
+	const char* reasons[] = {"main_stall", "worker_stall", "all_workers_stalled", "worker_stall"};
+	for ( int mode = MAIN_TICK; mode <= WARN_AGAIN; ++mode ) {
+		reset_guard();
+		if ( mode == MAIN_TICK ) mailbox.mainTick = 100;
+		else w->posted = 100;
+		if ( mode == ALL_WORKERS ) mailbox.worker[1].posted = 100;
+		assert(!XS_GCheckRunning(&guard, 310));
+		assert(guardCaptures == 1 && !strcmp(guardReason, reasons[mode]));
+		if ( mode == MAIN_TICK ) mailbox.mainTick = 350;
+		else {
+			w->ack = 100;
+			w->posted = 350;
+		}
+		if ( mode == WARN_AGAIN ) {
+			assert(!XS_GCheckRunning(&guard, 460));
+			assert(guardCaptures == 1);
+		}
+		assert(!XS_GCheckRunning(&guard, 760));
+		assert(guardCaptures == 2 && !strcmp(guardReason, reasons[mode]));
+		assert(XS_GCheckRunning(&guard, 790));
+		assert(guardCaptures == 2);
+	}
+
+	/* A callback can exit just before the worker consumes the post. Its
+	 * progress still counts, but only up to the absolute grace deadline. */
+	reset_guard();
+	w->entered = 90;
+	w->posted = 100;
+	w->script = 1;
+	assert(!XS_GCheckRunning(&guard, 310) && guardCaptures == 1);
+	w->progressAt = 495;
+	w->script = 0;
+	assert(!XS_GCheckRunning(&guard, 510));
+	assert(!XS_GCheckRunning(&guard, 889));
+	assert(XS_GCheckRunning(&guard, 890));
+	w->ack = 100;
+	assert(!XS_GCheckRunning(&guard, 891));
+
+	/* A listener probe must not use a stale main tick for confirmation. */
+	reset_guard();
+	g_GuardPlan.count = g_GuardPlan.failures = 1;
+	g_GuardPlan.probeInterval = 100;
+	g_GuardPlan.target[0].kind = G_PROGRESS;
+	g_GuardPlan.target[0].action = G_CONFIRM;
+	mailbox.endpoint[0].enabled = mailbox.endpoint[0].listener = 1;
+	mailbox.endpoint[0].generation = guard.probes[0].generation = 1;
+	guard.probes[0].captured = true;
+	mailbox.mainTick = 350;
+	assert(!XS_GCheckTarget(&guard, 0, 760, 100));
+	assert(XS_GCheckTarget(&guard, 0, 860, 350));
+	puts("PASS guard stall confirmation tracks the same heartbeat and bounds progress grace");
+}
+
 static const char* valid_config =
 	"{\"services\":[{\"class\":\"http\",\"name\":\"test\",\"port\":8080,"
 	"\"host_default\":{\"devfile\":\"main.c\",\"path\":\"www\","
@@ -1281,6 +1388,7 @@ int main(void)
 	}
 	assert(triggered > 20);
 	printf("PASS checked arithmetic/text, config NUL rejection and %u allocation failures without leaks\n", triggered);
+	check_guard_heartbeats();
 	check_lifetimes();
 	check_cache();
 	check_config_mutations();

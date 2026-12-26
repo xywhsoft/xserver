@@ -16,8 +16,9 @@ typedef struct {
 	XS_GSample history[60];
 	unsigned samples;
 	uint64 sampleAt, resumeAt;
-	bool warned[XS_GUARD_WORKERS], captured[XS_GUARD_WORKERS];
-	bool mainCaptured, allCaptured, stopping;
+	/* Capture is valid only for the same unanswered heartbeat. */
+	uint64 mainCaptureTick, warnedPost[XS_GUARD_WORKERS];
+	bool captured[XS_GUARD_WORKERS], allCaptured, stopping;
 } XS_GSupervisor;
 
 /* Keep a bounded timeline in the supervisor, independent of the target's

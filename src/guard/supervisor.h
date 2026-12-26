@@ -35,8 +35,9 @@ static bool XS_GStart(XS_GSupervisor* g, XS_App* app, int argc, char** argv)
 	g->samples=0;
 	g->sampleAt=0;
 	g->resumeAt=0;
-	g->stopping=g->mainCaptured=g->allCaptured=false;
-	memset(g->warned,0,sizeof(g->warned));
+	g->stopping=g->allCaptured=false;
+	g->mainCaptureTick=0;
+	memset(g->warnedPost,0,sizeof(g->warnedPost));
 	memset(g->captured,0,sizeof(g->captured));
 	XS_GWRITE(c->data->armed,1);
 	XS_GLog(g,"started parent=%llu restart=%u",G_U(XS_GPid()),g->restarts);
@@ -61,7 +62,23 @@ static bool XS_GEndpointRead(XS_GShared* bus, unsigned i, XS_GEndpoint* e)
 	return seq==XS_GREAD(bus->topology);
 }
 
-static bool XS_GCheckTarget(XS_GSupervisor* g, unsigned i, uint64 now, bool mainStuck)
+/* The child can acknowledge a post and issue another while the supervisor
+ * is collecting evidence. Only the original pending post can confirm it. */
+static bool XS_GPostPending(const XS_GWorker* w, uint64 posted)
+{
+	return posted==XS_GREAD(w->posted) && posted>XS_GREAD(w->ack);
+}
+
+/* A slow scan can overlap acknowledgements from earlier workers. */
+static bool XS_GAllPostsPending(const XS_GSupervisor* g, unsigned count)
+{
+	for ( unsigned i=0; i<count; ++i ) {
+		if ( !XS_GPostPending(&g->channel.data->worker[i],g->warnedPost[i]) ) return false;
+	}
+	return true;
+}
+
+static bool XS_GCheckTarget(XS_GSupervisor* g, unsigned i, uint64 now, uint64 stalledTick)
 {
 	XS_GuardPlan* plan=&g_GuardPlan;
 	XS_GuardTarget* t=&plan->target[i];
@@ -138,15 +155,15 @@ static bool XS_GCheckTarget(XS_GSupervisor* g, unsigned i, uint64 now, bool main
 		return false;
 	}
 	if ( t->action!=G_CONFIRM ) return t->action==G_RESTART;
-	if ( mainStuck || !e.listener ) return true;
+	if ( !e.listener || (stalledTick && stalledTick==XS_GREAD(g->channel.data->mainTick)) ) return true;
 	/* A stall in a different service or retired generation is not confirmation. */
 	XS_GShared* b=g->channel.data;
 	for ( unsigned j=0; j<b->workers && j<XS_GUARD_WORKERS; ++j ) {
 		XS_GWorker* w=&b->worker[j];
 		uint64 posted=XS_GREAD(w->posted), entered=XS_GREAD(w->entered);
-		if ( posted>XS_GREAD(w->ack) && now>=posted+plan->capture &&
+		if ( now>=posted+plan->capture && now>=entered+plan->capture &&
 			XS_GREAD(w->script) && XS_GREAD(w->generation)==e.generation &&
-			now>=entered+plan->capture ) return true;
+			XS_GPostPending(w,posted) ) return true;
 	}
 	return false;
 }
@@ -160,35 +177,42 @@ static bool XS_GCheckRunning(XS_GSupervisor* g, uint64 now)
 	uint64 tick=XS_GREAD(b->mainTick);
 	bool mainStuck=tick && now>tick && now-tick>=(uint64)p->capture;
 	if ( mainStuck ) {
-		if ( !g->mainCaptured ) {
-			g->mainCaptured=true;
+		if ( g->mainCaptureTick!=tick ) {
+			g->mainCaptureTick=tick;
 			if ( p->all>=G_CAPTURE ) XS_GIncident(g,"main_stall",-1,-1,NULL);
 			else XS_GLog(g,"main loop stalled");
 			return false;
 		}
-		if ( p->all>=G_CONFIRM && (!p->count || now>=tick+p->restartAfter) ) return true;
-	}
-	if ( !mainStuck ) g->mainCaptured=false;
+		if ( p->all>=G_CONFIRM && (!p->count || now>=tick+p->restartAfter) &&
+			tick==XS_GREAD(b->mainTick) ) return true;
+	} else g->mainCaptureTick=0;
 	unsigned count=XS_GREAD(b->workers), blocked=0;
 	if ( count>XS_GUARD_WORKERS ) return true;
-	int first=-1;
-	bool restart=false;
+	int first=-1, capture=-1, restart=-1;
 	for ( unsigned i=0; i<count; i++ ) {
 		XS_GWorker* w=&b->worker[i];
 		uint64 posted=XS_GREAD(w->posted), ack=XS_GREAD(w->ack);
 		uint64 age=posted>ack && posted<now ? now-posted : 0;
-		if ( age<(uint64)p->warn ) {
-			if ( g->warned[i] ) XS_GLog(g,"worker recovered index=%u",i);
-			g->warned[i]=g->captured[i]=false;
-			continue;
+		/* A new post means the previous one finished, even if we missed
+		 * the healthy interval between them. Reset group evidence too. */
+		if ( g->warnedPost[i] && (g->warnedPost[i]!=posted || age<(uint64)p->warn) ) {
+			XS_GLog(g,"worker recovered index=%u",i);
+			g->warnedPost[i]=0;
+			g->captured[i]=g->allCaptured=false;
 		}
-		if ( !g->warned[i] ) {
-			g->warned[i]=true;
+		if ( age<(uint64)p->warn ) continue;
+		if ( !g->warnedPost[i] ) {
+			g->warnedPost[i]=posted;
 			XS_GLog(g,"worker stalled index=%u age_ms=%llu",i,G_U(age));
 		}
 		if ( age<(uint64)p->capture ) continue;
 		blocked++;
 		if ( first<0 ) first=(int)i;
+		if ( !g->captured[i] ) {
+			if ( capture<0 ) capture=(int)i;
+			continue;
+		}
+		if ( age<(uint64)p->restartAfter || p->single<G_CONFIRM ) continue;
 		uint64 script=XS_GREAD(w->script);
 		uint64 entered=XS_GREAD(w->entered);
 		uint64 progress=XS_GREAD(w->progressAt);
@@ -198,38 +222,31 @@ static bool XS_GCheckRunning(XS_GSupervisor* g, uint64 now)
 			now<entered+p->restartAfter+p->progressGrace;
 		/* Leaving the script clears script BEFORE its worker can consume the
 		 * queued heartbeat. Keep progress for this post through that gap. */
-		if ( age>=(uint64)p->restartAfter && g->captured[i] && p->single>=G_CONFIRM &&
-			!advancing && (!script || now>=entered+p->restartAfter) &&
-			posted>XS_GREAD(w->ack) ) restart=true;
+		if ( !advancing && (!script || now>=entered+p->restartAfter) ) restart=(int)i;
 	}
 	if ( count && blocked==count ) {
-		if ( !g->allCaptured && p->all>=G_CAPTURE ) {
+		if ( g->allCaptured ) {
+			if ( p->all>=G_CONFIRM && XS_GAllPostsPending(g,count) ) return true;
+		} else if ( p->all>=G_CAPTURE && XS_GAllPostsPending(g,count) ) {
 			g->allCaptured=true;
 			XS_GIncident(g,"all_workers_stalled",-1,first,NULL);
 			return false;
 		}
-		if ( p->all>=G_CONFIRM ) return true;
 	} else {
 		g->allCaptured=false;
-		if ( first>=0 && p->single>=G_CAPTURE ) {
-			for ( unsigned i=0; i<count; ++i ) {
-				XS_GWorker* w=&b->worker[i];
-				uint64 posted=XS_GREAD(w->posted);
-				if ( !g->captured[i] && posted>XS_GREAD(w->ack) && now>posted &&
-					now-posted>=(uint64)p->capture ) {
-					g->captured[i]=true;
-					XS_GIncident(g,"worker_stall",-1,(int)i,NULL);
-					return false;
-				}
-			}
+		if ( capture>=0 && p->single>=G_CAPTURE &&
+			XS_GPostPending(&b->worker[capture],g->warnedPost[capture]) ) {
+			g->captured[capture]=true;
+			XS_GIncident(g,"worker_stall",-1,capture,NULL);
+			return false;
 		}
-		if ( restart ) return true;
+		if ( restart>=0 && XS_GPostPending(&b->worker[restart],g->warnedPost[restart]) ) return true;
 	}
 	for ( unsigned i=0; i<p->count; ++i ) {
 		/* A previous target may have spent time in setup or diagnostics.
 		 * Refresh the timestamp and stop this pass if a dump
 		 * started a recovery interval for the child. */
-		if ( XS_GCheckTarget(g,i,XS_IdleNow(),mainStuck) ) return true;
+		if ( XS_GCheckTarget(g,i,XS_IdleNow(),g->mainCaptureTick) ) return true;
 		if ( g->resumeAt>now ) break;
 	}
 	return false;
