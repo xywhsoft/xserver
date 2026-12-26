@@ -1,5 +1,5 @@
 /* 由 tools/gen_xrt_symbols.py 生成，勿手改。xrt 锁定版本见 lib/xrt_version.txt */
-/* xrt commit: 74dbf9959d39c9db4ae53c883543b52a5fe07a90 | 登记公共函数 3578 个 */
+/* xrt commit: 0df38e4a2b0d7fc97437a1152dd45ab643a6a818 | 登记公共函数 3578 个 */
 XS_XRT_SYMBOL(xrtAVLClear)
 XS_XRT_SYMBOL(xrtAVLFind)
 XS_XRT_SYMBOL(xrtAVLFirst)
