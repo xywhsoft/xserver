@@ -20,6 +20,10 @@ struct XS_PLane {
 	struct XS_PLane *readyNext, *readyPrev;
 	xnetpost wake;
 	unsigned index, active, opened, idleProbe;
+	unsigned queued, shareProbe;
+	unsigned sample, returning, productive;
+	uint64 queuedSince;
+	xatomic64 backlog; /* (opened, queued) while persistently backlogged, or zero. */
 	xatomic32 cached; /* Single writer. Other workers use the count only as a hint. */
 	uint64 lastGrant;
 	uint64 finished, cancelled, failures, reused, retries;
@@ -35,6 +39,8 @@ static bool XS_PLanes(XS_PGroup* g)
 	if ( !g->lanes ) return false;
 	for ( unsigned i=0;i<n;++i ) {
 		xrtAtomic32Init(&g->lanes[i].cached,0);
+		xrtAtomic64Init(&g->lanes[i].backlog,0);
+		g->lanes[i].sample=1;
 		g->lanes[i].index=i;
 		g->lanes[i].group=g;
 		g->lanes[i].waitTail=&g->lanes[i].waitHead;

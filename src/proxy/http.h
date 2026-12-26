@@ -17,7 +17,7 @@ typedef struct XS_PLink {
 	xnetaddr address;
 	XS_PTx* tx;
 	uint64 expires, turnEnd;
-	unsigned site, refs, served;
+	unsigned site, refs, served, sample;
 	bool connected, eof, closed, paused, trimClaimed, handoff;
 } XS_PLink;
 
@@ -213,7 +213,9 @@ static void XS_PRefundLink(XS_PLink* p)
 		xrtSpinUnlock(&q->readyLock);
 	}
 	if ( l ) XS_PPostWake(l);
-	else XS_PWake(owner);
+	/* A busy donor should not race the peer it is about to wake.
+	 * Process-budget reclamation still needs the normal local wake. */
+	else if ( !p->wakeOnClose || p->trimClaimed ) XS_PWake(owner);
 }
 
 static XS_PAdmission XS_PReserveHttp(XS_PLane* l, uint64 now)
@@ -234,6 +236,15 @@ static XS_PAdmission XS_PReserveHttp(XS_PLane* l, uint64 now)
 	return result;
 }
 
+/* Queue drain or a change in slot ownership invalidates both samples. */
+static void XS_PResetBacklog(XS_PLane* l)
+{
+	++l->sample;
+	l->returning=l->productive=0;
+	if ( xrtAtomic64Load(&l->backlog,XMEMORY_RELAXED) )
+		xrtAtomic64Store(&l->backlog,0,XMEMORY_RELAXED);
+}
+
 static void XS_PUnqueue(XS_PTx* t)
 {
 	if ( !t->waitPrev ) return;
@@ -244,6 +255,8 @@ static void XS_PUnqueue(XS_PTx* t)
 	else l->waitTail=t->waitPrev;
 	t->waitPrev=NULL;
 	t->waitNext=NULL;
+	--l->queued;
+	if ( !l->queued ) XS_PResetBacklog(l);
 	if ( first ) {
 		/* A local reuse can beat the idle owner's wake. Keep its request
 		 * while both the backlog and the idle hint still exist. */
@@ -269,6 +282,8 @@ static int XS_PWait(XS_PTx* t, XS_PWaitKind kind, uint64 now)
 	if ( kind==XS_P_WAIT_DNS ) XS_PUnqueue(t);
 	else {
 		if ( !l->opened ) XS_PJoinReady(l);
+		if ( !l->queued ) l->queuedSince=now;
+		++l->queued;
 		t->waitPrev=l->waitTail;
 		*l->waitTail=t;
 		l->waitTail=&t->waitNext;
@@ -373,6 +388,52 @@ static void XS_PIdle(XS_PWatch* w, uint64 now)
 	}
 }
 
+/* Fast local checkouts can keep an uneven split of a full pool forever.
+ * Sample only sustained FIFOs. Keep short bursts and tight budgets on the
+ * normal idle/stall path. Only the queue owner inspects live transactions. */
+static void XS_PSampleBacklog(XS_PLane* l, uint64 now)
+{
+	XS_PGroup* g=l->group;
+	if ( g->maxOpen<4 || !g->maxIdle || g->waitMs<4*XS_PROXY_TICK_MS ||
+	     now<l->queuedSince+XS_PROXY_TICK_MS ) return;
+	uint64 load=0;
+	bool full=xrtAtomic32Load(&g->quota->open,XMEMORY_ACQUIRE)>=g->maxOpen;
+	if ( full && l->opened && 2*l->opened+2<=g->maxOpen && l->queued>=l->opened && !l->idle )
+		load=((uint64)l->opened<<32)|l->queued;
+	xrtAtomic64Store(&l->backlog,load,XMEMORY_RELAXED);
+	/* A tunnel, pending handshake or slow response occupies a slot
+	 * without serving the FIFO. Only count distinct reusable links
+	 * that actually returned during the observation interval. */
+	l->productive=full ? l->returning : 0;
+	l->returning=0;
+	++l->sample;
+}
+
+/* Inspect at most one peer per sweep. Only move a slot when the peer
+ * would still have at least as much queued work per slot after the move.
+ * Claim its sample once, even if several donors finish simultaneously. */
+static bool XS_PShareSlot(XS_PLink* p)
+{
+	XS_PLane* l=p->watch.lane;
+	XS_PGroup* g=l->group;
+	unsigned productive=l->productive;
+	l->productive=0;
+	if ( l->idle || XS_PDemand(g) ||
+	     xrtAtomic32Load(&g->quota->open,XMEMORY_ACQUIRE)<g->maxOpen ) return false;
+	uint32 n=xrtNetEngineWorkerCount(g->gen->pServer->Engine);
+	if ( n<2 ) return false;
+	if ( ++l->shareProbe>=n ) l->shareProbe=1;
+	XS_PLane* peer=&g->lanes[(l->index+l->shareProbe)%n];
+	uint64 load=xrtAtomic64Load(&peer->backlog,XMEMORY_RELAXED);
+	uint32 opened=(uint32)(load>>32), queued=(uint32)load;
+	if ( !opened || opened+2>productive ||
+	     (uint64)queued*(productive-1)<(uint64)l->queued*(opened+1) ||
+	     !xrtAtomic64CompareExchange(&peer->backlog,&load,0,XMEMORY_RELAXED,XMEMORY_RELAXED) )
+		return false;
+	p->wakeOnClose=peer;
+	return true;
+}
+
 static void XS_PReturn(XS_PTx* t, bool reuse)
 {
 	XS_PLink* p=t->link;
@@ -389,10 +450,14 @@ static void XS_PReturn(XS_PTx* t, bool reuse)
 		 * local burst, then give a different worker a chance to dial. */
 		++p->served;
 		if ( reuse && (!l->waitHead || p->served>=XS_PROXY_LOCAL_BURST || now>=p->turnEnd) &&
-		     XS_PYieldSlot(p) ) reuse=false;
+		     (XS_PYieldSlot(p) || (l->productive>=3 && XS_PShareSlot(p))) ) reuse=false;
 		uint32 cached=xrtAtomic32Load(&l->cached,XMEMORY_RELAXED);
 		if ( reuse && !p->eof && !XS_GenerationIsRetired(g->gen) && cached<g->maxIdle &&
 		     !xrtNetBufSize(XS_PInput(p->wire)) && XS_PWatchStart(l,&p->watch,XS_PIdle) ) {
+			if ( l->waitHead && l->opened>=3 && p->sample!=l->sample ) {
+				p->sample=l->sample;
+				++l->returning;
+			}
 			p->expires=now+g->idleMs;
 			p->prev=&l->idle;
 			p->next=l->idle;
@@ -450,6 +515,7 @@ static void XS_PClosed(XS_PLink* p, xnetresult rc)
 	p->closed=true;
 	XS_PUncache(p);
 	--p->watch.lane->opened;
+	if ( p->watch.lane->waitHead ) XS_PResetBacklog(p->watch.lane);
 	if ( !p->group->maxWait ) xrtAtomic32Store(&p->group->quota->trimRequested,0,XMEMORY_RELEASE);
 	XS_PRefundLink(p);
 	if ( p->wakeOnClose && XS_GenerationRetain(p->group->gen) ) XS_PPostWake(p->wakeOnClose);
@@ -619,6 +685,7 @@ static int XS_PAcquire(XS_PTx* t, uint64 now)
 			return 502;
 		}
 		++l->opened;
+		if ( l->waitHead ) XS_PResetBacklog(l);
 	}
 	/* A successful checkout advances the FIFO. Time spent behind this
 	 * request is not evidence that the next head lacks local capacity. */
@@ -679,6 +746,7 @@ static void XS_PTick(XS_PWatch* w, uint64 now)
 		 * its last grant before asking peers to give up a live link. */
 		uint32 grace=g->waitMs/2;
 		if ( grace>4*XS_PROXY_TICK_MS ) grace=4*XS_PROXY_TICK_MS;
+		if ( w->lane->waitHead==t ) XS_PSampleBacklog(w->lane,now);
 		if ( w->lane->waitHead==t && now>=t->start+XS_PROXY_TICK_MS && now-t->start<g->waitMs ) {
 			if ( now>=w->lane->lastGrant+grace ) XS_PJoinReady(w->lane);
 			else XS_PRequestIdle(w->lane,true);

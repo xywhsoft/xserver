@@ -701,6 +701,84 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
         self.assertEqual(len(waits), 5, log[-1200:])
         self.assertLess(sorted(waits)[2], 25, waits)
 
+    def test_queue_worker_share(self):
+        self.exercise_queue_share((3, 1))
+
+    def test_queue_worker_balanced(self):
+        self.exercise_queue_share((2, 2))
+
+    def test_queue_worker_occupied(self):
+        # Two of the three slots are held by long requests. Giving up
+        # the third would stop all short requests on the first worker.
+        self.exercise_queue_share((3, 1), occupied=True)
+
+    def exercise_queue_share(self, split, occupied=False):
+        # Identical queues should use two slots each even if one worker
+        # initially acquires three. Observe the busy part of the burst,
+        # before either queue drains and ordinary idle handoff takes over.
+        seeded = threading.Event()
+        release_long = threading.Event()
+        total_peak = 0
+        lock = threading.Lock()
+        seen = [0, 0]
+        ports = [set(), set()]
+        peak = [0, 0]
+        active = [0, 0]
+
+        class Busy(Backend):
+            disable_nagle_algorithm = True
+
+            def do_GET(self):
+                nonlocal total_peak
+                worker = int(self.path[-1])
+                with lock:
+                    seen[worker] += 1
+                    active[worker] += 1
+                    total_peak = max(total_peak, sum(active))
+                    if max(seen) <= 36:
+                        ports[worker].add(self.client_address[1])
+                        peak[worker] = max(peak[worker], active[worker])
+                    else:
+                        release_long.set()
+                    if sum(seen) == 4:
+                        seeded.set()
+                self.server.release.wait(4)
+                if self.path.startswith('/hold/'):
+                    release_long.wait(3)
+                time.sleep(.015)
+                with lock:
+                    active[worker] -= 1
+                super().do_GET()
+
+        self.back.RequestHandlerClass = Busy
+        self.cfg['engine'].update(workers=2)
+        self.group.update(max_connections=4, max_waiting=96, queue_timeout=5000)
+        with self.queue_clients(96) as clients:
+            paths = ['/hold/0' if occupied and i in (0, 2) else f'/step/{i % 2}'
+                     for i in range(len(clients))]
+
+            def send(seed):
+                for i, c in enumerate(clients):
+                    if (i // 2 < split[i % 2]) == seed:
+                        c.request('GET', paths[i], headers={'Host': 'api.test'})
+
+            try:
+                send(True)
+                self.assertTrue(seeded.wait(3))
+                self.assertEqual(tuple(seen), split)
+                send(False)
+            finally:
+                self.back.release.set()
+            for i, c in enumerate(clients):
+                res = c.getresponse()
+                self.assertEqual(res.status, 200)
+                self.assertEqual(json.loads(res.read())[0], paths[i])
+        self.assertEqual(seen, [48, 48])
+        self.assertEqual(total_peak, 4)
+        self.assertEqual(peak, [split[0], 1 if occupied else 2], ports)
+        if occupied or split == (2, 2):
+            self.assertEqual(tuple(map(len, ports)), split)
+
     def test_queue_worker_expansion(self):
         self.exercise_queue_worker_expansion()
 
