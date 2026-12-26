@@ -47345,6 +47345,14 @@ static inline uint32 __xrtAtomic32CompareValue(
 
 
 
+/* TinyCC x86 的顺序一致写入使用带锁交换或 CAS。自然对齐读取配合编译器屏障
+ * 即可满足所有合法加载顺序，不能用需要页面写权限的 CAS 模拟读取。 */
+#if defined(__TINYC__) && defined(_WIN32) && (defined(__i386__) || defined(__x86_64__))
+	#define XRT_INTERNAL_ATOMIC_TCC_X86
+#endif
+
+
+
 /* 读取 32 位原始原子值。 */
 static inline uint32 __xrtAtomic32LoadValue(
 	const volatile uint32* pValue,
@@ -47353,14 +47361,13 @@ static inline uint32 __xrtAtomic32LoadValue(
 {
 	#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
 		return __atomic_load_n(pValue, __xrtAtomicOrder(iOrder));
+	#elif defined(XRT_INTERNAL_ATOMIC_TCC_X86)
+		uint32 iValue;
+		(void)iOrder;
+		__asm__ volatile ("movl (%1), %0" : "=r"(iValue) : "r"(pValue) : "memory");
+		return iValue;
 	#else
-		return __xrtAtomic32CompareValue(
-			(volatile uint32*)pValue,
-			0u,
-			0u,
-			iOrder,
-			iOrder
-		);
+		return __xrtAtomic32CompareValue((volatile uint32*)pValue, 0u, 0u, iOrder, iOrder);
 	#endif
 }
 
@@ -47412,6 +47419,13 @@ static inline void __xrtAtomic32StoreValue(
 {
 	#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
 		__atomic_store_n(pValue, iValue, __xrtAtomicOrder(iOrder));
+	#elif defined(XRT_INTERNAL_ATOMIC_TCC_X86)
+		/* 对齐写已满足 release，顺序一致写用隐式带锁的内存交换。 */
+		if ( iOrder == XMEMORY_SEQ_CST ) {
+			__asm__ volatile ("xchgl %0, (%1)" : "+r"(iValue) : "r"(pValue) : "memory");
+		} else {
+			__asm__ volatile ("movl %1, (%0)" : : "r"(pValue), "r"(iValue) : "memory");
+		}
 	#else
 		(void)__xrtAtomic32ExchangeValue(pValue, iValue, iOrder);
 	#endif
@@ -47431,6 +47445,10 @@ static inline uint32 __xrtAtomic32FetchAddValue(
 	#elif defined(_MSC_VER)
 		(void)iOrder;
 		return (uint32)_InterlockedExchangeAdd((volatile long*)pValue, (long)iValue);
+	#elif defined(XRT_INTERNAL_ATOMIC_TCC_X86)
+		(void)iOrder;
+		__asm__ volatile ("lock; xaddl %0, (%1)" : "+r"(iValue) : "r"(pValue) : "cc", "memory");
+		return iValue;
 	#elif defined(__TINYC__)
 		uint32 iOld = __xrtAtomic32LoadValue(pValue, XMEMORY_RELAXED);
 		uint32 iActual;
@@ -47588,14 +47606,18 @@ static inline uint64 __xrtAtomic64LoadValue(
 			__xrtAtomic64AlignedConst(pValue),
 			__xrtAtomicOrder(iOrder)
 		);
+	#elif defined(XRT_INTERNAL_ATOMIC_TCC_X86)
+		uint64 iValue;
+		(void)iOrder;
+		#if defined(__i386__)
+			/* x87 可精确往返 64 位整数。只对源地址执行一次 8 字节读取。 */
+			__asm__ volatile ("fildq (%1)\n\tfistpq %0" : "=m"(iValue) : "r"(pValue) : "memory");
+		#else
+			__asm__ volatile ("movq (%1), %0" : "=r"(iValue) : "r"(pValue) : "memory");
+		#endif
+		return iValue;
 	#else
-		return __xrtAtomic64CompareValue(
-			(volatile uint64*)pValue,
-			0u,
-			0u,
-			iOrder,
-			iOrder
-		);
+		return __xrtAtomic64CompareValue((volatile uint64*)pValue, 0u, 0u, iOrder, iOrder);
 	#endif
 }
 
@@ -47614,6 +47636,9 @@ static inline uint64 __xrtAtomic64ExchangeValue(
 			iValue,
 			__xrtAtomicOrder(iOrder)
 		);
+	#elif defined(XRT_INTERNAL_ATOMIC_TCC_X86)
+		(void)iOrder;
+		return (uint64)InterlockedExchange64((volatile LONG64*)pValue, (LONG64)iValue);
 	#else
 		uint64 iOld = __xrtAtomic64LoadValue(pValue, XMEMORY_RELAXED);
 		uint64 iActual;
@@ -47669,6 +47694,13 @@ static inline uint64 __xrtAtomic64FetchAddValue(
 			iValue,
 			__xrtAtomicOrder(iOrder)
 		);
+	#elif defined(XRT_INTERNAL_ATOMIC_TCC_X86) && defined(__x86_64__)
+		(void)iOrder;
+		__asm__ volatile ("lock; xaddq %0, (%1)" : "+r"(iValue) : "r"(pValue) : "cc", "memory");
+		return iValue;
+	#elif defined(XRT_INTERNAL_ATOMIC_TCC_X86)
+		(void)iOrder;
+		return (uint64)InterlockedExchangeAdd64((volatile LONG64*)pValue, (LONG64)iValue);
 	#elif defined(_MSC_VER) || defined(__TINYC__)
 		uint64 iOld = __xrtAtomic64LoadValue(pValue, XMEMORY_RELAXED);
 		uint64 iActual;
@@ -47823,14 +47855,13 @@ static inline ptr __xrtAtomicPtrLoadValue(
 {
 	#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
 		return __atomic_load_n(pValue, __xrtAtomicOrder(iOrder));
+	#elif defined(XRT_INTERNAL_ATOMIC_TCC_X86)
+		ptr pResult;
+		(void)iOrder;
+		__asm__ volatile ("mov (%1), %0" : "=r"(pResult) : "r"(pValue) : "memory");
+		return pResult;
 	#else
-		return __xrtAtomicPtrCompareValue(
-			(ptr volatile*)pValue,
-			NULL,
-			NULL,
-			iOrder,
-			iOrder
-		);
+		return __xrtAtomicPtrCompareValue((ptr volatile*)pValue, NULL, NULL, iOrder, iOrder);
 	#endif
 }
 
@@ -47886,6 +47917,10 @@ static inline void __xrtAtomicPtrStoreValue(
 		(void)__xrtAtomicPtrExchangeValue(pValue, pNew, iOrder);
 	#endif
 }
+
+
+
+#undef XRT_INTERNAL_ATOMIC_TCC_X86
 
 
 
@@ -49329,20 +49364,10 @@ bool __xrtQueueSlotsValid(
 
 
 
-/* 读取槽位序列号并计算它相对指定逻辑位置的有符号代次差。 */
-static inline int32 __xrtQueueSlotDiff(
-	const xqueueslot* pSlot,
-	uint32 iPosition,
-	uint32 iOffset
-)
-{
-	uint32 iSequence = __xrtAtomic32LoadValue(
-		&pSlot->Sequence.Value,
-		XMEMORY_ACQUIRE
-	);
-
-	return (int32)(iSequence - (iPosition + iOffset));
-}
+/* 用宏避免 TinyCC 扫描每个槽时额外调用函数。各参数只求值一次，代次差按 32 位回绕。 */
+#define __xrtQueueSlotDiff(pSlot, iPosition, iOffset) \
+	((int32)(__xrtAtomic32LoadValue(&(pSlot)->Sequence.Value, XMEMORY_ACQUIRE) - \
+		((iPosition) + (iOffset))))
 
 
 
@@ -49368,6 +49393,31 @@ static inline size_t __xrtQueueSequenceReady(
 		}
 	}
 	return iLimit;
+}
+
+
+
+/* 取走已独占的连续槽，逐个发布下一圈可用的序号。 */
+static inline void __xrtQueueSequenceTake(
+	xqueueslot* pSlots,
+	size_t iCapacity,
+	uint32 iHead,
+	ptr* pItems,
+	size_t iReady
+)
+{
+	for ( size_t i = 0; i < iReady; i++ ) {
+		uint32 iPosition = iHead + (uint32)i;
+		xqueueslot* pSlot = &pSlots[iPosition & ((uint32)iCapacity - 1u)];
+
+		pItems[i] = pSlot->Item;
+		pSlot->Item = NULL;
+		__xrtAtomic32StoreValue(
+			&pSlot->Sequence.Value,
+			iPosition + (uint32)iCapacity,
+			XMEMORY_RELEASE
+		);
+	}
 }
 
 
@@ -84825,18 +84875,7 @@ XRT_API xqueuebatchresult xrtMPSCQueuePopBatch(
 		return __xrtQueueBatchResult(XQUEUE_ERROR, 0);
 	}
 
-	for ( size_t i = 0; i < iReady; i++ ) {
-		uint32 iPosition = iHead + (uint32)i;
-		xqueueslot* pSlot = &pQueue->Slots[iPosition & pQueue->Mask];
-
-		pItems[i] = pSlot->Item;
-		pSlot->Item = NULL;
-		__xrtAtomic32StoreValue(
-			&pSlot->Sequence.Value,
-			iPosition + (uint32)pQueue->Capacity,
-			XMEMORY_RELEASE
-		);
-	}
+	__xrtQueueSequenceTake(pQueue->Slots, pQueue->Capacity, iHead, pItems, iReady);
 	__xrtAtomic32StoreValue(
 		&pQueue->Head.Position.Value,
 		iHead + (uint32)iReady,
@@ -135752,18 +135791,7 @@ XRT_API xqueuebatchresult xrtMPMCQueuePopBatch(
 				XMEMORY_RELAXED
 			) == iHead
 		) {
-			for ( size_t i = 0; i < iReady; i++ ) {
-				uint32 iPosition = iHead + (uint32)i;
-				xqueueslot* pSlot = &pQueue->Slots[iPosition & pQueue->Mask];
-
-				pItems[i] = pSlot->Item;
-				pSlot->Item = NULL;
-				__xrtAtomic32StoreValue(
-					&pSlot->Sequence.Value,
-					iPosition + (uint32)pQueue->Capacity,
-					XMEMORY_RELEASE
-				);
-			}
+			__xrtQueueSequenceTake(pQueue->Slots, pQueue->Capacity, iHead, pItems, iReady);
 			return __xrtQueueBatchResult(XQUEUE_OK, iReady);
 		}
 		__xrtAtomicPause();
