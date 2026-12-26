@@ -187,9 +187,9 @@ static void XS_PLeaveReady(XS_PLane* l)
 	if ( next ) XS_PPostWake(next);
 }
 
-/* Publish an explicit handoff with the refund. A busy worker can
- * otherwise redial before the notified peer runs, forcing another close.
- * With several slots, keep rotating notifications among waiting lanes. */
+/* A backend close frees the same slot as an explicit handoff. Publish
+ * the refund and the waiter's turn together when demand is visible.
+ * Recheck after an unlocked refund for arrivals racing the fast path. */
 static void XS_PRefundLink(XS_PLink* p)
 {
 	XS_PLane* owner=p->watch.lane;
@@ -197,21 +197,24 @@ static void XS_PRefundLink(XS_PLink* p)
 	XS_PQuota* q=g->quota;
 	if ( !owner->opened && owner->waitHead ) XS_PJoinReady(owner);
 	bool single=g->maxOpen==1 && g->maxWait;
-	bool locked=single || p->handoff;
+	bool locked=single || p->handoff || xrtAtomic32Load(&q->readyCount,XMEMORY_ACQUIRE);
 	XS_PLane* l=NULL;
 	if ( locked ) xrtSpinLock(&q->readyLock);
-	XS_PRelease(g,p->trimClaimed);
+	uint32 before=XS_PRelease(g,p->trimClaimed);
 	if ( p->handoff ) --q->handingOff;
 	if ( locked || xrtAtomic32Load(&q->readyCount,XMEMORY_ACQUIRE) ) {
 		if ( !locked ) xrtSpinLock(&q->readyLock);
 		l=q->ready;
 		if ( l ) {
 			if ( l==owner ) l=l->readyNext;
-			q->ready=single ? l : l->readyNext;
+			q->ready=l->group->maxOpen==1 ? l : l->readyNext;
 			if ( !XS_GenerationRetain(l->group->gen) ) l=NULL;
 		}
 		if ( !l ) q->turnUntil=0;
-		else if ( single || (p->handoff && g->maxWait) )
+		/* Generations can have different caps. Only the transition from
+		 * full to available for this waiter starts a turn. Further refunds
+		 * leave spare slots usable and must not extend the deadline. */
+		else if ( before==l->group->maxOpen )
 			q->turnUntil=XS_IdleNow()+XS_PROXY_TICK_MS;
 		xrtSpinUnlock(&q->readyLock);
 	}

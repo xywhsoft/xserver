@@ -554,6 +554,15 @@ class Proxy(unittest.TestCase):
     def test_queue_pool_stalled(self):
         self.assertEqual(self.exercise_queue_turn(300, occupied=True), ['/wait', '/late', '/queued'])
 
+    def test_queue_pool_close_turn(self):
+        # The backend closes the link itself, so no reusable link can be donated.
+        self.assertEqual(self.exercise_queue_turn(15, occupied=True, close_upstream=True),
+                         ['/wait', '/queued', '/late'])
+
+    def test_queue_pool_close_stalled(self):
+        self.assertEqual(self.exercise_queue_turn(300, occupied=True, close_upstream=True),
+                         ['/wait', '/late', '/queued'])
+
     def configure_local_pause(self, pause_ms):
         self.s['host_default'].update(devfile='pause.c', devlang='c')
         (self.root/'pause.c').write_text(r"""
@@ -581,7 +590,7 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
                 self.assertIsNotNone(c.sock)
             yield clients
 
-    def exercise_queue_turn(self, pause_ms, *, occupied=False):
+    def exercise_queue_turn(self, pause_ms, *, occupied=False, close_upstream=False):
         # The other worker has an older waiter and is servicing a local
         # request when a slot becomes available. In the two-slot case
         # keep the other connection busy on the same worker as /late.
@@ -592,6 +601,11 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
 
         class OrderedBackend(Backend):
             disable_nagle_algorithm = True
+
+            def end_headers(self):
+                if close_upstream and self.path == '/wait':
+                    self.send_header('Connection', 'close')
+                super().end_headers()
 
             def do_GET(self):
                 if self.path == '/held':

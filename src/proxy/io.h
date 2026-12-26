@@ -144,10 +144,12 @@ static XS_PAdmission XS_PReserve(XS_PGroup* g)
 	return XS_PReserveStream(g);
 }
 
-static void XS_PRelease(XS_PGroup* g, bool claimed)
+/* The previous count identifies the refund that made a full pool
+ * available, without a second load racing other grants or closes. */
+static uint32 XS_PRelease(XS_PGroup* g, bool claimed)
 {
 	XS_StreamRefund(XS_PBufferCost(g),claimed);
-	xrtAtomic32FetchSub(&g->quota->open,1,XMEMORY_RELEASE);
+	return xrtAtomic32FetchSub(&g->quota->open,1,XMEMORY_RELEASE);
 }
 
 static void XS_PTransportConfig(xnetstreamconfig* t, XS_PGroup* g)
