@@ -760,12 +760,17 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
     def test_queue_worker_balanced(self):
         self.exercise_queue_share((2, 2))
 
+    def test_queue_worker_balanced_resume(self):
+        # Both workers request relief while the first four requests stall.
+        # Once all four resume, neither worker should have to redial.
+        self.exercise_queue_share((2, 2), stalled=True)
+
     def test_queue_worker_occupied(self):
         # Two of the three slots are held by long requests. Giving up
         # the third would stop all short requests on the first worker.
         self.exercise_queue_share((3, 1), occupied=True)
 
-    def exercise_queue_share(self, split, occupied=False):
+    def exercise_queue_share(self, split, occupied=False, stalled=False):
         # Identical queues should use two slots each even if one worker
         # initially acquires three. Observe the busy part of the burst,
         # before either queue drains and ordinary idle handoff takes over.
@@ -820,6 +825,8 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
                 self.assertTrue(seeded.wait(3))
                 self.assertEqual(tuple(seen), split)
                 send(False)
+                if stalled:
+                    time.sleep(.150)
             finally:
                 self.back.release.set()
             for i, c in enumerate(clients):

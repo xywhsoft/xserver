@@ -26,7 +26,8 @@ struct XS_PLane {
 	uint64 queuedSince;
 	xatomic64 backlog; /* (opened, queued) while persistently backlogged, or zero. */
 	xatomic32 cached; /* Single writer. Other workers use the count only as a hint. */
-	uint64 lastGrant;
+	uint64 lastGrant, resumeUntil;
+	uint64 stalledDeadline; /* Under readyLock while registered. Zero for first-slot demand. */
 	uint64 finished, cancelled, failures, reused, retries;
 	uint64 waitHistogram[18];
 	bool armed, registered;

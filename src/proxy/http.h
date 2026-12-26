@@ -122,6 +122,11 @@ static void XS_PJoinReady(XS_PLane* l)
 {
 	if ( l->registered ) return;
 	l->registered=true;
+	l->resumeUntil=0;
+	/* Publish the deadline, never a pointer to a remote transaction.
+	 * A first-slot request or an idle-owner hint needs no grace. */
+	l->stalledDeadline=l->opened && l->waitHead && !l->idleOwner ?
+		l->waitHead->start+l->group->waitMs : 0;
 	XS_PQuota* q=l->group->quota;
 	xrtSpinLock(&q->readyLock);
 	if ( !q->ready ) {
@@ -240,9 +245,10 @@ static void XS_PRefundLink(XS_PLink* p)
 	 * An explicit transfer already has a recipient. */
 	bool fallback=!owner->waitHead && !p->wakeOnClose;
 	xatomic32* interest=fallback ? &q->waiting : &q->readyCount;
-	bool locked=single || p->handoff || xrtAtomic32Load(interest,XMEMORY_ACQUIRE);
+	bool locked=single || p->handoff || owner->registered || xrtAtomic32Load(interest,XMEMORY_ACQUIRE);
 	XS_PLane* l=NULL;
 	if ( locked ) xrtSpinLock(&q->readyLock);
+	if ( !owner->opened && owner->registered ) owner->stalledDeadline=0;
 	uint32 before=XS_PRelease(g,p->trimClaimed);
 	if ( p->handoff ) --q->handingOff;
 	if ( locked || xrtAtomic32Load(interest,XMEMORY_ACQUIRE) ) {
@@ -321,6 +327,7 @@ static void XS_PUnqueue(XS_PTx* t)
 	--l->queued;
 	if ( !l->queued ) {
 		XS_PStandby(l,false);
+		l->resumeUntil=0;
 		XS_PResetBacklog(l);
 	}
 	if ( first ) {
@@ -428,15 +435,28 @@ static uint32 XS_PDemand(XS_PGroup* g)
 /* Skip the lock when nobody else needs a slot. A positive hint may be
  * stale by the time the pool is full again, so recheck it against grants
  * and in-flight closes under the same lock. Never close under that lock. */
-static bool XS_PYieldSlot(XS_PLink* p)
+static bool XS_PYieldSlot(XS_PLink* p, uint64 now)
 {
 	XS_PGroup* g=p->group;
 	XS_PQuota* q=g->quota;
-	uint32 self=p->watch.lane->registered ? 1u : 0u;
+	XS_PLane* l=p->watch.lane;
+	uint32 self=l->registered ? 1u : 0u;
 	if ( XS_PDemand(g)<=self ) return false;
 	xrtSpinLock(&q->readyLock);
 	bool give=XS_PDemand(g)>self+q->handingOff &&
 		xrtAtomic32Load(&q->open,XMEMORY_ACQUIRE)>=g->maxOpen;
+	/* Two stalled queues can resume together. Let the first returning
+	 * links serve their local queues for at most one sweep, so both
+	 * workers can withdraw their extra demand before we close a link.
+	 * Never delay a worker with no upstream or an imminent deadline. */
+	if ( give && l->waitHead && g->maxIdle && q->ready &&
+	     ((self && l->stalledDeadline) || now<l->resumeUntil) ) {
+		XS_PLane* peer=q->ready==l ? l->readyNext : q->ready;
+		if ( peer->stalledDeadline>now+XS_PROXY_TICK_MS ) {
+			if ( !l->resumeUntil ) l->resumeUntil=now+XS_PROXY_TICK_MS;
+			if ( now<l->resumeUntil ) give=false;
+		}
+	}
 	if ( give ) {
 		++q->handingOff;
 		p->handoff=true;
@@ -451,7 +471,7 @@ static void XS_PIdle(XS_PWatch* w, uint64 now)
 	if ( xrtAtomic64Load(&g_XS_StreamShortage,XMEMORY_RELAXED) )
 		p->trimClaimed=XS_StreamCoverShortage(XS_PBufferCost(p->group));
 	if ( p->trimClaimed || now>=p->expires || XS_GenerationIsRetired(p->group->gen) ||
-	     (!w->lane->waitHead && XS_PYieldSlot(p)) ) {
+	     (!w->lane->waitHead && XS_PYieldSlot(p,now)) ) {
 		XS_PUncache(p);
 		XS_PAbort(p->wire);
 	}
@@ -519,7 +539,7 @@ static void XS_PReturn(XS_PTx* t, bool reuse)
 		 * local burst, then give a different worker a chance to dial. */
 		++p->served;
 		if ( reuse && (!l->waitHead || p->served>=XS_PROXY_LOCAL_BURST || now>=p->turnEnd) &&
-		     (XS_PYieldSlot(p) || (l->productive>=3 && XS_PShareSlot(p))) ) reuse=false;
+		     (XS_PYieldSlot(p,now) || (l->productive>=3 && XS_PShareSlot(p))) ) reuse=false;
 		uint32 cached=xrtAtomic32Load(&l->cached,XMEMORY_RELAXED);
 		if ( reuse && !p->eof && !XS_GenerationIsRetired(g->gen) && cached<g->maxIdle &&
 		     !xrtNetBufSize(XS_PInput(p->wire)) && XS_PWatchStart(l,&p->watch,XS_PIdle) ) {
