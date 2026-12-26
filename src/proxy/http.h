@@ -178,7 +178,8 @@ static void XS_PLeaveReady(XS_PLane* l)
 	XS_PUnlinkReady(l);
 	if ( head ) {
 		/* A cancelled or expired head must not strand its unclaimed turn. */
-		if ( q->turnUntil && q->ready && !xrtAtomic32Load(&q->open,XMEMORY_ACQUIRE) &&
+		if ( q->turnUntil && q->ready &&
+		     xrtAtomic32Load(&q->open,XMEMORY_ACQUIRE)<q->ready->group->maxOpen &&
 		     XS_GenerationRetain(q->ready->group->gen) ) next=q->ready;
 		else q->turnUntil=0;
 	}
@@ -186,9 +187,9 @@ static void XS_PLeaveReady(XS_PLane* l)
 	if ( next ) XS_PPostWake(next);
 }
 
-/* For a single slot, publish the selected lane and refund together. A
- * competing dial must yield until the next tick interval elapses.
- * This preference never reserves a process credit or extends a deadline. */
+/* Publish an explicit handoff with the refund. A busy worker can
+ * otherwise redial before the notified peer runs, forcing another close.
+ * With several slots, keep rotating notifications among waiting lanes. */
 static void XS_PRefundLink(XS_PLink* p)
 {
 	XS_PLane* owner=p->watch.lane;
@@ -209,7 +210,9 @@ static void XS_PRefundLink(XS_PLink* p)
 			q->ready=single ? l : l->readyNext;
 			if ( !XS_GenerationRetain(l->group->gen) ) l=NULL;
 		}
-		q->turnUntil=single && l ? XS_IdleNow()+XS_PROXY_TICK_MS : 0;
+		if ( !l ) q->turnUntil=0;
+		else if ( single || (p->handoff && g->maxWait) )
+			q->turnUntil=XS_IdleNow()+XS_PROXY_TICK_MS;
 		xrtSpinUnlock(&q->readyLock);
 	}
 	if ( l ) XS_PPostWake(l);
@@ -222,14 +225,21 @@ static XS_PAdmission XS_PReserveHttp(XS_PLane* l, uint64 now)
 {
 	XS_PGroup* g=l->group;
 	bool single=g->maxOpen==1 && g->maxWait;
-	if ( !single && !l->registered ) return XS_PReserve(g);
 	XS_PQuota* q=g->quota;
+	if ( !single && !l->registered && (!g->maxWait || !xrtAtomic32Load(&q->readyCount,XMEMORY_ACQUIRE)) )
+		return XS_PReserve(g);
 	if ( xrtAtomic32Load(&q->open,XMEMORY_ACQUIRE)>=g->maxOpen ) return XS_P_GROUP_FULL;
 	xrtSpinLock(&q->readyLock);
 	XS_PAdmission result=XS_P_GROUP_FULL;
-	if ( !single || q->ready==l || now>=q->turnUntil ) {
-		result=XS_PReserve(g);
-		if ( result!=XS_P_GROUP_FULL && (single || q->ready==l) ) q->turnUntil=0;
+	/* The single-slot pool designates a specific worker. In larger
+	 * pools any registered waiter can use the handoff. Competing dials
+	 * may still claim other free slots with the usual atomic limit. */
+	bool eligible=single ? q->ready==l : l->registered;
+	uint32 limit=g->maxOpen;
+	if ( !eligible && now<q->turnUntil ) --limit;
+	if ( XS_PAdmit(&q->open,limit) ) {
+		result=XS_PReserveStream(g);
+		if ( eligible || now>=q->turnUntil ) q->turnUntil=0;
 		if ( result==XS_P_GRANTED && l->registered ) XS_PUnlinkReady(l);
 	}
 	xrtSpinUnlock(&q->readyLock);
