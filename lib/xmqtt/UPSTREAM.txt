@@ -1,5 +1,5 @@
 Source: xrt extlibs/xmqtt
-Snapshot: a4d6474ab91f62ff37f68419c8001941d3d4d0df
+Snapshot: e35787083e5ad680f51825d7d644bc6916dc5d5a
 Upstream source bytes and SHA256 are recorded in ../xrt_sources.lock.json.
 Native sources, public headers and module configuration are vendored.
 Native module sources compile separately; single-header implementations are not used.
