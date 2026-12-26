@@ -98,6 +98,7 @@ typedef struct XS_HttpRecord {
 #endif
 	bool			bQueued, bClosed, bEnd, bPaused, bDriving, bReadAgain;
 	bool			bKeepAlive;	/* 完整请求允许复用，响应写失败立即撤销 */
+	XS_HttpTrailerScan	tTrailerScan;	/* 分块尾部尚未消费的前缀 */
 	/* 静态文件发送状态。TCP 持有文件和偏移；TLS 额外持有一个小的
 	 * 可重用明文块。状态随连接记录存活，Close 终态可统一回收。 */
 	xfile			hSendFile;
@@ -920,6 +921,7 @@ cleanup:
 
 static bool XS_HttpInitBody(XS_HttpRecord* r, const xhttp1bodylimits* limits)
 {
+	r->tTrailerScan.bytes = 0;
 	bool chunked = r->tPlan.Mode == XHTTP1_BODY_CHUNKED;
 	xhttpfield* trailers = chunked ? r->tHead.Fields + r->tHead.FieldCount : NULL;
 	return xrtHttp1BodyInit(&r->tBody, &r->tPlan, trailers,
@@ -941,7 +943,7 @@ static int XS_HttpBodyReady(XS_HttpRecord* r, size_t* wire)
 		*wire = (size_t)r->tPlan.Length;
 		ready = avail >= *wire;
 	} else {
-		ready = XS_HttpProbeChunked(buf, &r->tBody, avail, r->pRuntime->iReceiveLimit);
+		ready = XS_HttpProbeChunked(buf, &r->tBody, avail, r->pRuntime->iReceiveLimit, &r->tTrailerScan);
 		if ( ready > 1 ) return ready;
 		*wire = ready ? (size_t)r->tBody.WireBytes : avail;
 		if ( ready && !XS_HttpInitBody(r, &r->pRuntime->tBodyLimits) ) return 500;

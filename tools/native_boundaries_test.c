@@ -287,7 +287,14 @@ static void check_response_head(void)
 	puts("PASS proxy response heads borrow contiguous input and skip repeated partial prefixes");
 }
 
-static size_t chunkCopied;
+static size_t chunkCopied, chunkParsed;
+
+static xhttp1bodystatus chunk_read(xhttp1body* body, xbytesview input, bool eof,
+	size_t* used, xbytesview* data, xhttp1errorinfo* error)
+{
+	chunkParsed += input.Size;
+	return xrtHttp1BodyRead(body, input, eof, used, data, error);
+}
 
 static size_t chunk_peek(const xnetbuf* buf, size_t start, void* out, size_t n)
 {
@@ -296,7 +303,11 @@ static size_t chunk_peek(const xnetbuf* buf, size_t start, void* out, size_t n)
 }
 
 #define xrtNetBufPeek chunk_peek
-#include "src/protocol/http_chunked.h"
+#define xrtHttp1BodyRead chunk_read
+#define XS_HTTP_MAX_TRAILERS 8
+#include "src/proxy/http_body.h"
+#undef XS_HTTP_MAX_TRAILERS
+#undef xrtHttp1BodyRead
 #undef xrtNetBufPeek
 
 /* Split the same request at every byte. The next request may already fill
@@ -319,17 +330,17 @@ static void check_chunked_probe(void)
 		size_t total = xrtNetBufSize(&buf);
 		assert(xrtHttp1BodyInit(&body, &plan, fields, 8, NULL));
 		chunkCopied = 0;
-		assert(XS_HttpProbeChunked(&buf, &body, total, total) == 1);
+		assert(XS_HttpProbeChunked(&buf, &body, total, total, NULL) == 1);
 		assert(chunkCopied <= 256);
 		assert(body.WireBytes == n && body.Received == 3 && body.TrailerCount == 1);
 		assert(xrtNetBufSize(&buf) == n + sizeof(next));
 
 		/* Resume a partial reader and enforce the wire limit at the last LF. */
 		assert(xrtHttp1BodyInit(&body, &plan, fields, 8, NULL));
-		if ( split < n ) assert(XS_HttpProbeChunked(&buf, &body, split, n) == 0);
-		assert(XS_HttpProbeChunked(&buf, &body, total, n) == 1 && body.WireBytes == n);
+		if ( split < n ) assert(XS_HttpProbeChunked(&buf, &body, split, n, NULL) == 0);
+		assert(XS_HttpProbeChunked(&buf, &body, total, n, NULL) == 1 && body.WireBytes == n);
 		assert(xrtHttp1BodyInit(&body, &plan, fields, 8, NULL));
-		assert(XS_HttpProbeChunked(&buf, &body, total, n - 1) == 413);
+		assert(XS_HttpProbeChunked(&buf, &body, total, n - 1, NULL) == 413);
 		xrtNetBufClear(&buf);
 	}
 
@@ -339,7 +350,7 @@ static void check_chunked_probe(void)
 	assert(xrtNetBufAppendBorrow(&buf, next, sizeof(next)));
 	assert(xrtHttp1BodyInit(&body, &plan, fields, 8, NULL));
 	chunkCopied = 0;
-	assert(XS_HttpProbeChunked(&buf, &body, n + sizeof(next), SIZE_MAX) == 1);
+	assert(XS_HttpProbeChunked(&buf, &body, n + sizeof(next), SIZE_MAX, NULL) == 1);
 	assert(chunkCopied <= 256);
 	assert(body.WireBytes == n && body.Received == 3 && body.TrailerCount == 1);
 	xrtNetBufClear(&buf);
@@ -353,10 +364,87 @@ static void check_chunked_probe(void)
 	for ( size_t i = 0; i < sizeof(large); i += 32 )
 		assert(xrtNetBufAppendBorrow(&buf, large + i, 32));
 	assert(xrtHttp1BodyInit(&body, &plan, fields, 8, NULL));
-	assert(XS_HttpProbeChunked(&buf, &body, sizeof(large), sizeof(large)) == 1);
+	assert(XS_HttpProbeChunked(&buf, &body, sizeof(large), sizeof(large), NULL) == 1);
 	assert(body.WireBytes == sizeof(large) && body.TrailerCount == 1);
 	xrtNetBufClear(&buf);
 	puts("PASS chunked probe copy bounds, split trailers, resume and exact wire limits");
+}
+
+/* The same split field is read by the buffered request probe, the
+ * streaming upload and the response reader (with lazy trailer storage). */
+static void check_trailer_progress(void)
+{
+	static const char prefix[] = "2\r\nok\r\n0\r\n";
+	unsigned char tail[8192];
+	memset(tail, 'a', sizeof(tail));
+	memcpy(tail, "X-End: ", 7);
+	memcpy(tail + sizeof(tail) - 4, "\r\n\r\n", 4);
+	xhttp1bodyplan plan = {.Mode=XHTTP1_BODY_CHUNKED};
+	xhttpfield fields[8];
+	xhttp1body body;
+	XS_PWire wire = {.tcp=(xnetstream*)&pipeInput};
+	for ( int mode = 0; mode < 3; ++mode ) {
+		XS_HttpTrailerScan scan = {0};
+		XS_POutput out = {0};
+		bool done = false;
+		xrtStrBufInit(&out.bytes);
+		assert(xrtHttp1BodyInit(&body, &plan, mode == 2 ? NULL : fields, mode == 2 ? 0 : 8, NULL));
+		assert(xrtNetBufInit(&pipeInput, NULL));
+		assert(xrtNetBufAppendBorrow(&pipeInput, prefix, sizeof(prefix)-1));
+		chunkCopied = chunkParsed = 0;
+		for ( size_t pos = 0; pos < sizeof(tail); pos += 32 ) {
+			bool last = pos + 32 == sizeof(tail);
+			assert(xrtNetBufAppendBorrow(&pipeInput, tail+pos, 32));
+			if ( last ) assert(xrtNetBufAppendBorrow(&pipeInput, "NEXT", 4));
+			size_t n = xrtNetBufSize(&pipeInput);
+			if ( !mode ) {
+				assert(XS_HttpProbeChunked(&pipeInput, &body, n, SIZE_MAX, &scan) == (int)last);
+			} else {
+				assert(XS_PBody(wire, &body, XS_PROXY_WINDOW, &out, false, &done) == 1);
+				assert(done == last);
+			}
+			if ( !last ) {
+				/* A writable event can wake the reader before the next byte. */
+				size_t copied = chunkCopied, parsed = chunkParsed;
+				if ( !mode ) assert(!XS_HttpProbeChunked(&pipeInput, &body, n, SIZE_MAX, &scan));
+				else assert(XS_PBody(wire, &body, XS_PROXY_WINDOW, &out, false, &done) == 0);
+				assert(chunkCopied == copied && chunkParsed == parsed);
+			}
+		}
+		assert(body.Received == 2 && body.TrailerCount == 1);
+		assert(body.WireBytes == sizeof(prefix)-1 + sizeof(tail));
+		assert(chunkCopied <= 8*sizeof(tail) && chunkParsed <= 8*sizeof(tail));
+		if ( mode ) {
+			xstrview reply = xrtStrBufView(&out.bytes);
+			assert(reply.Size == 12 && !memcmp(reply.Data, "2\r\nok\r\n0\r\n\r\n", 12));
+			assert(xrtNetBufSize(&pipeInput) == 4);
+		}
+		if ( mode == 2 ) xrtFree(body.Trailers);
+		xrtStrBufFree(&out.bytes);
+		xrtNetBufClear(&pipeInput);
+	}
+
+	/* A cached prefix cannot defer a syntax error, line overflow, end of
+	 * input or a full receive window, even with no new bytes on EOF. */
+	for ( unsigned i = 0; i < 5; ++i ) {
+		XS_POutput out = {0};
+		bool done = false;
+		xrtStrBufInit(&out.bytes);
+		assert(xrtHttp1BodyInit(&body, &plan, fields, 8, NULL));
+		assert(xrtNetBufInit(&pipeInput, NULL));
+		assert(xrtNetBufAppendBorrow(&pipeInput, "0\r\nX: x", 7));
+		assert(XS_PBody(wire, &body, 32, &out, false, &done) == 1);
+		if ( i == 0 ) {
+			assert(xrtNetBufAppendBorrow(&pipeInput, "\r", 1));
+			assert(XS_PBody(wire, &body, 32, &out, false, &done) == 1);
+		}
+		if ( i == 2 ) body.Limits.MaxTrailerLine = 4;
+		if ( i != 3 ) assert(xrtNetBufAppendBorrow(&pipeInput, i == 1 ? "\n" : "x", 1));
+		assert(XS_PBody(wire, &body, i == 4 ? 5 : 32, &out, i == 3, &done) == -1);
+		xrtStrBufFree(&out.bytes);
+		xrtNetBufClear(&pipeInput);
+	}
+	puts("PASS incremental request/response trailers, idle wakes, validation and pipeline bounds");
 }
 
 const char* xsAppPath(void) {
@@ -1345,6 +1433,7 @@ int main(void)
 	check_head_probe();
 	check_response_head();
 	check_chunked_probe();
+	check_trailer_progress();
 	check_proxy_rotation();
 	check_proxy_pipe();
 	check_proxy_sweep();

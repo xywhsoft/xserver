@@ -809,7 +809,7 @@ static int XS_PUploadEnd(XS_HttpRecord* r)
 	xhttp1body probe;
 	xhttpfield trailers[XS_HTTP_MAX_TRAILERS];
 	if ( !xrtHttp1BodyInit(&probe,&r->tPlan,trailers,XS_HTTP_MAX_TRAILERS,&r->tBody.Limits) ) return 500;
-	int ready=XS_HttpProbeChunked(buf,&probe,avail,SIZE_MAX);
+	int ready=XS_HttpProbeChunked(buf,&probe,avail,SIZE_MAX,NULL);
 	if ( !ready ) return 400;
 	return ready==1 ? 0 : ready;
 }

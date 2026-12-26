@@ -1033,6 +1033,44 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
                                 self.assertEqual(self.get('/post', method='POST', body=iter([b'ok']))[1], b'ok')
             self.assertEqual((self.root/'xs.log').read_bytes().count(b' status=400 '), 4)
 
+    def test_trailer_progress(self):
+        # A partial trailer stays in the input buffer until its final empty
+        # line. Each new byte is real progress even when none can be consumed.
+        def finish_field(sock):
+            for _ in range(12):
+                time.sleep(.1)
+                sock.sendall(b'a')
+            sock.sendall(b'\r\n\r\n')
+
+        class SlowTrailer(Backend):
+            disable_nagle_algorithm = True
+
+            def do_GET(self):
+                if self.path != '/slow':
+                    return super().do_GET()
+                self.wfile.write(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n'
+                                 b'2\r\nok\r\n0\r\nX-Trace: ')
+                finish_field(self.connection)
+
+        self.back.RequestHandlerClass = SlowTrailer
+        self.cfg['engine']['workers'] = 1
+        self.group.update(read_idle_timeout=800, write_idle_timeout=800, max_connections=1)
+        self.full['stream_request'] = True
+        with self.running(), connect(self.front) as s, s.makefile('rb') as r:
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            s.sendall(b'GET /slow HTTP/1.1\r\nHost: api.test\r\n\r\n')
+            self.assertIn(b'200 OK', r.readline())
+            self.assertEqual(http.client.parse_headers(r)['Transfer-Encoding'], 'chunked')
+            self.assertEqual(r.read(12), b'2\r\nok\r\n0\r\n\r\n')
+            s.sendall(b'POST /post HTTP/1.1\r\nHost: api.test\r\nTransfer-Encoding: chunked\r\n\r\n'
+                      b'2\r\nok\r\n0\r\nX-Trace: ')
+            finish_field(s)
+            s.sendall(b'GET /empty HTTP/1.1\r\nHost: api.test\r\n\r\n')
+            self.assertIn(b'200 OK', r.readline())
+            self.assertEqual(http.client.parse_headers(r)['Content-Length'], '2')
+            self.assertEqual(r.read(2), b'ok')
+            self.assertIn(b'204 ', r.readline())
+
     def test_trailer_storage(self):
         def fields(count):
             return b''.join(b'X-End-%d: yes\r\n' % i for i in range(count))
