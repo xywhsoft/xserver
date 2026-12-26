@@ -75,6 +75,45 @@ static void XS_PWake(XS_PLane* l)
 	if ( l->waitHead && XS_GenerationRetain(l->group->gen) ) XS_PPostWake(l);
 }
 
+/* A FIFO behind a busy local link can use a naturally freed slot long
+ * before it should ask another worker to close a reusable connection.
+ * Keep a separate ring for that fallback, once per nonempty FIFO. Each
+ * member has a live transaction pinning its generation until removal. */
+static void XS_PStandby(XS_PLane* l, bool join)
+{
+	if ( l->group->maxOpen==1 ) return;
+	XS_PQuota* q=l->group->quota;
+	XS_PLane* next=NULL;
+	xrtSpinLock(&q->readyLock);
+	if ( join ) {
+		if ( !q->standby ) {
+			l->standbyNext=l->standbyPrev=l;
+			q->standby=l;
+		} else {
+			l->standbyNext=q->standby;
+			l->standbyPrev=q->standby->standbyPrev;
+			l->standbyPrev->standbyNext=l;
+			q->standby->standbyPrev=l;
+		}
+	} else {
+		if ( q->standby==l ) q->standby=l->standbyNext==l ? NULL : l->standbyNext;
+		l->standbyPrev->standbyNext=l->standbyNext;
+		l->standbyNext->standbyPrev=l->standbyPrev;
+		l->standbyNext=l->standbyPrev=NULL;
+		if ( q->standbyTurn==l ) {
+			/* A cancelled FIFO or a local reuse can beat the post.
+			 * Pass on only the unexpired remainder of this turn. */
+			if ( q->standby && XS_IdleNow()<q->turnUntil &&
+			     xrtAtomic32Load(&q->open,XMEMORY_ACQUIRE)<q->standby->group->maxOpen &&
+			     XS_GenerationRetain(q->standby->group->gen) ) next=q->standby;
+			else q->turnUntil=0;
+			q->standbyTurn=next;
+		}
+	}
+	xrtSpinUnlock(&q->readyLock);
+	if ( next ) XS_PPostWake(next);
+}
+
 /* Lanes without an upstream, with a delayed head or with an idle peer
  * can request capacity. The ring shares no transactions or sockets.
  * Only the owner changes membership. The lock protects the ring links,
@@ -176,7 +215,7 @@ static void XS_PLeaveReady(XS_PLane* l)
 	xrtSpinLock(&q->readyLock);
 	bool head=q->ready==l;
 	XS_PUnlinkReady(l);
-	if ( head ) {
+	if ( head && !q->standbyTurn ) {
 		/* A cancelled or expired head must not strand its unclaimed turn. */
 		if ( q->turnUntil && q->ready &&
 		     xrtAtomic32Load(&q->open,XMEMORY_ACQUIRE)<q->ready->group->maxOpen &&
@@ -197,25 +236,33 @@ static void XS_PRefundLink(XS_PLink* p)
 	XS_PQuota* q=g->quota;
 	if ( !owner->opened && owner->waitHead ) XS_PJoinReady(owner);
 	bool single=g->maxOpen==1 && g->maxWait;
-	bool locked=single || p->handoff || xrtAtomic32Load(&q->readyCount,XMEMORY_ACQUIRE);
+	/* The owner can resume its own FIFO without a cross-worker post.
+	 * An explicit transfer already has a recipient. */
+	bool fallback=!owner->waitHead && !p->wakeOnClose;
+	xatomic32* interest=fallback ? &q->waiting : &q->readyCount;
+	bool locked=single || p->handoff || xrtAtomic32Load(interest,XMEMORY_ACQUIRE);
 	XS_PLane* l=NULL;
 	if ( locked ) xrtSpinLock(&q->readyLock);
 	uint32 before=XS_PRelease(g,p->trimClaimed);
 	if ( p->handoff ) --q->handingOff;
-	if ( locked || xrtAtomic32Load(&q->readyCount,XMEMORY_ACQUIRE) ) {
+	if ( locked || xrtAtomic32Load(interest,XMEMORY_ACQUIRE) ) {
 		if ( !locked ) xrtSpinLock(&q->readyLock);
 		l=q->ready;
 		if ( l ) {
 			if ( l==owner ) l=l->readyNext;
 			q->ready=l->group->maxOpen==1 ? l : l->readyNext;
-			if ( !XS_GenerationRetain(l->group->gen) ) l=NULL;
+		} else if ( fallback && q->standby ) {
+			l=q->standby;
+			q->standby=l->standbyNext;
 		}
-		if ( !l ) q->turnUntil=0;
+		if ( l && !XS_GenerationRetain(l->group->gen) ) l=NULL;
 		/* Generations can have different caps. Only the transition from
 		 * full to available for this waiter starts a turn. Further refunds
 		 * leave spare slots usable and must not extend the deadline. */
-		else if ( before==l->group->maxOpen )
+		if ( l && before==l->group->maxOpen ) {
+			q->standbyTurn=q->ready ? NULL : l;
 			q->turnUntil=XS_IdleNow()+XS_PROXY_TICK_MS;
+		}
 		xrtSpinUnlock(&q->readyLock);
 	}
 	if ( l ) XS_PPostWake(l);
@@ -229,20 +276,23 @@ static XS_PAdmission XS_PReserveHttp(XS_PLane* l, uint64 now)
 	XS_PGroup* g=l->group;
 	bool single=g->maxOpen==1 && g->maxWait;
 	XS_PQuota* q=g->quota;
-	if ( !single && !l->registered && (!g->maxWait || !xrtAtomic32Load(&q->readyCount,XMEMORY_ACQUIRE)) )
+	if ( !single && (!g->maxWait || !xrtAtomic32Load(&q->waiting,XMEMORY_ACQUIRE)) )
 		return XS_PReserve(g);
 	if ( xrtAtomic32Load(&q->open,XMEMORY_ACQUIRE)>=g->maxOpen ) return XS_P_GROUP_FULL;
 	xrtSpinLock(&q->readyLock);
 	XS_PAdmission result=XS_P_GROUP_FULL;
-	/* The single-slot pool designates a specific worker. In larger
-	 * pools any registered waiter can use the handoff. Competing dials
-	 * may still claim other free slots with the usual atomic limit. */
-	bool eligible=single ? q->ready==l : l->registered;
+	/* A new arrival can register after missing a standby turn. Keep
+	 * that turn with the notified FIFO until it drains or times out.
+	 * Other free slots remain available to competing dials. */
+	bool eligible=q->standbyTurn ? q->standbyTurn==l : (single ? q->ready==l : l->registered);
 	uint32 limit=g->maxOpen;
 	if ( !eligible && now<q->turnUntil ) --limit;
 	if ( XS_PAdmit(&q->open,limit) ) {
 		result=XS_PReserveStream(g);
-		if ( eligible || now>=q->turnUntil ) q->turnUntil=0;
+		if ( eligible || now>=q->turnUntil ) {
+			q->standbyTurn=NULL;
+			q->turnUntil=0;
+		}
 		if ( result==XS_P_GRANTED && l->registered ) XS_PUnlinkReady(l);
 	}
 	xrtSpinUnlock(&q->readyLock);
@@ -269,7 +319,10 @@ static void XS_PUnqueue(XS_PTx* t)
 	t->waitPrev=NULL;
 	t->waitNext=NULL;
 	--l->queued;
-	if ( !l->queued ) XS_PResetBacklog(l);
+	if ( !l->queued ) {
+		XS_PStandby(l,false);
+		XS_PResetBacklog(l);
+	}
 	if ( first ) {
 		/* A local reuse can beat the idle owner's wake. Keep its request
 		 * while both the backlog and the idle hint still exist. */
@@ -295,7 +348,10 @@ static int XS_PWait(XS_PTx* t, XS_PWaitKind kind, uint64 now)
 	if ( kind==XS_P_WAIT_DNS ) XS_PUnqueue(t);
 	else {
 		if ( !l->opened ) XS_PJoinReady(l);
-		if ( !l->queued ) l->queuedSince=now;
+		if ( !l->queued ) {
+			l->queuedSince=now;
+			XS_PStandby(l,true);
+		}
 		++l->queued;
 		t->waitPrev=l->waitTail;
 		*l->waitTail=t;

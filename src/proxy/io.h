@@ -18,6 +18,7 @@ struct XS_PLane {
 	struct XS_PLink* idle;
 	struct XS_PTx *waitHead, **waitTail;
 	struct XS_PLane *readyNext, *readyPrev;
+	struct XS_PLane *standbyNext, *standbyPrev;
 	xnetpost wake;
 	unsigned index, active, opened, idleProbe;
 	unsigned queued, shareProbe;

@@ -549,18 +549,28 @@ class Proxy(unittest.TestCase):
         self.assertEqual(self.exercise_queue_turn(300), ['/wait', '/late', '/queued'])
 
     def test_queue_pool_turn(self):
-        self.assertEqual(self.exercise_queue_turn(15, occupied=True), ['/wait', '/queued', '/late'])
+        self.assertEqual(self.exercise_queue_turn(15, held_on='late'), ['/wait', '/queued', '/late'])
 
     def test_queue_pool_stalled(self):
-        self.assertEqual(self.exercise_queue_turn(300, occupied=True), ['/wait', '/late', '/queued'])
+        self.assertEqual(self.exercise_queue_turn(300, held_on='late'), ['/wait', '/late', '/queued'])
 
     def test_queue_pool_close_turn(self):
         # The backend closes the link itself, so no reusable link can be donated.
-        self.assertEqual(self.exercise_queue_turn(15, occupied=True, close_upstream=True),
+        self.assertEqual(self.exercise_queue_turn(15, held_on='late', close_upstream=True),
                          ['/wait', '/queued', '/late'])
 
     def test_queue_pool_close_stalled(self):
-        self.assertEqual(self.exercise_queue_turn(300, occupied=True, close_upstream=True),
+        self.assertEqual(self.exercise_queue_turn(300, held_on='late', close_upstream=True),
+                         ['/wait', '/late', '/queued'])
+
+    def test_queue_busy_waiter_turn(self):
+        # The queued worker already owns a link occupied by a long request.
+        # A natural close must reach it even before the first demand sweep.
+        self.assertEqual(self.exercise_queue_turn(15, held_on='queued', close_upstream=True),
+                         ['/wait', '/queued', '/late'])
+
+    def test_queue_busy_waiter_stalled(self):
+        self.assertEqual(self.exercise_queue_turn(300, held_on='queued', close_upstream=True),
                          ['/wait', '/late', '/queued'])
 
     def configure_local_pause(self, pause_ms):
@@ -571,7 +581,14 @@ class Proxy(unittest.TestCase):
 XS_RequestResult RequestProc(XS_HttpReq* req) {
     (void)req;
     printf("local request started\n");
-    xrtSleep(PAUSE_MS);
+    // A system sleep can overshoot the entire 25 ms priority window.
+    // Keep the short test pause on the same monotonic clock as the proxy.
+    if (PAUSE_MS < 25) {
+        double until = xrtTimer() + PAUSE_MS / 1000.0;
+        while (xrtTimer() < until) {}
+    } else {
+        xrtSleep(PAUSE_MS);
+    }
     return XS_FALLBACK;
 }
 """.replace('PAUSE_MS', str(pause_ms)), encoding='utf8')
@@ -590,10 +607,10 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
                 self.assertIsNotNone(c.sock)
             yield clients
 
-    def exercise_queue_turn(self, pause_ms, *, occupied=False, close_upstream=False):
+    def exercise_queue_turn(self, pause_ms, *, held_on=None, close_upstream=False):
         # The other worker has an older waiter and is servicing a local
-        # request when a slot becomes available. In the two-slot case
-        # keep the other connection busy on the same worker as /late.
+        # request when a slot becomes available. Hold the second connection
+        # on either /late's worker or /queued's worker in the two-slot cases.
         order = []
         held = threading.Event()
         release = threading.Event()
@@ -617,17 +634,19 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
 
         self.back.RequestHandlerClass = OrderedBackend
         self.cfg['engine'].update(workers=2)
-        self.group.update(max_connections=2 if occupied else 1, queue_timeout=1000)
+        # Even client indices share /late's worker, odd ones share /queued's.
+        count = {None: 4, 'late': 5, 'queued': 6}[held_on]
+        self.group.update(max_connections=2 if held_on else 1, queue_timeout=1000)
         self.configure_local_pause(pause_ms)
-        with self.queue_clients(5 if occupied else 4) as clients:
+        with self.queue_clients(count) as clients:
             first, queued, late, busy = clients[:4]
-            if occupied:
-                clients[4].request('GET', '/held', headers={'Host': 'api.test'})
-                self.assertTrue(held.wait(2))
             first.request('GET', '/wait', headers={'Host': 'api.test'})
             self.assertTrue(self.back.entered.wait(1))
+            if held_on:
+                clients[-1].request('GET', '/held', headers={'Host': 'api.test'})
+                self.assertTrue(held.wait(2))
             queued.request('GET', '/queued', headers={'Host': 'api.test'})
-            time.sleep(.04)
+            time.sleep(.005 if held_on == 'queued' else .04)
             busy.request('GET', '/local.txt', headers={'Host': 'www.test'})
             self.wait_log(b'local request started')
             self.back.release.set()
@@ -635,9 +654,9 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
             self.assertEqual(self.get('/late', late)[0].status, 200)
             self.assertEqual(json.loads(queued.getresponse().read())[0], '/queued')
             self.assertEqual(busy.getresponse().read(), b'local')
-            if occupied:
+            if held_on:
                 release.set()
-                self.assertEqual(json.loads(clients[4].getresponse().read())[0], '/held')
+                self.assertEqual(json.loads(clients[-1].getresponse().read())[0], '/held')
         return order
 
     def test_queue_workers(self):

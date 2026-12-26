@@ -16,6 +16,7 @@ typedef struct XS_PQuota {
 	uint32 handingOff; /* Under readyLock, until the slot is refunded. */
 	xspinlock readyLock;
 	struct XS_PLane* ready;
+	struct XS_PLane *standby, *standbyTurn; /* Borrowed under readyLock while queued. */
 	uint64 turnUntil; /* Under readyLock. Prefer waiters for at most one free slot. */
 } XS_PQuota;
 
