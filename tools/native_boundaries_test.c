@@ -428,7 +428,9 @@ static void check_last_activity(void)
 	 * the very last connection. Try both serial orders and the race. */
 	for ( unsigned i = 0; i < 100; ++i ) {
 		XS_ServerInfo server = {0};
-		XS_ServerGeneration* gen = XS_GenerationCreate(&server);
+		uint64 cookie = XS_GenerationNextCookie();
+		XS_ServerGeneration* gen = XS_GenerationCreate(&server, cookie);
+		assert(cookie != 0 && gen && gen->iCookie == cookie);
 		uint32 before = xrtAtomic32Load(&finalized, XMEMORY_ACQUIRE);
 		assert(gen && XS_GenerationPublish(gen) && XS_GenerationRetain(gen));
 		assert(XS_GenerationConnectionAcquire(gen));
@@ -472,7 +474,7 @@ static void check_lifetimes(void)
 	assert(XS_ByteBudgetRelease(&shared_budget, 7));
 	for ( unsigned round = 0; round < 40; round++ ) {
 		XS_ServerInfo server = {0};
-		XS_ServerGeneration* generation = XS_GenerationCreate(&server);
+		XS_ServerGeneration* generation = XS_GenerationCreate(&server, XS_GenerationNextCookie());
 		xthread* threads[4];
 		assert(generation != NULL);
 		generation->iConnectionLimit = 2;

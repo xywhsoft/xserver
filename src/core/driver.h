@@ -151,17 +151,12 @@ static XS_HostInfo* XS_ServerHostAt(XS_ServerInfo* s, uint32 i)
 
 /* 启动先建立全部代供 Init 跨服务查找。重载只挂载私有候选，由 StageBegin 后的
  * Swap/Init 启用，失败统一交给 DiscardCandidate 回收已挂载的脚本。 */
-static bool XS_ServerPrepare(XS_ServerInfo* s, bool bindEndpoint,
+static bool XS_ServerPrepareScripts(XS_ServerInfo* s, XS_VHostTable* table, uint64 cookie,
 	bool (*continueReload)(void), char* error, size_t cap)
 {
 	/* 启动不安装检查器。重载只在准备步骤之间退出，已挂载的部分由调用方回滚。 */
 	bool initial = continueReload == NULL;
 	if ( !initial && !continueReload() ) return false;
-	XS_ServerGeneration* gen = s->Generation ? s->Generation : XS_GenerationCreate(s);
-	if ( !gen ) {
-		snprintf(error, cap, "generation create failed");
-		return false;
-	}
 	if ( !s->Enabled ) {
 		s->State = XS_RUN_STOPPED;
 		for ( uint32 i = 0; i <= s->HostCount; ++i ) XS_ServerHostAt(s, i)->State = XS_RUN_STOPPED;
@@ -176,7 +171,7 @@ static bool XS_ServerPrepare(XS_ServerInfo* s, bool bindEndpoint,
 		else snprintf(error, cap, "unknown class '%s'", s->Class);
 		return false;
 	}
-	if ( (http || ws) && !XS_VHostTableBuild(s, &gen->tVHosts, error, cap) ) return false;
+	if ( (http || ws) && !XS_VHostTableBuild(s, table, error, cap) ) return false;
 	uint32 count = !strcmp(s->Class, "mqtt") ? 0 : (http || ws ? s->HostCount + 1 : 1);
 	for ( uint32 i = 0; i < count; ++i ) {
 		XS_HostInfo* h = XS_ServerHostAt(s, i);
@@ -193,7 +188,7 @@ static bool XS_ServerPrepare(XS_ServerInfo* s, bool bindEndpoint,
 			return false;
 		}
 		if ( !initial && !continueReload() ) return false;
-		XS_ScriptRuntime* script = XS_ScriptCompile(h);
+		XS_ScriptRuntime* script = XS_ScriptCompile(h, cookie);
 		if ( !script ) {
 			snprintf(error, cap, "host '%s' script compile failed", h->Name);
 			return false;
@@ -204,11 +199,15 @@ static bool XS_ServerPrepare(XS_ServerInfo* s, bool bindEndpoint,
 			return false;
 		}
 		if ( initial ) XS_ScriptAttach(h, script);
-		else {
-			(void)XS_ScriptMountPrepared(h, script);
-		}
+		else (void)XS_ScriptMountPrepared(h, script);
 	}
-	if ( !initial && !continueReload() ) return false;
+	return true;
+}
+
+static bool XS_ServerStartPrepared(XS_ServerInfo* s, bool bindEndpoint, char* error, size_t cap)
+{
+	if ( !s->Enabled ) return true;
+	XS_Driver d = XS_DriverFor(s);
 	if ( d.Start && !d.Start(s, bindEndpoint, error, cap) ) {
 		XS_ServerDriverStop(s);
 		XS_ServerDriverUnit(s);
@@ -246,7 +245,7 @@ static bool XS_AssembleServers(XS_App* pApp)
 	/* 所有拓扑对象先建立 generation，ServiceInit 中跨 server 查找才能取得 lease。 */
 	for ( i = 0; i < pApp->ServerCount; i++ ) {
 		pServer = pApp->Servers[i];
-		if ( pServer->Generation == NULL && XS_GenerationCreate(pServer) == NULL ) {
+		if ( pServer->Generation == NULL && XS_GenerationCreate(pServer, XS_GenerationNextCookie()) == NULL ) {
 			printf("[xs] server '%s' generation create failed\n", pServer->Name);
 			return false;
 		}
@@ -254,7 +253,9 @@ static bool XS_AssembleServers(XS_App* pApp)
 	for ( i = 0; i < pApp->ServerCount; i++ ) {
 		pServer = pApp->Servers[i];
 		sErr[0] = '\0';
-		if ( !XS_ServerPrepare(pServer, true, NULL, sErr, sizeof(sErr)) ) {
+		XS_ServerGeneration* gen = pServer->Generation;
+		if ( !XS_ServerPrepareScripts(pServer, &gen->tVHosts, gen->iCookie, NULL, sErr, sizeof(sErr)) ||
+		     !XS_ServerStartPrepared(pServer, true, sErr, sizeof(sErr)) ) {
 			printf("[xs] server '%s': %s\n", pServer->Name, sErr);
 			return false;
 		}

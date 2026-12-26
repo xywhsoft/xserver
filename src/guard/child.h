@@ -3,13 +3,12 @@
 
 /* A script slot survives reload until the LAST user of that specific script
  * releases it. Assembly and the single reload controller are serial writers. */
-static void XS_GRegisterScript(XS_ScriptRuntime* r, const char* path, unsigned char* digest)
+static void XS_GRegisterScript(XS_ScriptRuntime* r, const char* path, unsigned char* digest, uint64 cookie)
 {
 	for ( unsigned i=0; i<XS_GUARD_SCRIPTS; ++i ) {
 		XS_GScript* d = &g_GuardBus->scripts[i];
 		if ( XS_GREAD(d->id) ) continue;
-		XS_ServerGeneration* gen = r->pHost->Server->Generation;
-		d->cookie = gen ? gen->iCookie : 0;
+		d->cookie = cookie;
 		d->request = (uintptr_t)r->procRequest;
 		d->data = (uintptr_t)r->procEventData;
 		d->init = (uintptr_t)r->procInit;

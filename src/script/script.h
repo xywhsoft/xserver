@@ -69,7 +69,7 @@ static void XS_ScriptSetReadHook(XS_ScriptReadHookProc procRead, void* pContext)
 }
 
 static void XS_GTrackCallback(XS_ScriptRuntime* script, XS_ScriptRuntime* context, const char* callback);
-static void XS_GRegisterScript(XS_ScriptRuntime* script, const char* path, unsigned char* digest);
+static void XS_GRegisterScript(XS_ScriptRuntime* script, const char* path, unsigned char* digest, uint64 cookie);
 
 #define XS_ScriptEnter(runtime) XS_ScriptEnterAt((runtime),__func__)
 static XS_ScriptRuntime* XS_ScriptEnterAt(XS_ScriptRuntime* pRuntime, const char* callback)
@@ -246,7 +246,7 @@ static void XS_SiteSourcesUnit(void)
 }
 
 /* 编译（不挂载不初始化）；失败返回 NULL。热重载先编译、成功才换代 = 回滚语义 */
-static XS_ScriptRuntime* XS_ScriptCompile(XS_HostInfo* pHost)
+static XS_ScriptRuntime* XS_ScriptCompile(XS_HostInfo* pHost, uint64 cookie)
 {
 	unsigned char digest[32] = {0};
 	str sDevPath;
@@ -349,7 +349,7 @@ static XS_ScriptRuntime* XS_ScriptCompile(XS_HostInfo* pHost)
 	xrtAtomic32Init(&pRuntime->tInitialized, 0);
 	xrtAtomic32Init(&pRuntime->tUnitCalled, 0);
 	xrtAtomic32Init(&pRuntime->tOwnerReleased, 0);
-	if ( g_GuardBus ) XS_GRegisterScript(pRuntime,sDevPath,digest);
+	if ( g_GuardBus ) XS_GRegisterScript(pRuntime, sDevPath, digest, cookie);
 
 	printf("[xs] script loaded: %s (%.1f KB gen %llu)\n", sDevPath, (double)iSize / 1024.0,
 		(unsigned long long)pRuntime->tGeneration);

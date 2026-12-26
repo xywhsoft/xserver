@@ -235,7 +235,20 @@ static void XS_GenerationReaperUnit(void)
 	memset(&g_XS_GenerationReaper, 0, sizeof(g_XS_GenerationReaper));
 }
 
-static XS_ServerGeneration* XS_GenerationCreate(XS_ServerInfo* pServer)
+/* 为脚本诊断预留代号，重载在整批脚本编译通过后才创建实际的代。 */
+static uint64 XS_GenerationNextCookie(void)
+{
+	uint64 cookie = xrtAtomic64FetchAdd(
+		&g_XS_ServerGenerationCookie, 1, XMEMORY_RELAXED) + 1u;
+	/* 0 专门表示“没有选择 cookie”；仅理论上的 2^64 回绕需要跳过。 */
+	if ( cookie == 0 ) {
+		cookie = xrtAtomic64FetchAdd(
+			&g_XS_ServerGenerationCookie, 1, XMEMORY_RELAXED) + 1u;
+	}
+	return cookie;
+}
+
+static XS_ServerGeneration* XS_GenerationCreate(XS_ServerInfo* pServer, uint64 cookie)
 {
 	XS_ServerGeneration* pGeneration =
 		(XS_ServerGeneration*)xrtCalloc(1, sizeof(XS_ServerGeneration));
@@ -263,13 +276,7 @@ static XS_ServerGeneration* XS_GenerationCreate(XS_ServerInfo* pServer)
 		if ( pLimit != NULL && xrtValueGetInt(pLimit, &iLimit) && iLimit > 0 && iLimit <= UINT32_MAX )
 			pGeneration->iConnectionLimit = (uint32)iLimit;
 	}
-	pGeneration->iCookie = xrtAtomic64FetchAdd(
-		&g_XS_ServerGenerationCookie, 1, XMEMORY_RELAXED) + 1u;
-	/* 0 专门表示“没有选择 cookie”；仅理论上的 2^64 回绕需要跳过。 */
-	if ( pGeneration->iCookie == 0 ) {
-		pGeneration->iCookie = xrtAtomic64FetchAdd(
-			&g_XS_ServerGenerationCookie, 1, XMEMORY_RELAXED) + 1u;
-	}
+	pGeneration->iCookie = cookie;
 	xrtAtomic32Init(&pGeneration->tRetired, 0);
 	xrtAtomic32Init(&pGeneration->tConnections, 0);
 	xrtAtomic32Init(&pGeneration->tActivities, 1);

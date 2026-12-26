@@ -302,10 +302,77 @@ def interrupted_preparation(exe, packed, shutdown):
                     pass
         assert site.proc.returncode == 0, site.log()
         trace = site.log()
-        assert trace.count("generation finalized:") == (2 if shutdown else 3), trace
+        assert trace.count("generation finalized:") == (1 if shutdown else 2), trace
         if shutdown:
             assert "Shutdown cancelled active reload" in trace, trace
         assert "candidate failed:" not in trace, trace
+
+
+def failed_batch_preparation(exe, packed):
+    # A slow ServiceUnit keeps the reaper busy. A late script error must leave
+    # the other retirement slot available for an immediate, corrected batch.
+    from test_guard import Site
+    with tempfile.TemporaryDirectory(prefix="xs-compile-rollback-") as raw:
+        site = Site(exe, Path(raw))
+        release = Path(raw) / "release.flag"
+        command = (ROOT / "release/script/http_main.c").read_text(encoding="utf8")
+        unit = "void ServiceUnit(XS_HostInfo* pHost)\n{"
+        assert unit in command
+        (site.site / "app.c").write_text(command.replace(unit, unit + """
+    if (!g_ReloadCount) {
+        puts("Holding first Unit");
+        fflush(stdout);
+        for (int i = 0; i < 3000; ++i) {
+            FILE *flag = fopen(RELEASE_FILE, "rb");
+            if (flag) { fclose(flag); break; }
+            xrtSleep(10);
+        }
+        puts("Released first Unit");
+        fflush(stdout);
+    }
+""".replace("RELEASE_FILE", json.dumps(release.as_posix()))), encoding="utf8")
+        (site.site / "bad.c").write_text("int broken( {", encoding="utf8")
+        site.service.update(name="main", idle_timeout=0)
+        site.data = {"engine": {"workers": 2, "retired_limit": 2}, "services": [site.service]}
+
+        def reload_all_now():
+            return wait_reload(site.port, submit_reload(site.port, "/reload-all"))
+
+        with site.running(packed=packed, ready=False):
+            site.wait("[xs] running")
+            if packed:
+                site.config = Path(raw) / "xs.json"
+            try:
+                assert reload_all_now()["status"] == "succeeded"
+                site.wait("Holding first Unit")
+                extra = dict(site.service, name="extra", port=free_port())
+                last = dict(site.service, name="last", port=free_port(),
+                            host_default=dict(site.service["host_default"], devfile="bad.c"))
+                while last["port"] == extra["port"]:
+                    last["port"] = free_port()
+                site.data["services"].extend([extra, last])
+                site.save()
+                result = reload_all_now()
+                assert result["status"] == "failed" and "script compile failed" in result["message"], result
+                assert "server 'extra' http bound" not in site.log(), site.log()
+                with admitted_http(site.port):
+                    pass
+
+                last["host_default"]["devfile"] = "app.c"
+                site.save()
+                result = reload_all_now()
+                assert result["status"] == "succeeded", result
+                for port in (site.port, extra["port"], last["port"]):
+                    with admitted_http(port):
+                        pass
+                assert "Released first Unit" not in site.log(), site.log()
+                # Both real replacements still count against the budget.
+                result = wait_reload(site.port, submit_reload(site.port, "/reload-svr"))
+                assert result["status"] == "failed" and "retired generation budget" in result["message"], result
+            finally:
+                release.touch()
+        assert site.proc.returncode == 0, site.log()
+        assert site.log().count("generation finalized:") == 5, site.log()
 
 
 def retirement_preflight(exe, packed):
@@ -485,8 +552,9 @@ def main():
             interrupted_preparation(args.exe.resolve(), packed, shutdown)
     print("PASS superseded preparation, shutdown cancellation and generation cleanup")
     for packed in (False, True):
+        failed_batch_preparation(args.exe.resolve(), packed)
         retirement_preflight(args.exe.resolve(), packed)
-    print("PASS host/server/all retirement budget preflight and recovery")
+    print("PASS failed batch rollback, host/server/all retirement budget preflight and recovery")
     for packed in (False, True):
         head_limits_and_retirement(args.exe.resolve(), packed)
     print("PASS HTTP/TLS head limits, concurrent file downloads and retiring TLS deadlines")

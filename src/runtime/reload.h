@@ -836,31 +836,54 @@ static void XS_ReloadInitializeCandidateScripts(
 	}
 }
 
-static void XS_ReloadDiscardCandidateScripts(XS_ServerInfo* pServer)
+typedef struct XS_ReloadPlanItem {
+	XS_ServerInfo*	pOld;
+	XS_ServerInfo*	pNew;
+	XS_VHostTable	tVHosts;
+	uint64		iCookie;
+	bool		bReuse;
+	bool		bHandoff;
+	bool		bHandedOff;
+	bool		bActivated;
+} XS_ReloadPlanItem;
+
+/* 脚本和路由表在计划中私有持有，不向驱动、拓扑或回收线程发布。 */
+static bool XS_ReloadPrepareScripts(XS_ReloadPlanItem* item, char* error, size_t cap)
 {
-	uint32 i;
-
-	if ( pServer == NULL ) return;
-	XS_GenerationDiscard((XS_ServerGeneration*)pServer->Generation);
-	for ( i = 0; i < 1 + pServer->HostCount; i++ ) {
-		XS_HostInfo* pHost = XS_ServerHostAt(pServer, i);
-		XS_ScriptRuntime* pRuntime = (XS_ScriptRuntime*)pHost->Runtime;
-
-		if ( pRuntime != NULL ) XS_ScriptDiscardMountedPrepared(pHost, pRuntime);
-	}
+	item->iCookie = XS_GenerationNextCookie();
+	return XS_ServerPrepareScripts(item->pNew, &item->tVHosts, item->iCookie,
+		XS_ReloadCanPrepare, error, cap);
 }
 
-static void XS_ReloadDiscardCandidate(XS_ServerInfo* pServer)
+static bool XS_ReloadPrepareDriver(XS_ReloadPlanItem* item, char* error, size_t cap)
 {
-	if ( pServer == NULL ) return;
-	if ( pServer->Generation == NULL ) {
+	if ( !XS_ReloadCanPrepare() ) return false;
+	XS_ServerGeneration* gen = XS_GenerationCreate(item->pNew, item->iCookie);
+	if ( !gen ) {
+		snprintf(error, cap, "generation create failed");
+		return false;
+	}
+	gen->tVHosts = item->tVHosts;
+	memset(&item->tVHosts, 0, sizeof(item->tVHosts));
+	return XS_ServerStartPrepared(item->pNew, !item->bHandoff, error, cap);
+}
+
+static void XS_ReloadDiscardCandidate(XS_ReloadPlanItem* item)
+{
+	XS_ServerInfo* pServer = item->pNew;
+	if ( !pServer ) return;
+	XS_GenerationDiscard(pServer->Generation);
+	for ( uint32 i = 0; i <= pServer->HostCount; i++ ) {
+		XS_HostInfo* pHost = XS_ServerHostAt(pServer, i);
+		if ( pHost->Runtime ) XS_ScriptDiscardMountedPrepared(pHost, pHost->Runtime);
+	}
+	if ( !pServer->Generation ) {
+		/* 编译未完成，尚无异步引用或 Init，直接释放计划持有的资源。 */
+		XS_VHostTableUnit(&item->tVHosts);
 		XS_ConfigServerFree(pServer);
 		return;
 	}
-	XS_ReloadDiscardCandidateScripts(pServer);
-	if ( pServer->Runtime != NULL ) {
-		XS_ServerDriverStop(pServer);
-	}
+	if ( pServer->Runtime ) XS_ServerDriverStop(pServer);
 	(void)XS_GcRetireServer(pServer, true);
 }
 
@@ -869,6 +892,7 @@ static bool XS_ReloadServerNow(XS_App* pApp, const char* sName)
 	XS_ServerInfo* pOld = NULL;
 	XS_ServerInfo* pNew;
 	XS_App tFresh = {0};
+	XS_ReloadPlanItem tPlan = {0};
 	xvalue* pOldRoot = NULL;
 	char sErr[256];
 	uint32 i;
@@ -931,24 +955,24 @@ static bool XS_ReloadServerNow(XS_App* pApp, const char* sName)
 	tFresh.Servers[i] = NULL;
 	pNew->Engine = pApp->Engine;
 	sErr[0] = '\0';
-	if ( !XS_ServerPrepare(pNew, !bHandoff, XS_ReloadCanPrepare, sErr, sizeof(sErr)) ) {
+	tPlan.pNew = pNew;
+	tPlan.bHandoff = bHandoff;
+	if ( !XS_ReloadPrepareScripts(&tPlan, sErr, sizeof(sErr)) ||
+	     !XS_ReloadPrepareDriver(&tPlan, sErr, sizeof(sErr)) ) {
 		if ( XS_ReloadCanPrepare() ) {
 			printf("[xs] server reload '%s': candidate failed: %s; old generation unchanged\n",
 				sName, sErr);
 			XS_ReloadSetError(sErr);
 		}
-		XS_ReloadDiscardCandidate(pNew);
 		goto Done;
 	}
 	/* 越过 staging、执行 Swap/Init 前再做一次无副作用槽位预检。 */
 	if ( !(bHandoff ? XS_ServerDriverCanHandoff(pOld, pNew) :
 	       XS_ServerDriverCanActivate(pNew)) ) {
 		XS_ReloadSetError("listener preflight failed before script staging");
-		XS_ReloadDiscardCandidate(pNew);
 		goto Done;
 	}
 	if ( !XS_ReloadStageBegin(1) ) {
-		XS_ReloadDiscardCandidate(pNew);
 		goto Done;
 	}
 	XS_ReloadInitializeCandidateScripts(pNew, pOld);
@@ -979,7 +1003,6 @@ static bool XS_ReloadServerNow(XS_App* pApp, const char* sName)
 			sName);
 		if ( g_XS_ReloadCurrent != NULL && !g_XS_ReloadCurrent->bSuperseded )
 			XS_ReloadSetError("topology/listener handoff failed");
-		XS_ReloadDiscardCandidate(pNew);
 		goto Done;
 	}
 	if ( !bHandoff ) XS_ReloadRememberPort(pOld);
@@ -991,19 +1014,11 @@ static bool XS_ReloadServerNow(XS_App* pApp, const char* sName)
 	bOk = true;
 
 Done:
+	if ( !bOk ) XS_ReloadDiscardCandidate(&tPlan);
 	XS_ConfigFree(&tFresh);
 	xsServerRelease(pOld);
 	return bOk;
 }
-
-typedef struct XS_ReloadPlanItem {
-	XS_ServerInfo*	pOld;
-	XS_ServerInfo*	pNew;
-	bool		bReuse;
-	bool		bHandoff;
-	bool		bHandedOff;
-	bool		bActivated;
-} XS_ReloadPlanItem;
 
 /* reload-all 是一份不可变配置 revision 的整批事务：所有候选先完成，任何失败
  * 都不改拓扑；最后在一个 topology 写锁内完成全部 listener handoff 和数组换槽。 */
@@ -1108,14 +1123,13 @@ static bool XS_ReloadAllAtomicNow(XS_App* pApp)
 		pNew->Engine = pApp->Engine;
 		pPlan[i].pNew = pNextTopology[i] = pNew;
 		sErr[0] = 0;
-		if ( !XS_ServerPrepare(pNew, !pPlan[i].bHandoff, XS_ReloadCanPrepare, sErr, sizeof(sErr)) ) {
-			if ( XS_ReloadCanPrepare() ) {
-				printf("[xs] reload all: candidate '%s' failed: %s; active revision unchanged\n",
-					pNew->Name, sErr);
-				XS_ReloadSetError(sErr);
-			}
-			goto Done;
-		}
+		if ( !XS_ReloadPrepareScripts(&pPlan[i], sErr, sizeof(sErr)) ) goto CandidateFailed;
+	}
+	/* 整批编译通过后才创建代、绑定端口。尾部脚本失败不会占用退役额度。 */
+	for ( i = 0; i < iDesired; i++ ) {
+		if ( pPlan[i].bReuse ) continue;
+		sErr[0] = 0;
+		if ( !XS_ReloadPrepareDriver(&pPlan[i], sErr, sizeof(sErr)) ) goto CandidateFailed;
 		if ( pPlan[i].bHandoff ) {
 			if ( !XS_ServerDriverCanHandoff(pPlan[i].pOld, pPlan[i].pNew) ) break;
 		} else if ( !XS_ServerDriverCanActivate(pPlan[i].pNew) ) {
@@ -1219,11 +1233,18 @@ static bool XS_ReloadAllAtomicNow(XS_App* pApp)
 		(unsigned long long)(g_XS_ReloadCurrent != NULL ? g_XS_ReloadCurrent->iRevision : 0),
 		iDesired);
 	bOk = true;
+	goto Done;
 
+CandidateFailed:
+	if ( XS_ReloadCanPrepare() ) {
+		printf("[xs] reload all: candidate '%s' failed: %s; active revision unchanged\n",
+			pPlan[i].pNew->Name, sErr);
+		XS_ReloadSetError(sErr);
+	}
 Done:
 	if ( !bOk && pPlan != NULL ) {
 		for ( i = 0; i < iDesired; i++ ) {
-			if ( pPlan[i].pNew != NULL ) XS_ReloadDiscardCandidate(pPlan[i].pNew);
+			XS_ReloadDiscardCandidate(&pPlan[i]);
 		}
 	}
 	if ( pCurrent != NULL ) {
