@@ -256,6 +256,42 @@ static int XS_GProbeResponse(XS_GProbe* p, const XS_GuardTarget* t, bool eof)
 	return 0;
 }
 
+/* Drive at most one TLS record budget per target and turn. When that
+ * budget is exhausted, the next records (including close_notify) may
+ * already be queued. A TCP FIN must not preempt their processing. */
+static int XS_GProbeTlsTurn(XS_GProbe* p)
+{
+	xtlssession* tls=p->tls;
+	size_t used=0;
+	xtlsstate state=xrtTlsSessionState(tls);
+	if ( state==XTLS_STATE_CLOSED ) return p->sent==p->size ? 1 : -1;
+	if ( state!=XTLS_STATE_CLOSING &&
+		(!xrtTlsSessionFeedSize(tls) || (xrtTlsSessionWait(tls)&XTLS_WAIT_INPUT)) ) {
+		unsigned char buf[16384];
+		xnetresult net=xrtNetSocketRecv(p->socket,buf,sizeof(buf),&used);
+		if ( net==XNET_RESULT_OK ) {
+			if ( xrtTlsSessionFeed(tls,buf,used)!=XTLS_OK ) return -1;
+		} else if ( net!=XNET_RESULT_AGAIN ) return -1;
+	}
+	if ( xrtTlsClientDrive(tls)==XTLS_ERROR ) return -1;
+	if ( xrtTlsSessionState(tls)==XTLS_STATE_READY && p->sent<p->size ) {
+		xtlsresult rc=xrtTlsSessionWrite(tls,p->out+p->sent,p->size-p->sent,&used);
+		if ( rc==XTLS_OK ) p->sent+=used;
+		else if ( rc!=XTLS_AGAIN ) return -1;
+	}
+	if ( xrtTlsSessionSendSize(tls) ) {
+		/* Finished and the request often occupy separate spans. Send both
+		 * in one nonblocking call and retain any short-write suffix. */
+		xnetspan spans[4];
+		size_t count=xrtTlsSessionSendSpans(tls,spans,4);
+		if ( !count ) return -1;
+		xnetresult net=xrtNetSocketSendVec(p->socket,spans,count,&used);
+		if ( net==XNET_RESULT_AGAIN ) return 0;
+		if ( net!=XNET_RESULT_OK || !xrtTlsSessionSendConsume(tls,used) ) return -1;
+	}
+	return p->sent==p->size ? 1 : 0;
+}
+
 static int XS_GProbeTurn(XS_GProbe* p, const XS_GuardTarget* t)
 {
 	if ( !p->connected ) {
@@ -270,31 +306,22 @@ static int XS_GProbeTurn(XS_GProbe* p, const XS_GuardTarget* t)
 		if ( n<0 || xrtNetSocketFinishConnect(p->socket)!=XNET_RESULT_OK ) return -1;
 		p->connected=true;
 	}
-	bool eof=false;
-	size_t used=0;
+	/* At the exact buffer limit a close-delimited reply can still be
+	 * waiting for EOF. One more byte is overflow, never part of the reply. */
+	unsigned char extra;
+	size_t room=sizeof(p->in)-p->received, used=0;
+	unsigned char* dst=room ? p->in+p->received : &extra;
+	bool eof;
 	if ( p->tls ) {
-		unsigned char buf[16384];
-		xnetresult net=xrtNetSocketRecv(p->socket,buf,sizeof(buf),&used);
-		if ( net==XNET_RESULT_OK ) {
-			if ( xrtTlsSessionFeed(p->tls,buf,used)!=XTLS_OK ) return -1;
-		} else if ( net!=XNET_RESULT_AGAIN ) return -1;
-		if ( xrtTlsClientDrive(p->tls)==XTLS_ERROR ) return -1;
-		if ( xrtTlsSessionState(p->tls)==XTLS_STATE_READY && p->sent<p->size ) {
-			if ( xrtTlsSessionWrite(p->tls,p->out+p->sent,p->size-p->sent,&used)!=XTLS_OK ) return -1;
-			p->sent+=used;
-		}
-		if ( xrtTlsSessionSendSize(p->tls) ) {
-			xnetspan span;
-			if ( !xrtTlsSessionSendFront(p->tls,&span) ) return -1;
-			net=xrtNetSocketSend(p->socket,span.Data,span.Size,&used);
-			if ( net==XNET_RESULT_AGAIN ) return 0;
-			if ( net!=XNET_RESULT_OK || !xrtTlsSessionSendConsume(p->tls,used) ) return -1;
-		}
-		if ( p->sent<p->size ) return 0;
-		xtlsresult rc=xrtTlsSessionRead(p->tls,p->in+p->received,sizeof(p->in)-p->received,&used);
+		int ready=XS_GProbeTlsTurn(p);
+		if ( ready<=0 ) return ready;
+		xtlsresult rc=xrtTlsSessionRead(p->tls,dst,room ? room : 1,&used);
 		if ( rc==XTLS_AGAIN ) return 0;
 		if ( rc==XTLS_ERROR ) return -1;
-		eof=rc==XTLS_CLOSED;
+		/* Read returns OK for the last plaintext even when the same drive
+		 * authenticated close_notify. Only mark EOF after draining it. */
+		eof=rc==XTLS_CLOSED || (xrtTlsSessionState(p->tls)==XTLS_STATE_CLOSED &&
+			!xrtTlsSessionPlainSize(p->tls));
 	} else {
 		if ( p->sent<p->size ) {
 			xnetresult rc=xrtNetSocketSend(p->socket,p->out+p->sent,p->size-p->sent,&used);
@@ -303,14 +330,20 @@ static int XS_GProbeTurn(XS_GProbe* p, const XS_GuardTarget* t)
 			p->sent+=used;
 			if ( p->sent<p->size ) return 0;
 		}
-		xnetresult rc=xrtNetSocketRecv(p->socket,p->in+p->received,sizeof(p->in)-p->received,&used);
+		xnetresult rc=xrtNetSocketRecv(p->socket,dst,room ? room : 1,&used);
 		if ( rc==XNET_RESULT_AGAIN ) return 0;
 		eof=rc==XNET_RESULT_CLOSED;
 		if ( !eof && rc!=XNET_RESULT_OK ) return -1;
 	}
-	if ( !eof ) p->received+=used;
+	if ( used>room ) return -1;
+	p->received+=used;
 	int result=XS_GProbeResponse(p,t,eof);
-	return !result && (eof || p->received==sizeof(p->in)) ? -1 : result;
+	if ( result ) return result;
+	if ( eof ) return -1;
+	if ( p->received<sizeof(p->in) ) return 0;
+	/* A full buffer can wait only for EOF, never for more payload. */
+	if ( (t->kind!=G_HTTP && t->kind!=G_HTTPS) || !t->checkBody ) return -1;
+	return XS_GProbeResponse(p,t,true)==1 ? 0 : -1;
 }
 
 #endif

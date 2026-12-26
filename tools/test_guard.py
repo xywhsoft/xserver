@@ -575,12 +575,18 @@ def make_test_ca(site):
     return True
 
 
-def tls_probe(s):
+def prepare_https(s):
     if not make_test_ca(s.site):
         return False
     s.service.update(tls=True, port_tls=port(), ip_tls='127.0.0.1')
     s.service['host_default'].update(tls_cert='server.pem', tls_key='server.key')
     s.guard['probes']['targets'][0].update(type='https', ca='ca.pem', host='localhost')
+    return True
+
+
+def tls_probe(s):
+    if not prepare_https(s):
+        return False
     shutil.copyfile(ROOT / 'release/script/ws_main.c', s.site / 'ws.c')
     s.data['services'].append({'class': 'ws', 'name': 'secure', 'ip': '127.0.0.1',
                                'port': port(), 'tls': True, 'port_tls': port(),
@@ -590,11 +596,39 @@ def tls_probe(s):
     with s.running():
         s.wait('probe ok service=http', timeout=5)
         s.wait('probe ok service=secure', timeout=5)
-        assert 'probe failed' not in s.log()
+        assert 'probe failed' not in s.log(), s.log()
     s.guard['probes']['targets'][0]['host'] = 'wrong.example'
     with s.running():
         s.wait('incident=probe_failure', timeout=6)
-        assert 'probe ok service=http' not in s.log()
+        assert 'probe ok service=http' not in s.log(), s.log()
+
+
+def tls_close_delimited(s):
+    if not prepare_https(s):
+        return False
+    # Use the production timeout for framing checks. tls_probe covers the short deadline.
+    del s.guard['probes']['timeout']
+    s.guard['probes']['targets'][0]['action'] = 'log'
+    # Without a length, the last plaintext and close_notify can arrive in
+    # the same read. Keep each individual field below the HTTP line limit.
+    head = 'HTTP/1.1 200 OK\r\nConnection: close\r\n'
+    tail = '\r\nready'
+    padded = head + ('X-Pad: ' + 'x' * 6000 + '\r\n') * 2 + 'X-End: '
+    pad = 'y' * (16384 - len(padded + '\r\n' + tail))
+    exact = padded + pad + '\r\n' + tail
+    overflow = padded + pad + 'y\r\n' + tail
+    assert len(exact) == 16384 and len(overflow) == 16385
+    for reply, valid in [(head + tail, True), (exact, True), (overflow, False),
+                         (head + 'Content-Length: 6\r\n' + tail, False)]:
+        script = SCRIPT.replace(r'"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nready"', json.dumps(reply))
+        assert script != SCRIPT
+        (s.site / 'app.c').write_text(script, encoding='utf8')
+        with s.running():
+            ok = 'probe ok service=http'
+            failed = 'probe failed service=http'
+            s.wait(ok if valid else failed + ' reason=protocol', timeout=5)
+            trace = s.log()
+            assert (failed if valid else ok) not in trace, (len(reply), trace)
 
 
 def timer_cancel_pressure(s):
@@ -882,7 +916,8 @@ def main():
     args = parser.parse_args()
     cases = [config_checks, lifecycle, stalled, partial, service_checks, probe_after_dump, reload_checks,
              reload_queue, relative_config, protocols, packed, startup_failure, progress, parent_death, startup_timeout,
-             retention, chunked, informational, tls_probe, worker_policy, worker_progress, stop_backoff, disabled, timer_owner, shutdown_order, init_timers,
+             retention, chunked, informational, tls_probe, tls_close_delimited, worker_policy, worker_progress,
+             stop_backoff, disabled, timer_owner, shutdown_order, init_timers,
              timer_unlink, timer_cancel_pressure, timer_cancel_cross_worker, timer_retirement_pressure,
              init_timer_pressure, init_timer_shutdown]
     if b'xmqtt' in subprocess.check_output([args.exe.resolve(), '--version']):
