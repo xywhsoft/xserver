@@ -1,5 +1,5 @@
 Source: xrt extlibs/xws-group
-Snapshot: cd88d331042c4b861e54ee7f45f4827435dddcf5
+Snapshot: 167ffc13ef02e07d5382a7092252ec3fe0a17667
 Upstream source bytes and SHA256 are recorded in ../xrt_sources.lock.json.
 Native sources, public headers and module configuration are vendored.
 Native module sources compile separately; single-header implementations are not used.
