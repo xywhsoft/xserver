@@ -809,6 +809,19 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
                 super().do_GET()
 
         self.back.RequestHandlerClass = Busy
+        # Four initial connections and a spare for a replacement. Starting
+        # an OS thread during handoff can outlast the entire busy window.
+        # Keep the fifth handler available to expose over-admission too.
+        pool = self.stack.enter_context(concurrent.futures.ThreadPoolExecutor(max_workers=5))
+        ready = threading.Barrier(6, timeout=10)
+        jobs = [pool.submit(ready.wait) for _ in range(5)]
+        ready.wait()
+        for job in jobs:
+            job.result()
+        self.back.process_request = lambda sock, addr: pool.submit(
+            self.back.process_request_thread, sock, addr)
+
+
         self.cfg['engine'].update(workers=2)
         self.group.update(max_connections=4, max_waiting=96, queue_timeout=5000)
         with self.queue_clients(96) as clients:
