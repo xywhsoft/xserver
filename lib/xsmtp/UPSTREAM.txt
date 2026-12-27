@@ -1,5 +1,5 @@
 Source: xrt extlibs/xsmtp
-Snapshot: 0f74592c2f834d8016953bdb8d6faf543757841f
+Snapshot: 0d1820f4e92b8d8aa08f465ca2290530f33c06e8
 Upstream source bytes and SHA256 are recorded in ../xrt_sources.lock.json.
 Native sources, public headers and module configuration are vendored.
 Native module sources compile separately; single-header implementations are not used.
