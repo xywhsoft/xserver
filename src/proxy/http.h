@@ -16,8 +16,8 @@ typedef struct XS_PLink {
 	XS_PWire wire;
 	xnetaddr address;
 	XS_PTx* tx;
-	uint64 expires, turnEnd;
-	unsigned site, refs, served, sample;
+	uint64 expires, turnEnd, sample;
+	unsigned site, refs, served;
 	bool connected, eof, closed, paused, trimClaimed, handoff;
 } XS_PLink;
 
@@ -308,8 +308,8 @@ static XS_PAdmission XS_PReserveHttp(XS_PLane* l, uint64 now)
 /* Queue drain or a change in slot ownership invalidates both samples. */
 static void XS_PResetBacklog(XS_PLane* l)
 {
-	++l->sample;
-	l->returning=l->productive=0;
+	XS_PClearReturns(&l->returns);
+	l->productive=0;
 	if ( xrtAtomic64Load(&l->backlog,XMEMORY_RELAXED) )
 		xrtAtomic64Store(&l->backlog,0,XMEMORY_RELAXED);
 }
@@ -493,9 +493,12 @@ static void XS_PSampleBacklog(XS_PLane* l, uint64 now)
 	/* A tunnel, pending handshake or slow response occupies a slot
 	 * without serving the FIFO. Only count distinct reusable links
 	 * that actually returned during the observation interval. */
-	l->productive=full ? l->returning : 0;
-	l->returning=0;
-	++l->sample;
+	if ( l->opened<3 ) return;
+	if ( full ) l->productive=XS_PSampleReturns(&l->returns);
+	else {
+		l->productive=0;
+		XS_PClearReturns(&l->returns);
+	}
 }
 
 /* Inspect at most one peer per sweep. Only move a slot when the peer
@@ -519,6 +522,8 @@ static bool XS_PShareSlot(XS_PLink* p)
 	     (uint64)queued*(productive-1)<(uint64)l->queued*(opened+1) ||
 	     !xrtAtomic64CompareExchange(&peer->backlog,&load,0,XMEMORY_RELAXED,XMEMORY_RELAXED) )
 		return false;
+	/* Do not reuse this evidence while the close is pending. */
+	XS_PClearReturns(&l->returns);
 	p->wakeOnClose=peer;
 	return true;
 }
@@ -543,10 +548,8 @@ static void XS_PReturn(XS_PTx* t, bool reuse)
 		uint32 cached=xrtAtomic32Load(&l->cached,XMEMORY_RELAXED);
 		if ( reuse && !p->eof && !XS_GenerationIsRetired(g->gen) && cached<g->maxIdle &&
 		     !xrtNetBufSize(XS_PInput(p->wire)) && XS_PWatchStart(l,&p->watch,XS_PIdle) ) {
-			if ( l->waitHead && l->opened>=3 && p->sample!=l->sample ) {
-				p->sample=l->sample;
-				++l->returning;
-			}
+			if ( l->waitHead && l->opened>=3 )
+				XS_PRecordReturn(&l->returns,&p->sample);
 			p->expires=now+g->idleMs;
 			p->prev=&l->idle;
 			p->next=l->idle;

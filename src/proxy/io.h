@@ -3,6 +3,7 @@
 
 #include "config.h"
 #include "wire.h"
+#include "returns.h"
 
 /* The list and cursor belong exclusively to one engine worker. Removing
  * another node from a synchronous close callback also repairs the cursor. */
@@ -22,7 +23,8 @@ struct XS_PLane {
 	xnetpost wake;
 	unsigned index, active, opened, idleProbe;
 	unsigned queued, shareProbe;
-	unsigned sample, returning, productive;
+	unsigned productive;
+	XS_PReturns returns;
 	uint64 queuedSince;
 	xatomic64 backlog; /* (opened, queued) while persistently backlogged, or zero. */
 	xatomic32 cached; /* Single writer. Other workers use the count only as a hint. */
@@ -42,7 +44,7 @@ static bool XS_PLanes(XS_PGroup* g)
 	for ( unsigned i=0;i<n;++i ) {
 		xrtAtomic32Init(&g->lanes[i].cached,0);
 		xrtAtomic64Init(&g->lanes[i].backlog,0);
-		g->lanes[i].sample=1;
+		XS_PClearReturns(&g->lanes[i].returns);
 		g->lanes[i].index=i;
 		g->lanes[i].group=g;
 		g->lanes[i].waitTail=&g->lanes[i].waitHead;

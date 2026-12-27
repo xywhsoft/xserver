@@ -7,6 +7,7 @@
 #include "src/core/config.h"
 #include "src/core/appnode.h"
 #include "src/proxy/backend.h"
+#include "src/proxy/returns.h"
 /* Capture generation records before the CRT can split them across writes. */
 static size_t generation_write(const void*, size_t, size_t, FILE*);
 #define fwrite generation_write
@@ -1184,6 +1185,37 @@ static void check_proxy_rotation(void)
 	puts("PASS proxy peer rotation covers all 2..64 peers across ticket wrap and cooldown expiry");
 }
 
+/* Three busy links return in different sweeps. A single hot link, two
+ * pending long responses or stale stamps must not supply a third slot. */
+static void check_proxy_returns(void)
+{
+	XS_PReturns h = {0};
+	uint64 stamps[3] = {0};
+	XS_PClearReturns(&h);
+	for ( unsigned i=0; i<120; ++i ) {
+		unsigned link=i%3;
+		XS_PRecordReturn(&h,&stamps[link]);
+		XS_PRecordReturn(&h,&stamps[link]);
+		assert(XS_PSampleReturns(&h)==(i<2 ? i+1 : 3));
+	}
+	/* A link moves to its latest sweep, even before its old stamp expires. */
+	XS_PRecordReturn(&h,&stamps[2]);
+	assert(XS_PSampleReturns(&h)==2);
+	XS_PRecordReturn(&h,&stamps[2]);
+	assert(XS_PSampleReturns(&h)==1);
+	assert(XS_PSampleReturns(&h)==1);
+	assert(XS_PSampleReturns(&h)==1);
+	assert(XS_PSampleReturns(&h)==0);
+
+	for ( unsigned i=0; i<3; ++i ) XS_PRecordReturn(&h,&stamps[i]);
+	XS_PClearReturns(&h);
+	for ( unsigned i=0; i<32; ++i ) {
+		XS_PRecordReturn(&h,&stamps[i%2]);
+		assert(XS_PSampleReturns(&h)==(i ? 2u : 1u));
+	}
+	puts("PASS proxy distinct returns across staggered sweeps, expiry and queue reset");
+}
+
 /* A retired connection without a completed proxy response stays read-only. */
 static void check_proxy_sweep(void)
 {
@@ -1436,6 +1468,7 @@ int main(void)
 	check_trailer_progress();
 	check_proxy_rotation();
 	check_proxy_pipe();
+	check_proxy_returns();
 	check_proxy_sweep();
 	check_write_drain();
 	check_drain_deadlines();
