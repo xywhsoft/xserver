@@ -43128,8 +43128,8 @@ XRT_API bool xrtLogAsyncStats(
 /* 返回后台最近一次错误的新引用；尚无错误时返回空且不设置错误。 */
 XRT_API xerror* xrtLogAsyncLastError(const xlogsink* pSink);
 
-/* Close admission, apply Shutdown policy, wait for final target flush. Does not
- * release the caller's sink reference. Rejects calls from its own worker. */
+/* 关闭写入入口，按 Shutdown 策略处理队列，等待最终刷新和工作线程结束。
+ * 保留调用方的 Sink 引用，拒绝工作线程停用自身。 */
 XRT_API bool xrtLogAsyncStop(xlogsink* pSink);
 
 
@@ -43227,7 +43227,8 @@ XRT_API bool xrtLogRingStats(
 /* 返回后台最近一次错误的新引用；尚无错误时返回空且不设置错误。 */
 XRT_API xerror* xrtLogRingLastError(const xlogsink* pSink);
 
-/* Close admission and drain accepted records through the final target flush. */
+/* 关闭写入入口，排空已接受的记录，等待最终刷新和工作线程结束。
+ * 保留调用方的 Sink 引用，拒绝工作线程停用自身。 */
 XRT_API bool xrtLogRingStop(xlogsink* pSink);
 
 
@@ -47353,7 +47354,16 @@ static inline uint32 __xrtAtomic32CompareValue(
 
 
 
-/* 读取 32 位原始原子值。 */
+/* 读取 32 位原始原子值。TinyCC 不内联这些短函数，队列逐槽读写时直接
+ * 展开指令。读写宏都保留编译器屏障，每个实参只求值一次。 */
+#if defined(XRT_INTERNAL_ATOMIC_TCC_X86)
+	#define __xrtAtomic32LoadValue(pValue, iOrder) ({ \
+		uint32 __xrtLoadResult; \
+		(void)(iOrder); \
+		__asm__ volatile ("movl (%1), %0" : "=r"(__xrtLoadResult) : "r"(pValue) : "memory"); \
+		__xrtLoadResult; \
+	})
+#else
 static inline uint32 __xrtAtomic32LoadValue(
 	const volatile uint32* pValue,
 	xmemoryorder iOrder
@@ -47361,15 +47371,11 @@ static inline uint32 __xrtAtomic32LoadValue(
 {
 	#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
 		return __atomic_load_n(pValue, __xrtAtomicOrder(iOrder));
-	#elif defined(XRT_INTERNAL_ATOMIC_TCC_X86)
-		uint32 iValue;
-		(void)iOrder;
-		__asm__ volatile ("movl (%1), %0" : "=r"(iValue) : "r"(pValue) : "memory");
-		return iValue;
 	#else
 		return __xrtAtomic32CompareValue((volatile uint32*)pValue, 0u, 0u, iOrder, iOrder);
 	#endif
 }
+#endif
 
 
 
@@ -47410,7 +47416,17 @@ static inline uint32 __xrtAtomic32ExchangeValue(
 
 
 
-/* 写入 32 位原始原子值。 */
+/* 写入 32 位原始原子值。x86 对齐写满足 release，顺序一致写用隐式带锁的交换。 */
+#if defined(XRT_INTERNAL_ATOMIC_TCC_X86)
+	#define __xrtAtomic32StoreValue(pValue, iValue, iOrder) do { \
+		if ( (iOrder) == XMEMORY_SEQ_CST ) { \
+			uint32 __xrtStoreValue = (uint32)(iValue); \
+			__asm__ volatile ("xchgl %0, (%1)" : "+r"(__xrtStoreValue) : "r"(pValue) : "memory"); \
+		} else { \
+			__asm__ volatile ("movl %1, (%0)" : : "r"(pValue), "r"((uint32)(iValue)) : "memory"); \
+		} \
+	} while ( 0 )
+#else
 static inline void __xrtAtomic32StoreValue(
 	volatile uint32* pValue,
 	uint32 iValue,
@@ -47419,17 +47435,11 @@ static inline void __xrtAtomic32StoreValue(
 {
 	#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
 		__atomic_store_n(pValue, iValue, __xrtAtomicOrder(iOrder));
-	#elif defined(XRT_INTERNAL_ATOMIC_TCC_X86)
-		/* 对齐写已满足 release，顺序一致写用隐式带锁的内存交换。 */
-		if ( iOrder == XMEMORY_SEQ_CST ) {
-			__asm__ volatile ("xchgl %0, (%1)" : "+r"(iValue) : "r"(pValue) : "memory");
-		} else {
-			__asm__ volatile ("movl %1, (%0)" : : "r"(pValue), "r"(iValue) : "memory");
-		}
 	#else
 		(void)__xrtAtomic32ExchangeValue(pValue, iValue, iOrder);
 	#endif
 }
+#endif
 
 
 
@@ -49335,6 +49345,26 @@ static inline bool __xrtQueueItemsValid(
 
 
 
+/* 无回调时先逐项弹出，避免短队列承担批量调用的开销。 */
+#define XRT_INTERNAL_QUEUE_DISCARD_AFTER 8u
+
+
+
+/* 为三种队列生成类型匹配的丢弃循环。部分成功后继续，直到空、关闭或出错。 */
+#define __xrtQueueDefineDiscard(Name, QueueType, PopBatch) \
+	static size_t Name(QueueType* pQueue) \
+	{ \
+		ptr pItems[32]; \
+		size_t iCount = 0; \
+		size_t iBatch; \
+		while ( (iBatch = PopBatch(pQueue, pItems, sizeof(pItems) / sizeof(pItems[0])).Count) != 0 ) { \
+			iCount += iBatch; \
+		} \
+		return iCount; \
+	}
+
+
+
 #if defined(XRT_FEATURE_QUEUE_MPSC) || defined(XRT_FEATURE_QUEUE_MPMC)
 
 /* 初始化序列槽，使指定空环的每个逻辑位置都可由生产者预留。 */
@@ -49368,6 +49398,28 @@ bool __xrtQueueSlotsValid(
 #define __xrtQueueSlotDiff(pSlot, iPosition, iOffset) \
 	((int32)(__xrtAtomic32LoadValue(&(pSlot)->Sequence.Value, XMEMORY_ACQUIRE) - \
 		((iPosition) + (iOffset))))
+
+
+
+/* 首槽序号超前时，发布它的线程已先推进游标。若游标未变，再读一次
+ * 槽和游标，避免将旧快照当作损坏，也避免在损坏的外部槽上永久自旋。 */
+static inline bool __xrtQueueSequenceRetry(
+	const volatile uint32* pCursor,
+	const xqueueslot* pSlot,
+	uint32 iPosition,
+	uint32 iOffset
+)
+{
+	if (
+		__xrtAtomic32LoadValue(pCursor, XMEMORY_RELAXED) != iPosition ||
+		__xrtQueueSlotDiff(pSlot, iPosition, iOffset) <= 0 ||
+		__xrtAtomic32LoadValue(pCursor, XMEMORY_RELAXED) != iPosition
+	) {
+		return true;
+	}
+	__xrtErrorSetInvalidState();
+	return false;
+}
 
 
 
@@ -49450,8 +49502,8 @@ xqueuebatchresult __xrtQueueSequencePushBatch(
 
 /* 返回头尾游标并发快照对应的有界近似数量。 */
 size_t __xrtQueueSequenceCount(
-	const volatile uint32* pHead,
-	const volatile uint32* pTail,
+	const xqueuecursor32* pHead,
+	const xqueuecursor32* pTail,
 	size_t iCapacity
 );
 
@@ -84349,7 +84401,7 @@ xqueueslot* __xrtQueueSlotsAllocate(size_t iCapacity)
 
 
 
-/* 判断序列槽存储与所有权字段是否自洽。 */
+/* 调用方已确认队列非空。统一验证槽环布局和所有权，失败时报告状态错误。 */
 bool __xrtQueueSlotsValid(
 	const void* pQueue,
 	size_t iQueueSize,
@@ -84360,20 +84412,18 @@ bool __xrtQueueSlotsValid(
 )
 {
 	if (
-		(pQueue == NULL) ||
-		(iQueueSize == 0) ||
 		(pSlots == NULL) ||
 		!__xrtQueueCapacityValid(iCapacity, 2u) ||
 		(iCapacity > (SIZE_MAX / sizeof(xqueueslot))) ||
 		(iMask != (iCapacity - 1u)) ||
 		(((uintptr_t)pSlots & (sizeof(ptr) - 1u)) != 0) ||
-		((pAllocation != NULL) && (pAllocation != pSlots))
+		((pAllocation != NULL) && (pAllocation != pSlots)) ||
+		!__xrtQueueStorageDisjoint(pQueue, iQueueSize, pSlots, iCapacity * sizeof(xqueueslot))
 	) {
+		__xrtErrorSetInvalidState();
 		return false;
 	}
-
-	return __xrtQueueStorageDisjoint(pQueue, iQueueSize, pSlots,
-		iCapacity * sizeof(xqueueslot));
+	return true;
 }
 
 
@@ -84422,7 +84472,9 @@ xqueueresult __xrtQueueSequenceTryPush(
 		if ( iDiff < 0 ) {
 			return XQUEUE_FULL;
 		}
-		__xrtAtomicPause();
+		if ( !__xrtQueueSequenceRetry(pTail, pSlot, iTail, 0u) ) {
+			return XQUEUE_ERROR;
+		}
 	}
 }
 
@@ -84455,7 +84507,9 @@ xqueuebatchresult __xrtQueueSequencePushBatch(
 			if ( iDiff < 0 ) {
 				return __xrtQueueBatchResult(XQUEUE_FULL, 0);
 			}
-			__xrtAtomicPause();
+			if ( !__xrtQueueSequenceRetry(pTail, &pSlots[iTail & iMask], iTail, 0u) ) {
+				return __xrtQueueBatchResult(XQUEUE_ERROR, 0);
+			}
 			continue;
 		}
 		if (
@@ -84500,13 +84554,13 @@ xqueuebatchresult __xrtQueueSequencePushBatch(
 
 /* 返回头尾游标并发快照对应的有界近似数量。 */
 size_t __xrtQueueSequenceCount(
-	const volatile uint32* pHead,
-	const volatile uint32* pTail,
+	const xqueuecursor32* pHead,
+	const xqueuecursor32* pTail,
 	size_t iCapacity
 )
 {
-	uint32 iHead = __xrtAtomic32LoadValue(pHead, XMEMORY_ACQUIRE);
-	uint32 iTail = __xrtAtomic32LoadValue(pTail, XMEMORY_ACQUIRE);
+	uint32 iHead = __xrtAtomic32LoadValue(&pHead->Position.Value, XMEMORY_ACQUIRE);
+	uint32 iTail = __xrtAtomic32LoadValue(&pTail->Position.Value, XMEMORY_ACQUIRE);
 	size_t iCount = (uint32)(iTail - iHead);
 
 	return iCount < iCapacity ? iCount : iCapacity;
@@ -84535,21 +84589,10 @@ static bool __xrtMPSCQueueValid(const xmpscqueue* pQueue)
 		__xrtErrorSetInvalidArgument();
 		return false;
 	}
-	if (
-		!__xrtQueueSlotsValid(
-			pQueue,
-			sizeof(xmpscqueue),
-			pQueue->Slots,
-			pQueue->Allocation,
-			pQueue->Capacity,
-			pQueue->Mask
-		)
-	) {
-		__xrtErrorSetInvalidState();
-		return false;
-	}
-
-	return true;
+	return __xrtQueueSlotsValid(
+		pQueue, sizeof(*pQueue), pQueue->Slots,
+		pQueue->Allocation, pQueue->Capacity, pQueue->Mask
+	);
 }
 
 
@@ -84889,13 +84932,8 @@ XRT_API xqueuebatchresult xrtMPSCQueuePopBatch(
 /* 返回包含已预留槽位的并发近似元素数量。 */
 XRT_API size_t xrtMPSCQueueCount(const xmpscqueue* pQueue)
 {
-	return
-		__xrtMPSCQueueValid(pQueue) ?
-		__xrtQueueSequenceCount(
-			&pQueue->Head.Position.Value,
-			&pQueue->Tail.Position.Value,
-			pQueue->Capacity
-		) : 0;
+	return __xrtMPSCQueueValid(pQueue) ?
+		__xrtQueueSequenceCount(&pQueue->Head, &pQueue->Tail, pQueue->Capacity) : 0;
 }
 
 
@@ -84925,8 +84963,13 @@ XRT_API bool xrtMPSCQueueIsClosed(const xmpscqueue* pQueue)
 /* 判断队列是否已经关闭且排空。 */
 XRT_API bool xrtMPSCQueueIsDrained(const xmpscqueue* pQueue)
 {
-	return xrtMPSCQueueIsClosed(pQueue) && (xrtMPSCQueueCount(pQueue) == 0);
+	return xrtMPSCQueueIsClosed(pQueue) &&
+		(__xrtQueueSequenceCount(&pQueue->Head, &pQueue->Tail, pQueue->Capacity) == 0);
 }
+
+
+
+__xrtQueueDefineDiscard(__xrtMPSCQueueDiscard, xmpscqueue, xrtMPSCQueuePopBatch)
 
 
 
@@ -84940,14 +84983,13 @@ XRT_API size_t xrtMPSCQueueDrain(
 	size_t iCount = 0;
 	ptr pItem;
 
-	if ( !__xrtMPSCQueueValid(pQueue) ) {
-		return 0;
-	}
 	while ( xrtMPSCQueueTryPop(pQueue, &pItem) == XQUEUE_OK ) {
+		iCount++;
 		if ( pDrain != NULL ) {
 			pDrain(pItem, pContext);
+		} else if ( iCount == XRT_INTERNAL_QUEUE_DISCARD_AFTER ) {
+			return iCount + __xrtMPSCQueueDiscard(pQueue);
 		}
-		iCount++;
 	}
 	return iCount;
 }
@@ -84960,7 +85002,7 @@ XRT_API bool xrtMPSCQueueReset(xmpscqueue* pQueue)
 	if ( !__xrtMPSCQueueValid(pQueue) ) {
 		return false;
 	}
-	if ( xrtMPSCQueueCount(pQueue) != 0 ) {
+	if ( __xrtQueueSequenceCount(&pQueue->Head, &pQueue->Tail, pQueue->Capacity) != 0 ) {
 		__xrtErrorSetAgain();
 		return false;
 	}
@@ -135337,6 +135379,10 @@ XRT_API bool xrtSPSCQueueIsDrained(const xspscqueue* pQueue)
 
 
 
+__xrtQueueDefineDiscard(__xrtSPSCQueueDiscard, xspscqueue, xrtSPSCQueuePopBatch)
+
+
+
 /* 排空当前可见元素；回调为空时直接丢弃指针值。 */
 XRT_API size_t xrtSPSCQueueDrain(
 	xspscqueue* pQueue,
@@ -135347,14 +135393,13 @@ XRT_API size_t xrtSPSCQueueDrain(
 	size_t iCount = 0;
 	ptr pItem;
 
-	if ( !__xrtSPSCQueueValid(pQueue) ) {
-		return 0;
-	}
 	while ( xrtSPSCQueueTryPop(pQueue, &pItem) == XQUEUE_OK ) {
+		iCount++;
 		if ( pDrain != NULL ) {
 			pDrain(pItem, pContext);
+		} else if ( iCount == XRT_INTERNAL_QUEUE_DISCARD_AFTER ) {
+			return iCount + __xrtSPSCQueueDiscard(pQueue);
 		}
-		iCount++;
 	}
 	return iCount;
 }
@@ -135422,21 +135467,10 @@ static bool __xrtMPMCQueueValid(const xmpmcqueue* pQueue)
 		__xrtErrorSetInvalidArgument();
 		return false;
 	}
-	if (
-		!__xrtQueueSlotsValid(
-			pQueue,
-			sizeof(xmpmcqueue),
-			pQueue->Slots,
-			pQueue->Allocation,
-			pQueue->Capacity,
-			pQueue->Mask
-		)
-	) {
-		__xrtErrorSetInvalidState();
-		return false;
-	}
-
-	return true;
+	return __xrtQueueSlotsValid(
+		pQueue, sizeof(*pQueue), pQueue->Slots,
+		pQueue->Allocation, pQueue->Capacity, pQueue->Mask
+	);
 }
 
 
@@ -135666,7 +135700,9 @@ XRT_API xqueueresult xrtMPMCQueueTryPop(xmpmcqueue* pQueue, ptr* pItem)
 			continue;
 		}
 		if ( iDiff > 0 ) {
-			__xrtAtomicPause();
+			if ( !__xrtQueueSequenceRetry(&pQueue->Head.Position.Value, pSlot, iHead, 1u) ) {
+				return XQUEUE_ERROR;
+			}
 			continue;
 		}
 		if (
@@ -135676,17 +135712,10 @@ XRT_API xqueueresult xrtMPMCQueueTryPop(xmpmcqueue* pQueue, ptr* pItem)
 			return XQUEUE_EMPTY;
 		}
 
-		/* 关闭后重新确认槽位和头游标，避免把并发领取误判为终态。 */
-		iDiff = __xrtQueueSlotDiff(pSlot, iHead, 1u);
-		if ( iDiff >= 0 ) {
-			__xrtAtomicPause();
-			continue;
-		}
+		/* 取得关闭状态后再次确认槽位和头游标。 */
 		if (
-			__xrtAtomic32LoadValue(
-				&pQueue->Head.Position.Value,
-				XMEMORY_ACQUIRE
-			) != iHead
+			__xrtQueueSlotDiff(pSlot, iHead, 1u) >= 0 ||
+			__xrtAtomic32LoadValue(&pQueue->Head.Position.Value, XMEMORY_ACQUIRE) != iHead
 		) {
 			__xrtAtomicPause();
 			continue;
@@ -135731,7 +135760,11 @@ XRT_API xqueuebatchresult xrtMPMCQueuePopBatch(
 		iReady = __xrtQueueSequenceReady(pQueue->Slots, pQueue->Mask, iHead, 1u, iCapacity, &iDiff);
 		if ( iReady == 0 ) {
 			if ( iDiff > 0 ) {
-				__xrtAtomicPause();
+				const xqueueslot* pSlot = &pQueue->Slots[iHead & pQueue->Mask];
+
+				if ( !__xrtQueueSequenceRetry(&pQueue->Head.Position.Value, pSlot, iHead, 1u) ) {
+					return __xrtQueueBatchResult(XQUEUE_ERROR, 0);
+				}
 				continue;
 			}
 			if (
@@ -135743,21 +135776,10 @@ XRT_API xqueuebatchresult xrtMPMCQueuePopBatch(
 				return __xrtQueueBatchResult(XQUEUE_EMPTY, 0);
 			}
 
-			/* 关闭后重新读取槽位，处理发布可见性和消费者竞争。 */
-			iDiff = __xrtQueueSlotDiff(
-				&pQueue->Slots[iHead & pQueue->Mask],
-				iHead,
-				1u
-			);
-			if ( iDiff >= 0 ) {
-				__xrtAtomicPause();
-				continue;
-			}
+			/* 取得关闭状态后再次确认槽位和头游标。 */
 			if (
-				__xrtAtomic32LoadValue(
-					&pQueue->Head.Position.Value,
-					XMEMORY_ACQUIRE
-				) != iHead
+				__xrtQueueSlotDiff(&pQueue->Slots[iHead & pQueue->Mask], iHead, 1u) >= 0 ||
+				__xrtAtomic32LoadValue(&pQueue->Head.Position.Value, XMEMORY_ACQUIRE) != iHead
 			) {
 				__xrtAtomicPause();
 				continue;
@@ -135803,13 +135825,8 @@ XRT_API xqueuebatchresult xrtMPMCQueuePopBatch(
 /* 返回包含已预留生产和消费区间的并发近似元素数量。 */
 XRT_API size_t xrtMPMCQueueCount(const xmpmcqueue* pQueue)
 {
-	return
-		__xrtMPMCQueueValid(pQueue) ?
-		__xrtQueueSequenceCount(
-			&pQueue->Head.Position.Value,
-			&pQueue->Tail.Position.Value,
-			pQueue->Capacity
-		) : 0;
+	return __xrtMPMCQueueValid(pQueue) ?
+		__xrtQueueSequenceCount(&pQueue->Head, &pQueue->Tail, pQueue->Capacity) : 0;
 }
 
 
@@ -135838,8 +135855,13 @@ XRT_API bool xrtMPMCQueueIsClosed(const xmpmcqueue* pQueue)
 /* 判断队列是否已经关闭且没有尚未领取的元素。 */
 XRT_API bool xrtMPMCQueueIsDrained(const xmpmcqueue* pQueue)
 {
-	return xrtMPMCQueueIsClosed(pQueue) && (xrtMPMCQueueCount(pQueue) == 0);
+	return xrtMPMCQueueIsClosed(pQueue) &&
+		(__xrtQueueSequenceCount(&pQueue->Head, &pQueue->Tail, pQueue->Capacity) == 0);
 }
+
+
+
+__xrtQueueDefineDiscard(__xrtMPMCQueueDiscard, xmpmcqueue, xrtMPMCQueuePopBatch)
 
 
 
@@ -135853,14 +135875,13 @@ XRT_API size_t xrtMPMCQueueDrain(
 	size_t iCount = 0;
 	ptr pItem;
 
-	if ( !__xrtMPMCQueueValid(pQueue) ) {
-		return 0;
-	}
 	while ( xrtMPMCQueueTryPop(pQueue, &pItem) == XQUEUE_OK ) {
+		iCount++;
 		if ( pDrain != NULL ) {
 			pDrain(pItem, pContext);
+		} else if ( iCount == XRT_INTERNAL_QUEUE_DISCARD_AFTER ) {
+			return iCount + __xrtMPMCQueueDiscard(pQueue);
 		}
-		iCount++;
 	}
 	return iCount;
 }
@@ -135873,7 +135894,7 @@ XRT_API bool xrtMPMCQueueReset(xmpmcqueue* pQueue)
 	if ( !__xrtMPMCQueueValid(pQueue) ) {
 		return false;
 	}
-	if ( xrtMPMCQueueCount(pQueue) != 0 ) {
+	if ( __xrtQueueSequenceCount(&pQueue->Head, &pQueue->Tail, pQueue->Capacity) != 0 ) {
 		__xrtErrorSetAgain();
 		return false;
 	}
@@ -324860,7 +324881,6 @@ typedef struct xlogasyncstate {
 	xcond NotEmpty;
 	xcond NotFull;
 	xatomic64 WorkerId;
-	xatomic32 WorkerDone;
 	xlogasyncconfig Config;
 	xlogsink* Target;
 	xthread* Thread;
@@ -325512,7 +325532,6 @@ static int32 __xrtLogAsyncWorker(ptr pData)
 		xrtErrorFree(pWaitError);
 	}
 	__xrtLogAsyncFinalFlush(pState);
-	xrtAtomic32Store(&pState->WorkerDone, 1u, XMEMORY_RELEASE);
 	__xrtLogAsyncStateRelease(pState);
 	return 0;
 }
@@ -325777,7 +325796,6 @@ XRT_API xlogsink* xrtLogAsync(
 	pState->RefCount = 1;
 	pState->Config = *pConfig;
 	xrtAtomic64Init(&pState->WorkerId, 0u);
-	xrtAtomic32Init(&pState->WorkerDone, 0u);
 	pState->Target = xrtLogSinkRef(pTarget);
 	if ( pState->Target == NULL ) {
 		pCause = xrtTakeError();
@@ -325947,10 +325965,8 @@ XRT_API bool xrtLogAsyncStop(xlogsink* pSink)
 		return false;
 	}
 	__xrtLogAsyncClose(pState);
-	/* The sink reference keeps state alive. Completion is published after the
-	 * worker's final flush; joining/destroying the thread remains single-owner
-	 * destructor work, so concurrent stop callers never race a native join. */
-	while (!xrtAtomic32Load(&pState->WorkerDone, XMEMORY_ACQUIRE)) xrtSleep(1);
+	/* 调用方持有 Sink 引用。等待完成通知，不接管线程对象的销毁。 */
+	if ( xrtThreadWait(pState->Thread) != XWAIT_OK ) return false;
 	if (!xrtMutexLock(&pState->Lock)) return false;
 	pError = xrtErrorRef(pState->LastError);
 	if (!xrtMutexUnlock(&pState->Lock)) { xrtErrorFree(pError); return false; }
@@ -326146,7 +326162,6 @@ typedef struct xlogringstate {
 	size_t Stride;
 	xatomic32 Gate;
 	xatomic64 WorkerId;
-	xatomic32 WorkerDone;
 	xatomic64 Enqueued;
 	xatomic64 Processed;
 	xatomic64 Written;
@@ -326250,19 +326265,19 @@ static xqueueresult __xrtLogRingSlotReturn(
 
 
 /* 尝试进入生产者区；关闭位一旦发布，后续生产者立即失败。 */
-static bool __xrtLogRingWriterEnter(xlogringstate* pState)
+static bool __xrtLogRingWriterEnter(xlogringstate* pState, cstr sOperation)
 {
 	uint32 iGate = xrtAtomic32Load(&pState->Gate, XMEMORY_ACQUIRE);
 
 	for ( ;; ) {
 		if ( (iGate & XLOG_RING_GATE_CLOSED) != 0u ) {
 			__xrtLogErrorSet(XERR_CLOSED, XLOG_ERROR_RING_CLOSED,
-				"ring-write", "ring log sink is closed");
+				sOperation, "ring log sink is closed");
 			return false;
 		}
 		if ( (iGate & XLOG_RING_GATE_WRITERS) == XLOG_RING_GATE_WRITERS ) {
 			__xrtLogErrorSet(XERR_RANGE, XLOG_ERROR_RING_QUEUE,
-				"ring-write", "ring producer count overflow");
+				sOperation, "ring producer count overflow");
 			return false;
 		}
 		if (
@@ -326513,7 +326528,6 @@ static int32 __xrtLogRingWorker(ptr pData)
 		(void)xrtAtomic64FetchAdd(&pState->Flushes, 1u, XMEMORY_RELAXED);
 		(void)xrtAtomic64FetchAdd(&pState->Failed, 1u, XMEMORY_RELAXED);
 	}
-	xrtAtomic32Store(&pState->WorkerDone, 1u, XMEMORY_RELEASE);
 	__xrtLogRingStateRelease(pState);
 	return 0;
 }
@@ -326568,7 +326582,7 @@ static xlogresult __xrtLogRingWrite(
 		);
 		return XLOG_RESULT_DROPPED;
 	}
-	if ( !__xrtLogRingWriterEnter(pState) ) {
+	if ( !__xrtLogRingWriterEnter(pState, "ring-write") ) {
 		return XLOG_RESULT_ERROR;
 	}
 	if ( !__xrtLogOwnedSize(pRecord, &iSize) ) {
@@ -326684,18 +326698,10 @@ static bool __xrtLogRingFlush(ptr pUserData)
 		);
 		return false;
 	}
-	(void)xrtMutexLock(&pState->ManageLock);
-	if (
-		(xrtAtomic32Load(&pState->Gate, XMEMORY_ACQUIRE) &
-		 XLOG_RING_GATE_CLOSED) != 0u
-	) {
+	if ( !xrtMutexLock(&pState->ManageLock) ) return false;
+	/* 刷新栅栏也是 Ready 的生产者。关闭方必须等它完成入队。 */
+	if ( !__xrtLogRingWriterEnter(pState, "ring-flush") ) {
 		(void)xrtMutexUnlock(&pState->ManageLock);
-		__xrtLogErrorSet(
-			XERR_CLOSED,
-			XLOG_ERROR_RING_CLOSED,
-			"ring-flush",
-			"ring log sink is closed"
-		);
 		return false;
 	}
 
@@ -326704,24 +326710,20 @@ static bool __xrtLogRingFlush(ptr pUserData)
 	pState->Flush.Result = false;
 	iTicket = xrtAtomic64Load(&pState->Flush.Ticket, XMEMORY_RELAXED) + 1u;
 	xrtAtomic64Store(&pState->Flush.Ticket, iTicket, XMEMORY_RELEASE);
-	for ( ;; ) {
+	do {
 		Queue = xrtMPSCQueueTryPush(&pState->Ready, &pState->Flush);
-		if ( Queue == XQUEUE_OK ) {
-			break;
-		}
-		if ( Queue != XQUEUE_FULL ) {
-			(void)xrtMutexUnlock(&pState->ManageLock);
-			__xrtLogErrorSet(
-				Queue == XQUEUE_CLOSED ? XERR_CLOSED : XERR_STATE,
-				Queue == XQUEUE_CLOSED
-					? XLOG_ERROR_RING_CLOSED
-					: XLOG_ERROR_RING_QUEUE,
-				"ring-flush",
-				"failed to enqueue ring log flush barrier"
-			);
-			return false;
-		}
-		xrtThreadYield();
+		if ( Queue == XQUEUE_FULL ) xrtThreadYield();
+	} while ( Queue == XQUEUE_FULL );
+	__xrtLogRingWriterLeave(pState);
+	if ( Queue != XQUEUE_OK ) {
+		(void)xrtMutexUnlock(&pState->ManageLock);
+		__xrtLogErrorSet(
+			Queue == XQUEUE_CLOSED ? XERR_CLOSED : XERR_STATE,
+			Queue == XQUEUE_CLOSED ? XLOG_ERROR_RING_CLOSED : XLOG_ERROR_RING_QUEUE,
+			"ring-flush",
+			"failed to enqueue ring log flush barrier"
+		);
+		return false;
 	}
 	while (
 		xrtAtomic64Load(&pState->Flush.Done, XMEMORY_ACQUIRE) != iTicket
@@ -326765,6 +326767,7 @@ static bool __xrtLogRingConfigValid(const xlogringconfig* pConfig)
 		(pConfig->Capacity != 0u) &&
 		(pConfig->Capacity <= XRT_QUEUE_MAX_CAPACITY) &&
 		(pConfig->RecordLimit >= sizeof(xlogrecord)) &&
+		(pConfig->IdleWait >= 0) &&
 		(pConfig->Batch != 0u) &&
 		(pConfig->Batch <= XLOG_RING_BATCH_MAX);
 }
@@ -326794,7 +326797,6 @@ static void __xrtLogRingAtomicsInit(xlogringstate* pState)
 {
 	xrtAtomic32Init(&pState->Gate, 0u);
 	xrtAtomic64Init(&pState->WorkerId, 0u);
-	xrtAtomic32Init(&pState->WorkerDone, 0u);
 	xrtAtomic64Init(&pState->Enqueued, 0u);
 	xrtAtomic64Init(&pState->Processed, 0u);
 	xrtAtomic64Init(&pState->Written, 0u);
@@ -327028,7 +327030,8 @@ XRT_API bool xrtLogRingStop(xlogsink* pSink)
 		return false;
 	}
 	__xrtLogRingClose(pState);
-	while (!xrtAtomic32Load(&pState->WorkerDone, XMEMORY_ACQUIRE)) xrtSleep(1);
+	/* 调用方持有 Sink 引用。等待完成通知，不接管线程对象的销毁。 */
+	if ( xrtThreadWait(pState->Thread) != XWAIT_OK ) return false;
 	if (!xrtMutexLock(&pState->ErrorLock)) return false;
 	pError = xrtErrorRef(pState->LastError);
 	if (!xrtMutexUnlock(&pState->ErrorLock)) { xrtErrorFree(pError); return false; }
