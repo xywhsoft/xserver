@@ -93,7 +93,11 @@ static bool XS_GCheckTarget(XS_GSupervisor* g, unsigned i, uint64 now, uint64 st
 		XS_GLog(g,"target=%s generation=%llu enabled=%u port=%u",t->service,
 			G_U(e.generation),e.enabled,e.address.Port);
 	}
-	if ( !e.enabled || p->next>now ) return false;
+	if ( !e.enabled ) {
+		if ( p->socket ) XS_GProbeClose(p);
+		return false;
+	}
+	if ( p->next>now ) return false;
 	int result;
 	const char* detail="protocol";
 	if ( t->kind==G_PROGRESS ) {
@@ -262,6 +266,58 @@ static void XS_GStopChild(XS_GSupervisor* g)
 	if ( !xrtProcessKillTree(g->process) ) (void)xrtProcessKill(g->process);
 }
 
+/* A WebSocket probe needs several round trips. Sleeping a full monitor
+ * interval before each send or receive can exhaust the entire deadline.
+ * Wait once for the whole set, then still check the child before doing I/O. */
+static xwaitresult XS_GMonitorWait(XS_GSupervisor* g)
+{
+	const int interval=20;
+	if ( !g->running || !g_GuardPlan.count || (XS_GREAD(g->channel.data->topology)&1) )
+		return xrtProcessWaitFor(g->process,interval);
+	uint64 now=XS_IdleNow();
+	if ( now<g->resumeAt ) return xrtProcessWaitFor(g->process,interval);
+#ifdef _WIN32
+	WSAPOLLFD fds[XS_GUARD_TARGETS];
+#else
+	struct pollfd fds[XS_GUARD_TARGETS];
+#endif
+	unsigned n=0;
+	int timeout=interval;
+	for ( unsigned i=0; i<g_GuardPlan.count; ++i ) {
+		XS_GProbe* p=&g->probes[i];
+		if ( !p->socket ) continue;
+		if ( now>=p->deadline ) return xrtProcessWaitFor(g->process,0);
+		if ( p->deadline-now<(uint64)timeout ) timeout=(int)(p->deadline-now);
+		bool write=!p->connected || p->sent<p->size;
+		if ( p->connected && p->tls ) {
+			/* During the handshake an unsent request alone does not
+			 * imply writability. Buffered records may need another turn
+			 * even if the socket has no more bytes available. */
+			write=xrtTlsSessionSendSize(p->tls) ||
+				(write && xrtTlsSessionState(p->tls)==XTLS_STATE_READY);
+			if ( !write && (xrtTlsSessionPlainSize(p->tls) ||
+				(xrtTlsSessionFeedSize(p->tls) && !(xrtTlsSessionWait(p->tls)&XTLS_WAIT_INPUT))) )
+				return xrtProcessWaitFor(g->process,0);
+		}
+#ifdef _WIN32
+		fds[n].fd=(SOCKET)xrtNetSocketNative(p->socket);
+		fds[n].events=write ? POLLWRNORM : POLLRDNORM;
+#else
+		fds[n].fd=(int)xrtNetSocketNative(p->socket);
+		fds[n].events=write ? POLLOUT : POLLIN;
+#endif
+		fds[n++].revents=0;
+	}
+	if ( !n ) return xrtProcessWaitFor(g->process,interval);
+#ifdef _WIN32
+	int ready=WSAPoll(fds,n,timeout);
+#else
+	int ready=poll(fds,n,timeout);
+#endif
+	/* A poll error must not cause a busy loop or condemn a healthy child. */
+	return xrtProcessWaitFor(g->process,ready<0 ? interval : 0);
+}
+
 /* Never replace a child whose death is unconfirmed. Intentional shutdown
  * wins even when it races a hang, an exit notification or backoff. */
 static bool XS_GMonitor(XS_GSupervisor* g, int* code)
@@ -270,7 +326,7 @@ static bool XS_GMonitor(XS_GSupervisor* g, int* code)
 	bool restart=false;
 	*code=1;
 	for (;;) {
-		xwaitresult wait=xrtProcessWaitFor(g->process,20);
+		xwaitresult wait=XS_GMonitorWait(g);
 		if ( wait==XWAIT_OK ) break;
 		if ( wait!=XWAIT_TIMEOUT ) {
 			XS_GLog(g,"child wait failed");

@@ -362,6 +362,20 @@ def protocols(s):
         assert 'probe failed' not in s.log()
 
 
+def short_ws_probe(s):
+    # At the 50 ms configuration minimum, waiting 20 ms between each
+    # connect, upgrade, Ping and Pong makes even a local success impossible.
+    # Allow retries if the OS deschedules the test, but require a real Pong.
+    shutil.copyfile(ROOT / 'release/script/ws_main.c', s.site / 'ws.c')
+    s.data['services'].append({'class': 'ws', 'name': 'socket', 'ip': '127.0.0.1',
+                               'port': port(), 'devfile': 'ws.c'})
+    s.guard['probes'].update(timeout=50, interval=100,
+                             targets=[dict(service='socket', type='ws_ping', action='log')])
+    with s.running():
+        s.wait('probe ok service=socket', timeout=5)
+        assert len(s.pids()) == 1, s.log()
+
+
 def packed(s):
     s.guard['diagnostics']['directory'] = '诊断'
     with s.running(packed=True):
@@ -916,7 +930,7 @@ def main():
     parser.add_argument('--exe', type=Path, required=True)
     args = parser.parse_args()
     cases = [config_checks, lifecycle, stalled, partial, service_checks, probe_after_dump, reload_checks,
-             reload_queue, relative_config, protocols, packed, startup_failure, progress, parent_death, startup_timeout,
+             reload_queue, relative_config, protocols, short_ws_probe, packed, startup_failure, progress, parent_death, startup_timeout,
              retention, chunked, informational, tls_probe, tls_close_delimited, worker_policy, worker_progress,
              stop_backoff, disabled, timer_owner, shutdown_order, init_timers,
              timer_unlink, timer_cancel_pressure, timer_cancel_cross_worker, timer_retirement_pressure,
