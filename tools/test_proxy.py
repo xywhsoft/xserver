@@ -1545,7 +1545,8 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
             (b'Content-Length: 32768', b''),
             (b'Content-Length: 32768', b'partial'),
             (b'Transfer-Encoding: chunked', b'8000\r\npartial'),
-            (b'Content-Length: 8', b'complete')])
+            (b'Content-Length: 8', b'complete'),
+            (b'Content-Length: 32768', b'x' * 20480)])
 
     def exercise_upload_waiting_reset(self, budget, cases):
         # Confirm the only queue slot is taken before disconnecting.
@@ -1603,6 +1604,36 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
                 self.back.release.set()
                 first.getresponse().read()
                 self.assertEqual(self.get('/post', method='POST', body=data)[1], data)
+
+    def test_paused_pipeline_reset(self):
+        # A following request pauses reads while /wait still owns the only link.
+        self.cfg['engine']['workers'] = 1
+        self.group.update(max_connections=1, max_waiting=1, queue_timeout=1800, access_log=True)
+        packet = (b'GET /wait HTTP/1.1\r\nHost: api.test\r\n\r\n'
+                  b'GET /empty HTTP/1.1\r\nHost: api.test\r\nConnection: close\r\n\r\n')
+        for reset in (False, True):
+            self.back.entered.clear()
+            self.back.release.clear()
+            with self.subTest(reset=reset), self.running():
+                try:
+                    with connect(self.front) as peer:
+                        if reset:
+                            self.reset_on_close(peer)
+                        peer.sendall(packet)
+                        self.assertTrue(self.back.entered.wait(2))
+                        if not reset:
+                            peer.shutdown(socket.SHUT_WR)
+                            # Keep the write half closed across several proxy ticks.
+                            time.sleep(.2)
+                            self.back.release.set()
+                            with http.client.HTTPResponse(peer) as response:
+                                response.begin()
+                                self.assertEqual(json.loads(response.read())[0], '/wait')
+                    if reset:
+                        self.wait_log(b'status=499 phase=cancel', 1)
+                        self.assertEqual(self.get('/empty')[0].status, 204)
+                finally:
+                    self.back.release.set()
 
     def test_client_reset(self):
         self.group.update(max_connections=1, queue_timeout=1000)
@@ -2202,10 +2233,11 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
         self.back.resume = threading.Event()
         self.group.update(max_connections=1, max_waiting=1, queue_timeout=1500,
                           read_idle_timeout=6000, access_log=True)
-        for secure, tail in ((False, b'b'), (True, b'b' * self.s['recv_limit'])):
+        window = self.s['recv_limit']
+        for secure, size in ((False, 1), (True, window), (False, window + 1), (True, 2 * window)):
             self.back.resume.clear()
             self.back.release.clear()
-            with self.subTest(secure=secure), self.running(packed=secure):
+            with self.subTest(secure=secure, size=size), self.running(packed=secure):
                 try:
                     with contextlib.ExitStack() as stack:
                         s = stack.enter_context(connect(tls_port if secure else self.front))
@@ -2219,7 +2251,7 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
                             self.assertEqual(http.client.parse_headers(r)['Connection'], 'close')
                             self.assertEqual(r.read(1), b'n')
                             # Late upload bytes must not hide the reset behind a paused reader.
-                            s.sendall(tail)
+                            s.sendall(b'b' * size)
                             self.back.resume.set()
                             self.assertEqual(r.read(1), b'o')
                     # The only slot must be refunded while the rejected response is still open.

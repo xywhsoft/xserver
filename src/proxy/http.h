@@ -1,6 +1,10 @@
 #ifndef XS_PROXY_HTTP_H
 #define XS_PROXY_HTTP_H
 
+#ifndef _WIN32
+#include <poll.h>
+#endif
+
 #include "http_fields.h"
 #include "response_head.h"
 #include "dns.h"
@@ -42,6 +46,7 @@ struct XS_PTx {
 	int error;
 	bool waiting, driving, again, sent, received, committed;
 	bool tunnel, requestDone, responseDone, closeClient, closeBackend;
+	uint8 resetTicks;
 };
 
 /* An early final response ends the upload without setting sent. */
@@ -828,10 +833,36 @@ static bool XS_PTransferExpired(const XS_PTx* t, uint64 now)
 		now>=t->lastRead && now-t->lastRead>=g->readMs;
 }
 
+/* A paused transport may not deliver a reset until the next read or
+ * write. Observe terminal flags only, without consuming input or SO_ERROR.
+ * A hangup alone can be a client still waiting for its response after FIN. */
+static bool XS_PClientReset(XS_HttpRecord* r)
+{
+	xnetsocket socket=xrtNetStreamSocket(XS_HttpTransport(&r->tReg));
+	if ( !socket ) return false;
+#ifdef _WIN32
+	WSAPOLLFD fd={(SOCKET)xrtNetSocketNative(socket),0,0};
+	int n=WSAPoll(&fd,1,0);
+#else
+	struct pollfd fd={(int)xrtNetSocketNative(socket),0,0};
+	int n=poll(&fd,1,0);
+#endif
+	return n>0 && (fd.revents&(POLLERR|POLLHUP))==(POLLERR|POLLHUP);
+}
+
 static void XS_PTick(XS_PWatch* w, uint64 now)
 {
 	XS_PTx* t=(XS_PTx*)w;
 	XS_PGroup* g=w->lane->group;
+	/* Check on the first sweep after pausing, then once per eight sweeps.
+	 * The normal close callback owns cancellation and refunds all credits. */
+	if ( t->resetTicks && now!=UINT64_MAX && !--t->resetTicks ) {
+		t->resetTicks=8;
+		if ( XS_PClientReset(t->client) ) {
+			XS_PAbort(XS_PClient(t->client));
+			return;
+		}
+	}
 	if ( now==UINT64_MAX ) {
 		if ( !t->error ) t->error=503;
 		/* No timer remains to bound a new or ongoing final drain. */
@@ -983,12 +1014,20 @@ static int XS_PUploadEnd(XS_HttpRecord* r)
 /* For a validated body the allowance is its exact wire length. Stop
  * extending the buffer once extra bytes arrive, including pipelined data.
  * End-of-input alone is a half-close and does not cancel the transaction. */
-static bool XS_PWatchClient(XS_HttpRecord* r, size_t watchBytes)
+static bool XS_PWatchClient(XS_PTx* t, size_t watchBytes)
 {
+	XS_HttpRecord* r=t->client;
 	if ( r->bEnd ) return true;
-	if ( XS_HttpAvail(r)>watchBytes ) XS_HttpPause(r);
-	else if ( watchBytes && r->tReg.pTls ) return XS_PReadMore(XS_PClient(r));
-	else if ( r->bPaused ) {
+	size_t n=XS_HttpAvail(r);
+	/* At the exact TCP buffer limit xrt cannot post another read either. */
+	if ( n>watchBytes || (r->tReg.pTcp && n>=r->pRuntime->iReceiveLimit) ) {
+		if ( !t->resetTicks ) t->resetTicks=1;
+		XS_HttpPause(r);
+		return true;
+	}
+	t->resetTicks=0;
+	if ( watchBytes && r->tReg.pTls ) return XS_PReadMore(XS_PClient(r));
+	if ( r->bPaused ) {
 		r->bPaused=false;
 		return xrtNetStreamResume(r->tReg.pTcp);
 	}
@@ -1003,9 +1042,10 @@ static int XS_PStep(XS_PTx* t)
 	XS_PLink* p=t->link;
 	XS_PWire down=XS_PClient(r);
 	if ( p && p->closed ) return 502;
-	if ( !p || !p->connected ) return XS_PWatchClient(r,t->watchBytes) ? 0 : 400;
+	if ( !p || !p->connected ) return XS_PWatchClient(t,t->watchBytes) ? 0 : 400;
 	int rc;
 	if ( XS_PUploading(t) ) {
+		t->resetTicks=0;
 		if ( XS_PHas(&t->request) ) {
 			rc=XS_PFlush(p->wire,&t->request);
 			if ( rc>0 ) { t->wrote=true; t->uploaded+=(uint64)rc; }
@@ -1050,7 +1090,7 @@ static int XS_PStep(XS_PTx* t)
 				return XS_PConsume(down,n) ? 1 : 400;
 			}
 		}
-		if ( !XS_PWatchClient(r,0) ) return 400;
+		if ( !XS_PWatchClient(t,0) ) return 400;
 	}
 	if ( XS_PHas(&t->response) ) {
 		rc=XS_PFlush(down,&t->response);
