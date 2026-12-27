@@ -2095,16 +2095,6 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
                     self.assertIn(b'204 No Content', f.readline())
 
     def test_stream_body_deadline(self):
-        class EarlyReply(Backend):
-            def do_POST(self):
-                if self.path != '/early':
-                    return super().do_POST()
-                self.wfile.write(b'HTTP/1.1 413 Rejected\r\nContent-Length: 4\r\n\r\nno')
-                self.server.release.wait(3)
-                self.wfile.write(b'pe')
-                self.close_connection = True
-
-        self.back.RequestHandlerClass = EarlyReply
         self.cfg['engine'].update(workers=1, http_body_limit=16384)
         self.s.update(body_timeout=300)
         self.full.update(stream_request=True)
@@ -2132,14 +2122,31 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
                 payload = b'd' * 16384
                 self.assertEqual(self.get('/post', method='POST', body=payload)[1], payload)
 
-            with connect(self.front) as s, s.makefile('rb') as r:
-                s.sendall(b'POST /early HTTP/1.1\r\nHost: api.test\r\nContent-Length: 4096\r\n\r\na')
-                self.assertIn(b'413 Rejected', r.readline())
-                http.client.parse_headers(r)
-                self.assertEqual(r.read(2), b'no')
-                time.sleep(.5)
-                self.back.release.set()
-                self.assertEqual(r.read(2), b'pe')
+    def test_early_reply_stops_body_deadline(self):
+        class EarlyReply(Backend):
+            def do_POST(self):
+                self.close_connection = True
+                self.wfile.write(b'HTTP/1.1 413 Rejected\r\nContent-Length: 4\r\n\r\nno')
+                self.server.release.wait(3)
+                self.wfile.write(b'pe')
+
+        self.back.RequestHandlerClass = EarlyReply
+        self.cfg['engine'].update(workers=1, http_body_limit=16384)
+        self.s.update(body_timeout=300)
+        self.full.update(stream_request=True)
+        self.group.update(max_connections=1, max_waiting=1, write_idle_timeout=2500)
+        with self.running(), connect(self.front) as s, s.makefile('rb') as r:
+            # Allow idle reuse and start the backend handler before the upload clock.
+            s.sendall(b'GET /empty HTTP/1.1\r\nHost: api.test\r\n\r\n')
+            self.assertIn(b'204 No Content', r.readline())
+            http.client.parse_headers(r)
+            s.sendall(b'POST /early HTTP/1.1\r\nHost: api.test\r\nContent-Length: 4096\r\n\r\na')
+            self.assertIn(b'413 Rejected', r.readline())
+            http.client.parse_headers(r)
+            self.assertEqual(r.read(2), b'no')
+            time.sleep(.5)
+            self.back.release.set()
+            self.assertEqual(r.read(2), b'pe')
 
     def test_early_reply_cooldown(self):
         class RejectUpload(Backend):
