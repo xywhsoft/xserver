@@ -1038,7 +1038,20 @@ static int XS_PStep(XS_PTx* t)
 			XS_PReleaseUpload(t);
 		}
 	}
-	if ( !XS_PUploading(t) && !t->tunnel && !XS_PWatchClient(r,0) ) return 400;
+	if ( !XS_PUploading(t) && !t->tunnel ) {
+		/* Late upload bytes can hide a reset behind a paused reader. After
+		 * an early final response neither side can be reused. Discard at most
+		 * one upload window in total, without renewing either deadline. */
+		if ( !t->sent && r->route->stream && t->watchBytes ) {
+			size_t n=XS_HttpAvail(r);
+			if ( n>t->watchBytes ) n=t->watchBytes;
+			if ( n ) {
+				t->watchBytes-=n;
+				return XS_PConsume(down,n) ? 1 : 400;
+			}
+		}
+		if ( !XS_PWatchClient(r,0) ) return 400;
+	}
 	if ( XS_PHas(&t->response) ) {
 		rc=XS_PFlush(down,&t->response);
 		if ( rc<0 ) { t->downstreamError=true; return 502; }

@@ -2186,6 +2186,48 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
                     self.assertIn(f'peer=0 status={code} phase={phase}'.encode(),
                                   (self.root/'xs.log').read_bytes())
 
+    def test_early_reply_reset(self):
+        class Reject(Backend):
+            def do_POST(self):
+                self.close_connection = True
+                self.wfile.write(b'HTTP/1.1 413 Rejected\r\nContent-Length: 4\r\n\r\nn')
+                self.server.resume.wait(4)
+                self.wfile.write(b'o')
+                self.server.release.wait(8)
+                self.wfile.write(b'pe')
+
+        tls_port = self.small_upload_window()
+        self.cfg['engine']['workers'] = 1
+        self.back.RequestHandlerClass = Reject
+        self.back.resume = threading.Event()
+        self.group.update(max_connections=1, max_waiting=1, queue_timeout=1500,
+                          read_idle_timeout=6000, access_log=True)
+        for secure, tail in ((False, b'b'), (True, b'b' * self.s['recv_limit'])):
+            self.back.resume.clear()
+            self.back.release.clear()
+            with self.subTest(secure=secure), self.running(packed=secure):
+                try:
+                    with contextlib.ExitStack() as stack:
+                        s = stack.enter_context(connect(tls_port if secure else self.front))
+                        if secure:
+                            ctx = ssl._create_unverified_context()
+                            s = stack.enter_context(ctx.wrap_socket(s, server_hostname='localhost'))
+                        self.reset_on_close(s)
+                        s.sendall(b'POST /early HTTP/1.1\r\nHost: api.test\r\nContent-Length: 32768\r\n\r\na')
+                        with s.makefile('rb') as r:
+                            self.assertIn(b'413 Rejected', r.readline())
+                            self.assertEqual(http.client.parse_headers(r)['Connection'], 'close')
+                            self.assertEqual(r.read(1), b'n')
+                            # Late upload bytes must not hide the reset behind a paused reader.
+                            s.sendall(tail)
+                            self.back.resume.set()
+                            self.assertEqual(r.read(1), b'o')
+                    # The only slot must be refunded while the rejected response is still open.
+                    self.assertEqual(self.get('/empty')[0].status, 204)
+                    self.wait_log(b'status=499 phase=cancel')
+                finally:
+                    self.back.release.set()
+
     def test_early_reply_body_budget(self):
         class RejectUpload(Backend):
             def do_POST(self):
@@ -2209,6 +2251,7 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
                     self.assertIn(b'413 Rejected', r.readline())
                     self.assertEqual(http.client.parse_headers(r)['Connection'], 'close')
                     self.assertEqual(r.read(2), b'no')
+                    s.sendall(b'late')
                     # The rejected upload must not hold the only body window
                     # until its response finishes. No-body traffic still works.
                     try:
