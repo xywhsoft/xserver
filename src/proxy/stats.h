@@ -45,7 +45,7 @@ static void XS_PReport(XS_PTx* t)
 	const char* phase=t->client->bClosed?"cancel":!t->error?"complete":t->draining==XS_P_DRAIN_RESPONSE?"drain":
 		t->waitFor==XS_P_WAIT_DNS?"dns":t->waitFor==XS_P_WAIT_SLOT?"queue":
 		!t->draining && (!t->link || !t->link->connected)?"connect":
-		t->tunnel?"websocket":!t->sent?"upload":!t->received?"header":"body";
+		t->tunnel?"websocket":XS_PUploading(t)?"upload":!t->received?"header":"body";
 	typedef unsigned long long Count;
 	char line[XS_LOG_BYTES];
 	int n=snprintf(line,sizeof(line),"[xs] proxy group=%s generation=%llu worker=%u peer=%d status=%d phase=%s%s "

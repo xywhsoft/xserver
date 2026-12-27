@@ -44,6 +44,12 @@ struct XS_PTx {
 	bool tunnel, requestDone, responseDone, closeClient, closeBackend;
 };
 
+/* An early final response ends the upload without setting sent. */
+static bool XS_PUploading(const XS_PTx* t)
+{
+	return !t->sent && !t->received;
+}
+
 #include "stats.h"
 
 static void XS_PDrive(XS_PTx* t);
@@ -999,7 +1005,7 @@ static int XS_PStep(XS_PTx* t)
 	if ( p && p->closed ) return 502;
 	if ( !p || !p->connected ) return XS_PWatchClient(r,t->watchBytes) ? 0 : 400;
 	int rc;
-	if ( !t->sent && !t->received ) {
+	if ( XS_PUploading(t) ) {
 		if ( XS_PHas(&t->request) ) {
 			rc=XS_PFlush(p->wire,&t->request);
 			if ( rc>0 ) { t->wrote=true; t->uploaded+=(uint64)rc; }
@@ -1032,7 +1038,7 @@ static int XS_PStep(XS_PTx* t)
 			XS_PReleaseUpload(t);
 		}
 	}
-	if ( (t->sent || t->received) && !t->tunnel && !XS_PWatchClient(r,0) ) return 400;
+	if ( !XS_PUploading(t) && !t->tunnel && !XS_PWatchClient(r,0) ) return 400;
 	if ( XS_PHas(&t->response) ) {
 		rc=XS_PFlush(down,&t->response);
 		if ( rc<0 ) { t->downstreamError=true; return 502; }
@@ -1087,7 +1093,7 @@ static bool XS_PRetry(XS_PTx* t)
 	XS_PGroup* g=t->watch.lane->group;
 	XS_HttpRecord* r=t->client;
 	if ( t->downstreamError || t->tunnel || !t->peer || g->count<2 || (t->error!=502 && t->error!=504) ||
-	     (t->error==504 && t->link && t->link->connected && (!t->sent || t->link->paused)) )
+	     (t->error==504 && t->link && t->link->connected && (XS_PUploading(t) || t->link->paused)) )
 		return false;
 	xrtAtomic64Store(&t->peer->failedUntil,XS_IdleNow()+g->cooldown,XMEMORY_RELEASE);
 	if ( !g->retry || t->attempts || t->wrote || t->committed || t->received ||

@@ -2141,6 +2141,44 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
                 self.back.release.set()
                 self.assertEqual(r.read(2), b'pe')
 
+    def test_early_reply_cooldown(self):
+        class RejectUpload(Backend):
+            def do_POST(self):
+                self.close_connection = True
+                body = b'nope' if self.path == '/complete' else b'no'
+                self.wfile.write(b'HTTP/1.1 413 Rejected\r\nContent-Length: 4\r\n\r\n' + body)
+                if self.path == '/stall':
+                    self.server.release.wait(5)
+
+            def do_GET(self):
+                self.reply(b'primary')
+
+        self.cfg['engine']['workers'] = 1
+        self.full.update(stream_request=True)
+        self.group.update(read_idle_timeout=150, failure_timeout=60000, access_log=True)
+        self.back.RequestHandlerClass = RejectUpload
+        with backend() as other:
+            self.group['endpoints'].append(f'http://127.0.0.1:{other.server_port}')
+            for path, code in ((b'/stall', 504), (b'/truncate', 502), (b'/complete', 413)):
+                with self.subTest(path=path), self.running(packed=code == 502):
+                    try:
+                        with connect(self.front) as s, s.makefile('rb') as r:
+                            s.sendall(b'POST ' + path + b' HTTP/1.1\r\nHost: api.test\r\n'
+                                      b'Content-Length: 4096\r\n\r\na')
+                            self.assertIn(b'413 Rejected', r.readline())
+                            self.assertEqual(http.client.parse_headers(r)['Connection'], 'close')
+                            self.assertEqual(r.read(), b'nope' if code == 413 else b'no')
+                    finally:
+                        self.back.release.set()
+                    # Only a failed response body takes the first peer out of rotation.
+                    statuses = [self.get('/empty')[0].status for _ in range(2)]
+                    self.wait_log(f'peer=0 status={code} '.encode())
+                    with self.subTest(check='rotation'):
+                        self.assertEqual(statuses, [204, 200] if code == 413 else [204, 204])
+                    phase = 'complete' if code == 413 else 'body'
+                    self.assertIn(f'peer=0 status={code} phase={phase}'.encode(),
+                                  (self.root/'xs.log').read_bytes())
+
     def test_early_reply_body_budget(self):
         class RejectUpload(Backend):
             def do_POST(self):
