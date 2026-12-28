@@ -314,6 +314,17 @@ def main() -> int:
 
                 path = app / "xs.json"
                 config = json.loads(path.read_text(encoding="utf-8"))
+                # The public reload message is 256 bytes, shorter than a
+                # config diagnostic. Keep the prefix on a UTF-8 boundary.
+                duplicate = "站" * 100
+                invalid = dict(config, services=config["services"] + [
+                    dict(config["services"][0], name=duplicate) for _ in range(2)])
+                path.write_text(json.dumps(invalid), encoding="utf-8")
+                result = wait_reload(port_a, submit_reload(port_a, "/reload-all"))
+                assert result["status"] == "failed", result
+                assert result["message"].startswith("duplicate server name '站"), result
+                assert result["message"].endswith("站"), result
+                assert get(port_a, "/swapstat") == (200, "4")
                 config["services"].extend(
                     {"enabled": False, "class": "http", "ip": "127.0.0.1",
                      "name": f"inactive{i}", "port": 15001+i} for i in range(128))
