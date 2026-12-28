@@ -1635,6 +1635,57 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
                 finally:
                     self.back.release.set()
 
+    def test_paused_reset_batches(self):
+        class Held(Backend):
+            def do_GET(self):
+                if self.path != '/hold':
+                    return super().do_GET()
+                self.server.entered.set()
+                self.server.release.wait(12)
+                self.reply(b'held')
+
+        # More than two poll batches, with live requests around the boundaries.
+        count = 69
+        live = {0, 31, 32, 64, 68}
+        self.back.RequestHandlerClass = Held
+        self.cfg['engine']['workers'] = 1
+        self.group.update(max_connections=1, max_waiting=count, queue_timeout=10000, access_log=True)
+        with self.running(), contextlib.ExitStack() as clients:
+            held = clients.enter_context(contextlib.closing(self.client()))
+            held.request('GET', '/hold', headers={'Host': 'api.test'})
+            self.assertTrue(self.back.entered.wait(2))
+            try:
+                readers = {}
+                with contextlib.ExitStack() as dropped:
+                    for i in range(count):
+                        stack = clients if i in live else dropped
+                        peer = stack.enter_context(connect(self.front))
+                        if i not in live:
+                            self.reset_on_close(peer)
+                        peer.sendall(b'POST /post HTTP/1.1\r\nHost: api.test\r\nExpect: 100-continue\r\n'
+                                     b'Content-Length: 1\r\n\r\n' + bytes([i]) +
+                                     b'GET /empty HTTP/1.1\r\nHost: api.test\r\nConnection: close\r\n\r\n')
+                        r = stack.enter_context(peer.makefile('rb'))
+                        self.assertIn(b'100 Continue', r.readline())
+                        self.assertEqual(r.readline(), b'\r\n')
+                        if i in live:
+                            readers[i] = r
+                            peer.shutdown(socket.SHUT_WR)
+                    self.assertEqual(self.get('/excess')[0].status, 503)
+                deadline = time.monotonic() + 3
+                while (self.root/'xs.log').read_bytes().count(b'status=499 phase=cancel') < count - len(live):
+                    if time.monotonic() >= deadline:
+                        self.fail('paused requests still occupy the queue after reset')
+                    time.sleep(.02)
+            finally:
+                self.back.release.set()
+            self.assertEqual(held.getresponse().read(), b'held')
+            for i, r in readers.items():
+                self.assertIn(b'200 OK', r.readline())
+                self.assertEqual(http.client.parse_headers(r)['Content-Length'], '1')
+                self.assertEqual(r.read(1), bytes([i]))
+                self.assertIn(b'204 No Content', r.readline())
+
     def test_client_reset(self):
         self.group.update(max_connections=1, queue_timeout=1000)
         with self.running():

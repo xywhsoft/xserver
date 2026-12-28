@@ -836,18 +836,51 @@ static bool XS_PTransferExpired(const XS_PTx* t, uint64 now)
 /* A paused transport may not deliver a reset until the next read or
  * write. Observe terminal flags only, without consuming input or SO_ERROR.
  * A hangup alone can be a client still waiting for its response after FIN. */
-static bool XS_PClientReset(XS_HttpRecord* r)
-{
-	xnetsocket socket=xrtNetStreamSocket(XS_HttpTransport(&r->tReg));
-	if ( !socket ) return false;
+enum { XS_P_RESET_BATCH=32, XS_P_RESET_INTERVAL=8, XS_P_RESET_FOUND=UINT8_MAX };
+
 #ifdef _WIN32
-	WSAPOLLFD fd={(SOCKET)xrtNetSocketNative(socket),0,0};
-	int n=WSAPoll(&fd,1,0);
+typedef WSAPOLLFD XS_PPollFd;
 #else
-	struct pollfd fd={(int)xrtNetSocketNative(socket),0,0};
-	int n=poll(&fd,1,0);
+typedef struct pollfd XS_PPollFd;
 #endif
-	return n>0 && (fd.revents&(POLLERR|POLLHUP))==(POLLERR|POLLHUP);
+
+static int XS_PPollClients(XS_PPollFd* fds, unsigned count)
+{
+#ifdef _WIN32
+	return WSAPoll(fds,count,0);
+#else
+	return poll(fds,count,0);
+#endif
+}
+
+/* Look ahead only within this worker's current sweep. Mark results before
+ * any close callback can remove another watch. The clock still visits each
+ * surviving watch in order and owns the only cursor across callbacks. */
+static void XS_PCheckResets(XS_PWatch* first)
+{
+	XS_PPollFd fds[XS_P_RESET_BATCH];
+	XS_PTx* clients[XS_P_RESET_BATCH];
+	unsigned count=0, left=XS_P_RESET_BATCH;
+	for ( XS_PWatch* w=first; w && left; w=w->next,--left ) {
+		if ( w->tick!=first->tick ) continue;
+		XS_PTx* t=(XS_PTx*)w;
+		if ( t->resetTicks!=1 ) continue;
+		/* Each due transaction, including first, still counts this sweep. */
+		t->resetTicks=XS_P_RESET_INTERVAL+1;
+		xnetsocket socket=xrtNetStreamSocket(XS_HttpTransport(&t->client->tReg));
+		if ( !socket ) continue;
+		fds[count]=(XS_PPollFd){.fd=xrtNetSocketNative(socket)};
+		clients[count++]=t;
+	}
+	if ( !count ) return;
+	int ready=XS_PPollClients(fds,count);
+	if ( !ready ) return;
+	for ( unsigned i=0;i<count;++i ) {
+		/* A failed batch must not mask resets on other valid sockets. */
+		if ( ready<0 && (count==1 || XS_PPollClients(&fds[i],1)<=0) ) continue;
+		if ( (fds[i].revents&(POLLERR|POLLHUP))==(POLLERR|POLLHUP) )
+			clients[i]->resetTicks=XS_P_RESET_FOUND;
+	}
 }
 
 static void XS_PTick(XS_PWatch* w, uint64 now)
@@ -856,12 +889,14 @@ static void XS_PTick(XS_PWatch* w, uint64 now)
 	XS_PGroup* g=w->lane->group;
 	/* Check on the first sweep after pausing, then once per eight sweeps.
 	 * The normal close callback owns cancellation and refunds all credits. */
-	if ( t->resetTicks && now!=UINT64_MAX && !--t->resetTicks ) {
-		t->resetTicks=8;
-		if ( XS_PClientReset(t->client) ) {
+	if ( t->resetTicks && now!=UINT64_MAX ) {
+		if ( t->resetTicks==1 ) XS_PCheckResets(w);
+		if ( t->resetTicks==XS_P_RESET_FOUND ) {
+			t->resetTicks=0;
 			XS_PAbort(XS_PClient(t->client));
 			return;
 		}
+		--t->resetTicks;
 	}
 	if ( now==UINT64_MAX ) {
 		if ( !t->error ) t->error=503;
