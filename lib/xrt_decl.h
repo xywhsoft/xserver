@@ -9475,7 +9475,8 @@ static inline int64 __xrtWaitElapsedMs(double Start)
 }
 static inline bool __xrtWaitValid(double Limit)
 {
-    if ( isnan(Limit) || Limit < 0 ) { __xrtWaitInvalid(); return false; }
+    /* Check NaN before the ordered comparison, without a CRT classification call. */
+    if ( Limit != Limit || Limit < 0 ) { __xrtWaitInvalid(); return false; }
     return true;
 }
 static inline bool __xrtWaitExpired(double Limit)
@@ -10721,12 +10722,7 @@ XRT_API xwaitresult xrtFutureWaitFor(xfuture* pFuture, int64 iTimeout);
 
 
 
-/* 等待 Future 到指定单调时钟截止时间。 */
-
-
-
-
-/* 等待首个线性化事件；取消先取得等待锁后不会被迟到终态覆盖。 */
+/* 按相对毫秒数等待。外部取消先取得等待锁时，迟到的终态不会覆盖取消结果。 */
 XRT_API xwaitresult xrtFutureWaitForCancel(
 	xfuture* pFuture,
 	int64 iTimeout,
@@ -11080,11 +11076,6 @@ XRT_API xwaitresult xrtFutureAwait(xfuture* pFuture);
 
 /* 在相对毫秒数内挂起当前调度协程等待 Future。 */
 XRT_API xwaitresult xrtFutureAwaitFor(xfuture* pFuture, int64 iTimeout);
-
-
-
-/* 挂起当前调度协程等待 Future 到指定截止时间。 */
-
 
 
 
@@ -17981,12 +17972,7 @@ XRT_API xwaitresult xrtTaskGroupWaitFor(xtaskgroup* pGroup, int64 iTimeout);
 
 
 
-/* 关闭任务组并等待到指定单调时钟截止时间。 */
-
-
-
-
-/* 关闭任务组，并等待组完成、截止时间或调用方取消中的首个事件。 */
+/* 关闭任务组，在指定毫秒数内等待组完成。调用方可取消等待。 */
 XRT_API xwaitresult xrtTaskGroupWaitForCancel(
 	xtaskgroup* pGroup,
 	int64 iTimeout,
@@ -18262,12 +18248,7 @@ XRT_API xfuture* xrtTaskSubmitFor(
 
 
 
-/* 等待到指定单调时钟截止时间；槽位已经可用时成功优先于超时。 */
-
-
-
-
-/* 等待槽位、截止时间或调用方取消；等待取消不取消已经受理的任务。 */
+/* 在指定毫秒数内等待可用槽位。取消等待不影响已受理的任务。 */
 XRT_API xfuture* xrtTaskSubmitForCancel(
 	xtaskpool* pPool,
 	xtaskproc pProc,
@@ -18299,12 +18280,7 @@ XRT_API xwaitresult xrtTaskPoolWaitFor(xtaskpool* pPool, int64 iTimeout);
 
 
 
-/* 等待已关闭任务池排空到指定单调时钟截止时间。 */
-
-
-
-
-/* 等待池排空、截止时间或调用方取消中的首个事件。 */
+/* 在指定毫秒数内等待已关闭的任务池排空。调用方可取消等待。 */
 XRT_API xwaitresult xrtTaskPoolWaitForCancel(
 	xtaskpool* pPool,
 	int64 iTimeout,
@@ -18369,12 +18345,7 @@ XRT_API xfuture* xrtTaskGroupSubmitFor(
 
 
 
-/* 等待任务池槽位到指定单调时钟截止时间并原子纳入组。 */
-
-
-
-
-/* 同时受截止时间、调用方取消和任务组取消约束地等待提交。 */
+/* 在指定毫秒数内等待提交。调用方和任务组均可取消等待。 */
 XRT_API xfuture* xrtTaskGroupSubmitForCancel(
 	xtaskgroup* pGroup,
 	xtaskpool* pPool,
@@ -22500,11 +22471,6 @@ XRT_API xwaitresult xrtChannelSendFor(
 
 
 
-/* 等待发送一个指针值到指定单调时钟截止时间。 */
-
-
-
-
 /* 非阻塞接收；输出必须对齐且不能覆盖 Channel 或内部指针环。 */
 XRT_API xchannelresult xrtChannelTryRecv(
 	xchannel* pChannel,
@@ -22524,11 +22490,6 @@ XRT_API xwaitresult xrtChannelRecvFor(
 	ptr* pItem,
 	int64 iTimeout
 );
-
-
-
-/* 等待接收一个指针值到指定单调时钟截止时间。 */
-
 
 
 
@@ -22553,11 +22514,6 @@ XRT_API xwaitresult xrtChannelSendForCancel(
 
 
 
-/* 等待发送到截止时间，并允许取消令牌中断尚未提交的操作。 */
-
-
-
-
 /* 无限等待接收，并允许取消令牌中断尚未完成的操作。 */
 XRT_API xwaitresult xrtChannelRecvCancel(
 	xchannel* pChannel,
@@ -22574,11 +22530,6 @@ XRT_API xwaitresult xrtChannelRecvForCancel(
 	int64 iTimeout,
 	xcancel* pCancel
 );
-
-
-
-/* 等待接收到截止时间，并允许取消令牌中断尚未完成的操作。 */
-
 
 #endif
 
@@ -22671,18 +22622,13 @@ XRT_API xchannelselectresult xrtChannelSelectFor(
 	int64 iTimeout
 );
 
-
-
-/* 等待任意一个 case 原子提交到指定单调时钟截止时间。 */
-
-
 #endif
 
 
 
 #if defined(XRT_FEATURE_CHANNEL_SELECT_CANCEL)
 
-/* 等待任意 case 提交，并允许取消令牌中断未提交的选择。 */
+/* 在相对毫秒数内等待任意 case 提交，允许取消未提交的选择。 */
 XRT_API xchannelselectresult xrtChannelSelectForCancel(
 	const xchannelcase* pCases,
 	size_t iCount,
@@ -22713,11 +22659,6 @@ XRT_API xwaitresult xrtChannelSendAwaitFor(
 
 
 
-/* 在当前调度协程中挂起发送，直到绝对截止时间。 */
-
-
-
-
 /* 在当前调度协程中挂起接收，不阻塞调度线程。 */
 XRT_API xwaitresult xrtChannelRecvAwait(
 	xchannel* pChannel,
@@ -22735,11 +22676,6 @@ XRT_API xwaitresult xrtChannelRecvAwaitFor(
 
 
 
-/* 在当前调度协程中挂起接收，直到绝对截止时间。 */
-
-
-
-
 /* 在当前调度协程中挂起，直到任意一个 case 原子提交。 */
 XRT_API xchannelselectresult xrtChannelSelectAwait(
 	const xchannelcase* pCases,
@@ -22754,11 +22690,6 @@ XRT_API xchannelselectresult xrtChannelSelectAwaitFor(
 	size_t iCount,
 	int64 iTimeout
 );
-
-
-
-/* 在当前调度协程中挂起，直到任意 case 提交或到达截止时间。 */
-
 
 #endif
 
@@ -40025,7 +39956,7 @@ XRT_API xfuture* xrtTaskNetAfter(
 
 
 
-/* 在指定单调时钟截止时间到期后向亲和 Worker 提交任务。 */
+/* 按相对毫秒数延迟向亲和 Worker 提交任务。 */
 XRT_API xfuture* xrtTaskNetFor(
 	xnetengine* pEngine,
 	uint64 iAffinity,
@@ -40074,7 +40005,7 @@ XRT_API xfuture* xrtTaskGroupNetAfter(
 
 
 
-/* 按单调截止时间提交网络任务，并原子纳入任务组。 */
+/* 按相对毫秒数延迟调度网络任务，并原子纳入任务组。 */
 XRT_API xfuture* xrtTaskGroupNetFor(
 	xtaskgroup* pGroup,
 	xnetengine* pEngine,

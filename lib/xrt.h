@@ -7010,7 +7010,8 @@ static inline int64 __xrtWaitElapsedMs(double Start)
 }
 static inline bool __xrtWaitValid(double Limit)
 {
-    if ( isnan(Limit) || Limit < 0 ) { __xrtWaitInvalid(); return false; }
+    /* Check NaN before the ordered comparison, without a CRT classification call. */
+    if ( Limit != Limit || Limit < 0 ) { __xrtWaitInvalid(); return false; }
     return true;
 }
 static inline bool __xrtWaitExpired(double Limit)
@@ -8256,12 +8257,7 @@ XRT_API xwaitresult xrtFutureWaitFor(xfuture* pFuture, int64 iTimeout);
 
 
 
-/* 等待 Future 到指定单调时钟截止时间。 */
-
-
-
-
-/* 等待首个线性化事件；取消先取得等待锁后不会被迟到终态覆盖。 */
+/* 按相对毫秒数等待。外部取消先取得等待锁时，迟到的终态不会覆盖取消结果。 */
 XRT_API xwaitresult xrtFutureWaitForCancel(
 	xfuture* pFuture,
 	int64 iTimeout,
@@ -8615,11 +8611,6 @@ XRT_API xwaitresult xrtFutureAwait(xfuture* pFuture);
 
 /* 在相对毫秒数内挂起当前调度协程等待 Future。 */
 XRT_API xwaitresult xrtFutureAwaitFor(xfuture* pFuture, int64 iTimeout);
-
-
-
-/* 挂起当前调度协程等待 Future 到指定截止时间。 */
-
 
 
 
@@ -15516,12 +15507,7 @@ XRT_API xwaitresult xrtTaskGroupWaitFor(xtaskgroup* pGroup, int64 iTimeout);
 
 
 
-/* 关闭任务组并等待到指定单调时钟截止时间。 */
-
-
-
-
-/* 关闭任务组，并等待组完成、截止时间或调用方取消中的首个事件。 */
+/* 关闭任务组，在指定毫秒数内等待组完成。调用方可取消等待。 */
 XRT_API xwaitresult xrtTaskGroupWaitForCancel(
 	xtaskgroup* pGroup,
 	int64 iTimeout,
@@ -15797,12 +15783,7 @@ XRT_API xfuture* xrtTaskSubmitFor(
 
 
 
-/* 等待到指定单调时钟截止时间；槽位已经可用时成功优先于超时。 */
-
-
-
-
-/* 等待槽位、截止时间或调用方取消；等待取消不取消已经受理的任务。 */
+/* 在指定毫秒数内等待可用槽位。取消等待不影响已受理的任务。 */
 XRT_API xfuture* xrtTaskSubmitForCancel(
 	xtaskpool* pPool,
 	xtaskproc pProc,
@@ -15834,12 +15815,7 @@ XRT_API xwaitresult xrtTaskPoolWaitFor(xtaskpool* pPool, int64 iTimeout);
 
 
 
-/* 等待已关闭任务池排空到指定单调时钟截止时间。 */
-
-
-
-
-/* 等待池排空、截止时间或调用方取消中的首个事件。 */
+/* 在指定毫秒数内等待已关闭的任务池排空。调用方可取消等待。 */
 XRT_API xwaitresult xrtTaskPoolWaitForCancel(
 	xtaskpool* pPool,
 	int64 iTimeout,
@@ -15904,12 +15880,7 @@ XRT_API xfuture* xrtTaskGroupSubmitFor(
 
 
 
-/* 等待任务池槽位到指定单调时钟截止时间并原子纳入组。 */
-
-
-
-
-/* 同时受截止时间、调用方取消和任务组取消约束地等待提交。 */
+/* 在指定毫秒数内等待提交。调用方和任务组均可取消等待。 */
 XRT_API xfuture* xrtTaskGroupSubmitForCancel(
 	xtaskgroup* pGroup,
 	xtaskpool* pPool,
@@ -20035,11 +20006,6 @@ XRT_API xwaitresult xrtChannelSendFor(
 
 
 
-/* 等待发送一个指针值到指定单调时钟截止时间。 */
-
-
-
-
 /* 非阻塞接收；输出必须对齐且不能覆盖 Channel 或内部指针环。 */
 XRT_API xchannelresult xrtChannelTryRecv(
 	xchannel* pChannel,
@@ -20059,11 +20025,6 @@ XRT_API xwaitresult xrtChannelRecvFor(
 	ptr* pItem,
 	int64 iTimeout
 );
-
-
-
-/* 等待接收一个指针值到指定单调时钟截止时间。 */
-
 
 
 
@@ -20088,11 +20049,6 @@ XRT_API xwaitresult xrtChannelSendForCancel(
 
 
 
-/* 等待发送到截止时间，并允许取消令牌中断尚未提交的操作。 */
-
-
-
-
 /* 无限等待接收，并允许取消令牌中断尚未完成的操作。 */
 XRT_API xwaitresult xrtChannelRecvCancel(
 	xchannel* pChannel,
@@ -20109,11 +20065,6 @@ XRT_API xwaitresult xrtChannelRecvForCancel(
 	int64 iTimeout,
 	xcancel* pCancel
 );
-
-
-
-/* 等待接收到截止时间，并允许取消令牌中断尚未完成的操作。 */
-
 
 #endif
 
@@ -20206,18 +20157,13 @@ XRT_API xchannelselectresult xrtChannelSelectFor(
 	int64 iTimeout
 );
 
-
-
-/* 等待任意一个 case 原子提交到指定单调时钟截止时间。 */
-
-
 #endif
 
 
 
 #if defined(XRT_FEATURE_CHANNEL_SELECT_CANCEL)
 
-/* 等待任意 case 提交，并允许取消令牌中断未提交的选择。 */
+/* 在相对毫秒数内等待任意 case 提交，允许取消未提交的选择。 */
 XRT_API xchannelselectresult xrtChannelSelectForCancel(
 	const xchannelcase* pCases,
 	size_t iCount,
@@ -20248,11 +20194,6 @@ XRT_API xwaitresult xrtChannelSendAwaitFor(
 
 
 
-/* 在当前调度协程中挂起发送，直到绝对截止时间。 */
-
-
-
-
 /* 在当前调度协程中挂起接收，不阻塞调度线程。 */
 XRT_API xwaitresult xrtChannelRecvAwait(
 	xchannel* pChannel,
@@ -20270,11 +20211,6 @@ XRT_API xwaitresult xrtChannelRecvAwaitFor(
 
 
 
-/* 在当前调度协程中挂起接收，直到绝对截止时间。 */
-
-
-
-
 /* 在当前调度协程中挂起，直到任意一个 case 原子提交。 */
 XRT_API xchannelselectresult xrtChannelSelectAwait(
 	const xchannelcase* pCases,
@@ -20289,11 +20225,6 @@ XRT_API xchannelselectresult xrtChannelSelectAwaitFor(
 	size_t iCount,
 	int64 iTimeout
 );
-
-
-
-/* 在当前调度协程中挂起，直到任意 case 提交或到达截止时间。 */
-
 
 #endif
 
@@ -37560,7 +37491,7 @@ XRT_API xfuture* xrtTaskNetAfter(
 
 
 
-/* 在指定单调时钟截止时间到期后向亲和 Worker 提交任务。 */
+/* 按相对毫秒数延迟向亲和 Worker 提交任务。 */
 XRT_API xfuture* xrtTaskNetFor(
 	xnetengine* pEngine,
 	uint64 iAffinity,
@@ -37609,7 +37540,7 @@ XRT_API xfuture* xrtTaskGroupNetAfter(
 
 
 
-/* 按单调截止时间提交网络任务，并原子纳入任务组。 */
+/* 按相对毫秒数延迟调度网络任务，并原子纳入任务组。 */
 XRT_API xfuture* xrtTaskGroupNetFor(
 	xtaskgroup* pGroup,
 	xnetengine* pEngine,
@@ -46180,19 +46111,10 @@ static inline uint64 __xrtNativeThreadId(pthread_t tThread)
 	memcpy(&iId, &tThread, iSize);
 	return iId != 0 ? iId : UINT64_C(1);
 }
+#define __xrtCurrentThreadId() __xrtNativeThreadId(pthread_self())
+#else
+#define __xrtCurrentThreadId() ((uint64)GetCurrentThreadId())
 #endif
-
-
-
-/* 返回当前平台线程在进程内稳定的非零标识。 */
-static inline uint64 __xrtCurrentThreadId(void)
-{
-	#if defined(_WIN32) || defined(_WIN64)
-		return (uint64)GetCurrentThreadId();
-	#else
-		return __xrtNativeThreadId(pthread_self());
-	#endif
-}
 
 
 
@@ -48516,7 +48438,7 @@ typedef struct xrt_mutex_impl {
 	uint32 Magic;
 	#if defined(_WIN32) || defined(_WIN64)
 		SRWLOCK Lock;
-		volatile LONG Owner;
+		volatile int32 Owner;
 	#else
 		pthread_mutex_t Lock;
 		uint64 Owner;
@@ -48537,15 +48459,18 @@ static inline xrt_mutex_impl* __xrtMutexImpl(xmutex* pMutex)
 
 
 
+/* Windows TinyCC 在调用处直接读写对齐的 32 位所有者，用编译器屏障保证顺序。 */
+#if defined(__TINYC__) && defined(_WIN32) && (defined(__i386__) || defined(__x86_64__))
+#define __xrtMutexOwnerLoad(p) \
+	({ uint32 owner = (uint32)(p)->Owner; __asm__ volatile ("" ::: "memory"); owner; })
+#define __xrtMutexOwnerStore(p, id) \
+	__asm__ volatile ("movl %1, (%0)" : : "r"(&(p)->Owner), "r"((int32)(id)) : "memory")
+#else
 /* 原子读取互斥锁当前所有者。 */
 static inline uint64 __xrtMutexOwnerLoad(const xrt_mutex_impl* pImpl)
 {
 	#if defined(_WIN32) || defined(_WIN64)
-		return (uint64)(uint32)InterlockedCompareExchange(
-			(volatile LONG*)&pImpl->Owner,
-			0,
-			0
-		);
+		return (uint32)__xrtMemoryLoad(&pImpl->Owner);
 	#elif defined(__GNUC__) || defined(__clang__)
 		return __atomic_load_n(&pImpl->Owner, __ATOMIC_ACQUIRE);
 	#else
@@ -48555,17 +48480,18 @@ static inline uint64 __xrtMutexOwnerLoad(const xrt_mutex_impl* pImpl)
 
 
 
-/* 原子发布互斥锁当前所有者。 */
+/* 锁本身由系统同步。所有者只需配对的 acquire/release 读写。 */
 static inline void __xrtMutexOwnerStore(xrt_mutex_impl* pImpl, uint64 iOwner)
 {
-	#if defined(_WIN32) || defined(_WIN64)
-		(void)InterlockedExchange(&pImpl->Owner, (LONG)iOwner);
-	#elif defined(__GNUC__) || defined(__clang__)
+	#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
 		__atomic_store_n(&pImpl->Owner, iOwner, __ATOMIC_RELEASE);
+	#elif defined(_WIN32) || defined(_WIN64)
+		(void)InterlockedExchange((volatile LONG*)&pImpl->Owner, (LONG)iOwner);
 	#else
 		pImpl->Owner = iOwner;
 	#endif
 }
+#endif
 #endif
 
 
@@ -50073,6 +49999,10 @@ struct xnetresolver {
 #ifndef XRT_INTERNAL_CANCEL_H
 #define XRT_INTERNAL_CANCEL_H
 #if defined(XRT_FEATURE_CANCEL)
+#if defined(XRT_FEATURE_TASK_POOL)
+uint64 __xrtCancelQueueStamp(void);
+bool __xrtCancelQueueCheck(xcancel* pCancel);
+#endif
 /* Collector-only: the same exclusive freeze has admitted this observer-free
  * token. Publish last-producer cancellation without locks, allocation or user
  * notification. Never use this for an ordinary cancellation request. */
@@ -50913,8 +50843,9 @@ xtemparena* __xrtTempContextSwap(xtemparena* pArena);
 /* 任务作业集中保存执行、结果端点、取消令牌和受理后的数据所有权。 */
 typedef struct xrt_task_job {
 	struct xrt_task_job* Next;
-	struct xrt_task_job* RunningPrevious;
+	xcancel* Cancel;
 	struct xrt_task_job* RunningNext;
+	struct xrt_task_job** RunningLink; /* 待通知链中指向自身的槽位。 */
 	xtaskproc Proc;
 	ptr Data;
 	xfuturefreeproc Destroy;
@@ -50931,8 +50862,6 @@ typedef struct xrt_task_job {
 	bool OwnershipCleared;
 	xfuture* Future;
 	xpromise* Promise;
-	xcancel* Cancel;
-	bool CancelPosted;
 } xrt_task_job;
 
 
@@ -50983,6 +50912,12 @@ void __xrtTaskDestroy(xrt_task_job* pJob, bool bDestroyData);
 
 
 #if defined(XRT_FEATURE_TASK_POOL)
+
+/* 任务组和调用方可独立中断容量等待。 */
+xfuture* __xrtTaskPoolSubmitWait(xtaskpool* pPool, xtaskproc pProc, ptr pData,
+	const xtaskargs* pArgs, double iDeadline, xcancel* pCaller, xcancel* pGroupCancel);
+
+
 
 /* One real pool reference for an accepted native resource whose finalizer may
  * be posted later. The resource is not graph-admitted: its credit remains an
@@ -51955,11 +51890,8 @@ void __xrtChannelUnlock(xrt_channel_impl* pImpl);
 
 
 
-/* 检查接收输出没有覆盖 Channel 对象或内部指针环。 */
-bool __xrtChannelOutputValid(
-	const xrt_channel_impl* pImpl,
-	const ptr* pItem
-);
+/* 接收前锁定 Channel 并验证输出，失败时不持锁。 */
+xrt_channel_impl* __xrtChannelLockRecv(xchannel* pChannel, const ptr* pItem);
 
 
 
@@ -51983,9 +51915,7 @@ xchannelresult __xrtChannelTryRecvLocked(
 
 /* Shared split-phase engine: subscriptions own their nodes and private output
  * until physical unlink; synchronous drivers alone use stack waiters. */
-bool __xrtChannelSelectCasesValid(const xchannelcase*,size_t);
 size_t __xrtChannelSelectStartIndex(size_t);
-xchannelselectresult __xrtChannelSelectTryCases(const xchannelcase*,size_t,size_t);
 bool __xrtChannelSelectRegister(xrt_channel_select_waiter*);
 void __xrtChannelSelectUnregisterAll(xrt_channel_select_waiter*,size_t);
 void __xrtChannelSelectTryWaiters(xrt_channel_select_waiter*,size_t,size_t);
@@ -84369,9 +84299,12 @@ bool __xrtQueuePrepareBuffer(
 /* 初始化序列槽，使指定空环的每个逻辑位置都可由生产者预留。 */
 void __xrtQueueSlotsSetup(xqueueslot* pSlots, size_t iCapacity)
 {
-	for ( size_t i = 0; i < iCapacity; i++ ) {
-		pSlots[i].Sequence.Value = (uint32)i;
-		pSlots[i].Item = NULL;
+	/* 序列槽容量至少为二且为 2 的幂。 */
+	for ( uint32 i = 0; i < iCapacity; i += 2u, pSlots += 2 ) {
+		pSlots[0].Sequence.Value = i;
+		pSlots[0].Item = NULL;
+		pSlots[1].Sequence.Value = i + 1u;
+		pSlots[1].Item = NULL;
 	}
 }
 
@@ -97848,12 +97781,22 @@ XRT_API const xrtownershipadapterv1* xrtNetResolveOpOwnershipAdapterV1(xrtowners
 
 #if defined(XRT_FEATURE_CANCEL)
 
+/* Windows TinyCC 不内联读取函数。x86 对齐的 32 位易变读取配合
+ * 编译器屏障提供 acquire 顺序，避免每层令牌都调用一次函数。 */
+#if defined(__TINYC__) && (defined(_WIN32) || defined(_WIN64)) && \
+	(defined(__x86_64__) || defined(__i386__))
+	#define __xrtCancelFlagLoad(p) ({ int32 iFlag = *(p); __asm__ volatile ("" ::: "memory"); iFlag; })
+#else
+	#define __xrtCancelFlagLoad __xrtAtomicRefLoad
+#endif
+
 /* 一个父链节点只挂入对应令牌的监听链表。 */
 typedef struct xcancelnode {
 	struct xcancelnode* Next;
 	struct xcancelwatch* Watch;
 	struct xcancel* Cancel;
-	bool Linked;
+	/* 指向持有本节点的链表槽，摘下后置空。 */
+	struct xcancelnode** Link;
 } xcancelnode;
 
 
@@ -97861,7 +97804,7 @@ typedef struct xcancelnode {
 /* 取消令牌保留父令牌，并用互斥锁保护监听链表。 */
 struct xcancel {
 	volatile int32 RefCount;
-	volatile int32 Requested;
+	volatile int32 Requested; /* 仅 1 表示已取消，-1 表示满队列检查过但尚未取消。 */
 	xmutex Lock;
 	struct xcancel* Parent;
 	xcancelnode* WatchHead;
@@ -97869,6 +97812,67 @@ struct xcancel {
 	const void* OwnershipClaim;
 	bool OwnershipCleared;
 };
+
+
+
+#if defined(XRT_FEATURE_TASK_POOL)
+/* 只合并满队列检查过的令牌的取消，避免被拒任务销毁私有令牌时反复失效。
+ * 各池共用版本，锁只保护版本推进和读取。回绕为 0 后永久恢复逐项检查。 */
+static volatile int32 __xrtCancelQueueDirty;
+
+
+
+uint64 __xrtCancelQueueStamp(void)
+{
+	static xrt_spinlock Lock = XRT_INTERNAL_SPIN_INIT;
+	static uint64 Epoch = 2;
+	uint64 Result;
+
+	__xrtSpinLock(&Lock);
+	if ( __xrtCancelFlagLoad(&__xrtCancelQueueDirty) && Epoch ) {
+		(void)__xrtAtomicRefCompareExchange(&__xrtCancelQueueDirty, 0, 1);
+		Epoch++;
+	}
+	Result = Epoch;
+	__xrtSpinUnlock(&Lock);
+	return Result;
+}
+
+
+
+bool __xrtCancelQueueCheck(xcancel* pCancel)
+{
+	/* Windows TinyCC 不内联 CAS，长队列逐项调用的开销高。与通用路径相同，
+	 * 只有从 0 改为 -1 才能标记，返回原值以免覆盖并发取消。 */
+	for ( ; pCancel != NULL; pCancel = pCancel->Parent ) {
+		int32 iState;
+
+		#if defined(__TINYC__) && (defined(_WIN32) || defined(_WIN64)) && \
+			(defined(__x86_64__) || defined(__i386__))
+			__asm__ volatile ("lock; cmpxchgl %2, %1"
+				: "=a"(iState), "+m"(pCancel->Requested) : "r"(-1), "0"(0) : "cc", "memory");
+		#else
+			iState = __xrtAtomicRefCompareExchange(&pCancel->Requested, -1, 0);
+		#endif
+		if ( iState == 1 ) return true;
+	}
+	return false;
+}
+
+
+
+/* 先清标记，再令旧版本失效，最后发布取消。若期间有扫描重新标记，
+ * 需要再次失效。独占回收路径也调用这里，不能加锁或分配内存。 */
+static void __xrtCancelPublish(xcancel* pCancel)
+{
+	while ( __xrtAtomicRefCompareExchange(&pCancel->Requested, 1, 0) == -1 ) {
+		(void)__xrtAtomicRefCompareExchange(&pCancel->Requested, 0, -1);
+		(void)__xrtAtomicRefCompareExchange(&__xrtCancelQueueDirty, 1, 0);
+	}
+}
+#else
+	#define __xrtCancelPublish(p) ((void)__xrtAtomicRefCompareExchange(&(p)->Requested, 1, 0))
+#endif
 
 
 
@@ -97921,7 +97925,7 @@ XRT_API const xrtownershipadapterv1* xrtCancelOwnershipAdapterV1(xrtownershipref
 void __xrtCancelOwnershipCloseUnobserved(xcancel* pCancel)
 {
 	if (pCancel == NULL || pCancel->WatchHead != NULL) abort();
-	(void)__xrtAtomicRefCompareExchange(&pCancel->Requested, 1, 0);
+	__xrtCancelPublish(pCancel);
 }
 
 /* 监听对象集中保存回调状态和全部父链节点，避免逐节点分配。 */
@@ -97937,7 +97941,6 @@ struct xcancelwatch {
 	bool Armed;
 	bool CallbackStarted;
 	bool CallbackActive;
-	bool CallbackThreadValid;
 	bool Destroying;
 	bool DeferredRelease;
 	size_t Dispatching;
@@ -98024,16 +98027,17 @@ XRT_API xrtownershipref xrtCancelWatchOwnership(const xcancelwatch* pWatch)
 
 
 
-/* 释放监听对象的一个内部引用。 */
-static void __xrtCancelWatchRelease(xcancelwatch* pWatch)
+static void __xrtOwnershipBody_CancelDestroy(xcancel* pCancel);
+
+
+
+/* 归还监听引用并结束本次变更。用户的 Drop 必须在作用域外执行。 */
+static void __xrtCancelWatchReleaseInScope(xcancelwatch* pWatch, xrtownershipscope* pMutation)
 {
 	xcancel* pCancel; ptr pData; const xcancelwatchownershipv1* pPolicy;
-	xrtownershipscope Mutation = {0};
 
-	if (pWatch == NULL) return;
-	if (!xrtOwnershipMutationBegin(&Mutation)) abort();
 	if (xrtRefRelease(&pWatch->RefCount) != 0) {
-		if (!xrtOwnershipScopeEnd(&Mutation)) abort();
+		if (!xrtOwnershipScopeEnd(pMutation)) abort();
 		return;
 	}
 	pCancel = pWatch->Cancel;
@@ -98041,12 +98045,26 @@ static void __xrtCancelWatchRelease(xcancelwatch* pWatch)
 	(void)xrtCondUnit(&pWatch->Idle);
 	(void)xrtMutexUnit(&pWatch->Lock);
 	xrtFree(pWatch);
-	if (!xrtOwnershipScopeEnd(&Mutation)) abort();
 	if (pPolicy != NULL && pData != NULL) {
+		if (!xrtOwnershipScopeEnd(pMutation)) abort();
 		xerror* pPrevious = xrtTakeError(); pPolicy->Drop(pData);
 		__xrtErrorRestoreOwned(pPrevious);
+		xrtCancelDestroy(pCancel);
+	} else {
+		__xrtOwnershipBody_CancelDestroy(pCancel);
+		if (!xrtOwnershipScopeEnd(pMutation)) abort();
 	}
-	xrtCancelDestroy(pCancel);
+}
+
+
+
+/* 归还不在变更作用域内的监听引用。 */
+static void __xrtCancelWatchRelease(xcancelwatch* pWatch)
+{
+	xrtownershipscope Mutation = {0};
+	if (pWatch == NULL) return;
+	if (!xrtOwnershipMutationBegin(&Mutation)) abort();
+	__xrtCancelWatchReleaseInScope(pWatch, &Mutation);
 }
 
 
@@ -98054,9 +98072,6 @@ static void __xrtCancelWatchRelease(xcancelwatch* pWatch)
 /* 判断当前线程是否正在执行指定监听的回调。 */
 static bool __xrtCancelWatchIsCallbackThread(const xcancelwatch* pWatch)
 {
-	if ( !pWatch->CallbackThreadValid ) {
-		return false;
-	}
 	#if defined(_WIN32) || defined(_WIN64)
 		return pWatch->CallbackThread == GetCurrentThreadId();
 	#else
@@ -98066,77 +98081,52 @@ static bool __xrtCancelWatchIsCallbackThread(const xcancelwatch* pWatch)
 
 
 
-/* 在持有监听锁时记录回调启动，并返回待执行过程。 */
-static xcancelproc __xrtCancelWatchStart(xcancelwatch* pWatch, ptr* ppData)
+/* 装配与派发都可能先到。后到者启动一次回调，本函数负责结束调用方的变更作用域。 */
+static void __xrtCancelWatchDeliver(xcancelwatch* pWatch, bool bArm, xrtownershipscope* pMutation)
 {
-	if (
-		pWatch->Destroying || pWatch->OwnershipCleared || !pWatch->Armed ||
-		(__xrtAtomicRefLoad(&pWatch->Triggered) == 0) ||
-		pWatch->CallbackStarted
-	) {
-		return NULL;
-	}
-	pWatch->CallbackStarted = true;
-	pWatch->CallbackActive = true;
-	pWatch->CallbackThreadValid = true;
-	#if defined(_WIN32) || defined(_WIN64)
-		pWatch->CallbackThread = GetCurrentThreadId();
-	#else
-		pWatch->CallbackThread = pthread_self();
-	#endif
-	*ppData = pWatch->Data;
-	return pWatch->Proc;
-}
+	bool bRelease = false;
 
-
-
-/* 执行回调并在返回后唤醒注销方或完成回调内延迟回收。 */
-static void __xrtCancelWatchRun(
-	xcancelwatch* pWatch,
-	xcancelproc pProc,
-	ptr pData
-)
-{
-	bool bRelease;
-	xrtownershipscope Mutation = {0}, Callback = {0};
-
-	if (pWatch->OwnershipPolicy == NULL && !xrtOwnershipMutationBegin(&Callback)) abort();
-	pProc(pData);
-	if (pWatch->OwnershipPolicy == NULL && !xrtOwnershipScopeEnd(&Callback)) abort();
-	if (!xrtOwnershipMutationBegin(&Mutation)) abort();
 	(void)xrtMutexLock(&pWatch->Lock);
-	pWatch->CallbackActive = false;
-	pWatch->CallbackThreadValid = false;
-	bRelease = pWatch->DeferredRelease;
-	pWatch->DeferredRelease = false;
-	(void)xrtCondBroadcast(&pWatch->Idle);
-	(void)xrtMutexUnlock(&pWatch->Lock);
-	if (!xrtOwnershipScopeEnd(&Mutation)) abort();
-	if ( bRelease ) {
-		__xrtCancelWatchRelease(pWatch);
-	}
-}
-
-
-
-/* 标记监听已触发，并在监听完成装配后同步执行一次回调。 */
-static void __xrtCancelWatchNotify(xcancelwatch* pWatch)
-{
-	xcancelproc pProc = NULL;
-	ptr pData = NULL;
-	xrtownershipscope Mutation = {0};
-
-	if (!xrtOwnershipMutationBegin(&Mutation)) abort();
-	(void)xrtMutexLock(&pWatch->Lock);
-	if ( !pWatch->Destroying && (__xrtAtomicRefLoad(&pWatch->Triggered) == 0) ) {
+	if ( bArm ) {
+		pWatch->Armed = true;
+	} else if ( !pWatch->Destroying && !__xrtCancelFlagLoad(&pWatch->Triggered) ) {
 		(void)__xrtAtomicRefCompareExchange(&pWatch->Triggered, 1, 0);
-		pProc = __xrtCancelWatchStart(pWatch, &pData);
+	}
+
+	if ( pWatch->Armed && !pWatch->Destroying && !pWatch->OwnershipCleared &&
+		 !pWatch->CallbackStarted && __xrtCancelFlagLoad(&pWatch->Triggered) ) {
+		bool bOwned = pWatch->OwnershipPolicy != NULL;
+		pWatch->CallbackStarted = true;
+		pWatch->CallbackActive = true;
+		#if defined(_WIN32) || defined(_WIN64)
+			pWatch->CallbackThread = GetCurrentThreadId();
+		#else
+			pWatch->CallbackThread = pthread_self();
+		#endif
+		(void)xrtMutexUnlock(&pWatch->Lock);
+
+		/* 借用型回调保持冻结隔离，拥有型回调只靠真实引用保活。 */
+		if ( bOwned && !xrtOwnershipScopeEnd(pMutation) ) abort();
+		pWatch->Proc(pWatch->Data);
+		if ( bOwned && !xrtOwnershipMutationBegin(pMutation) ) abort();
+
+		(void)xrtMutexLock(&pWatch->Lock);
+		pWatch->CallbackActive = false;
+		bRelease = pWatch->DeferredRelease;
+		pWatch->DeferredRelease = false;
+		/* 只有已进入注销流程的线程才可能等待回调结束。 */
+		if ( pWatch->Destroying ) (void)xrtCondBroadcast(&pWatch->Idle);
+	}
+	if ( !bArm ) {
+		if ( !pWatch->Dispatching ) abort();
+		--pWatch->Dispatching;
 	}
 	(void)xrtMutexUnlock(&pWatch->Lock);
-	if (!xrtOwnershipScopeEnd(&Mutation)) abort();
-	if ( pProc != NULL ) {
-		__xrtCancelWatchRun(pWatch, pProc, pData);
-	}
+
+	/* 自注销同时持有派发和注册引用时，先归还一个，最后一次释放处理析构。 */
+	if ( !bArm && bRelease && xrtRefRelease(&pWatch->RefCount) < 1 ) abort();
+	if ( !bArm || bRelease ) __xrtCancelWatchReleaseInScope(pWatch, pMutation);
+	else if ( !xrtOwnershipScopeEnd(pMutation) ) abort();
 }
 
 
@@ -98243,18 +98233,20 @@ XRT_API bool xrtCancelRequest(xcancel* pCancel)
 		__xrtErrorSetInvalidState(); return false;
 	}
 	(void)xrtMutexLock(&pCancel->Lock);
-	if ( __xrtAtomicRefLoad(&pCancel->Requested) != 0 ) {
+	if ( __xrtCancelFlagLoad(&pCancel->Requested) > 0 ) {
 		(void)xrtMutexUnlock(&pCancel->Lock);
 		if (!xrtOwnershipScopeEnd(&Mutation)) abort();
 		return false;
 	}
 	if (xrtRefRetain(&pCancel->RefCount) < 0) abort();
-	++pCancel->ActiveRequests;
-	(void)__xrtAtomicRefCompareExchange(&pCancel->Requested, 1, 0);
+	__xrtCancelPublish(pCancel);
 	pList = pCancel->WatchHead;
+	/* 无监听时直接在当前作用域归还请求引用。 */
+	if ( pList == NULL ) goto Finish;
+	++pCancel->ActiveRequests;
 	pCancel->WatchHead = NULL;
 	for ( pNode = pList; pNode != NULL; pNode = pNode->Next ) {
-		pNode->Linked = false;
+		pNode->Link = NULL;
 		(void)xrtRefRetain(&pNode->Watch->RefCount);
 		(void)xrtMutexLock(&pNode->Watch->Lock);
 		++pNode->Watch->Dispatching;
@@ -98268,22 +98260,15 @@ XRT_API bool xrtCancelRequest(xcancel* pCancel)
 		pNode = pList;
 		pList = pNode->Next;
 		pNode->Next = NULL;
-		if (!xrtOwnershipScopeEnd(&Mutation)) abort();
-		__xrtCancelWatchNotify(pNode->Watch);
-		if (!xrtOwnershipMutationBegin(&Mutation)) abort();
-		(void)xrtMutexLock(&pNode->Watch->Lock);
-		if (!pNode->Watch->Dispatching) abort();
-		--pNode->Watch->Dispatching;
-		(void)xrtMutexUnlock(&pNode->Watch->Lock);
-		if (!xrtOwnershipScopeEnd(&Mutation)) abort();
-		__xrtCancelWatchRelease(pNode->Watch);
+		__xrtCancelWatchDeliver(pNode->Watch, false, &Mutation);
 	}
 	if (!xrtOwnershipMutationBegin(&Mutation)) abort();
 	(void)xrtMutexLock(&pCancel->Lock);
 	--pCancel->ActiveRequests;
+Finish:
 	(void)xrtMutexUnlock(&pCancel->Lock);
+	__xrtOwnershipBody_CancelDestroy(pCancel);
 	if (!xrtOwnershipScopeEnd(&Mutation)) abort();
-	xrtCancelDestroy(pCancel);
 	return true;
 }
 
@@ -98293,7 +98278,7 @@ XRT_API bool xrtCancelRequest(xcancel* pCancel)
 XRT_API bool xrtCancelRequested(const xcancel* pCancel)
 {
 	while ( pCancel != NULL ) {
-		if ( __xrtAtomicRefLoad(&pCancel->Requested) != 0 ) {
+		if ( __xrtCancelFlagLoad(&pCancel->Requested) > 0 ) {
 			return true;
 		}
 		pCancel = pCancel->Parent;
@@ -98319,15 +98304,13 @@ static xcancelwatch* __xrtOwnershipBody_CancelWatch(
 		__xrtErrorSetInvalidArgument();
 		return NULL;
 	}
-	pCancel = xrtCancelRef(pCancel);
+	pCancel = __xrtOwnershipBody_CancelRef(pCancel);
 	if ( pCancel == NULL ) {
 		return NULL;
 	}
 	for ( pCurrent = pCancel; pCurrent != NULL; pCurrent = pCurrent->Parent ) {
 		if ( iCount == UINT32_MAX ) {
-			xrtCancelDestroy(pCancel);
-			__xrtErrorSetSizeOverflow();
-			return NULL;
+			goto Overflow;
 		}
 		iCount++;
 	}
@@ -98336,17 +98319,12 @@ static xcancelwatch* __xrtOwnershipBody_CancelWatch(
 			(size_t)iCount >
 			((SIZE_MAX - offsetof(xcancelwatch, Nodes)) / sizeof(xcancelnode))
 		) {
-			xrtCancelDestroy(pCancel);
-			__xrtErrorSetSizeOverflow();
-			return NULL;
+			goto Overflow;
 		}
 	#endif
 	iBytes = offsetof(xcancelwatch, Nodes) + ((size_t)iCount * sizeof(xcancelnode));
 	pWatch = (xcancelwatch*)xrtMalloc(iBytes);
-	if ( pWatch == NULL ) {
-		xrtCancelDestroy(pCancel);
-		return NULL;
-	}
+	if ( pWatch == NULL ) goto Fail;
 	memset(pWatch, 0, iBytes);
 	pWatch->RefCount = 1;
 	pWatch->Cancel = pCancel;
@@ -98354,16 +98332,10 @@ static xcancelwatch* __xrtOwnershipBody_CancelWatch(
 	pWatch->Data = pData;
 	pWatch->OwnershipPolicy = pPolicy;
 	pWatch->NodeCount = iCount;
-	if ( !xrtMutexInit(&pWatch->Lock) ) {
-		xrtFree(pWatch);
-		xrtCancelDestroy(pCancel);
-		return NULL;
-	}
+	if ( !xrtMutexInit(&pWatch->Lock) ) goto FreeWatch;
 	if ( !xrtCondInit(&pWatch->Idle) ) {
 		(void)xrtMutexUnit(&pWatch->Lock);
-		xrtFree(pWatch);
-		xrtCancelDestroy(pCancel);
-		return NULL;
+		goto FreeWatch;
 	}
 
 	pCurrent = pCancel;
@@ -98373,33 +98345,38 @@ static xcancelwatch* __xrtOwnershipBody_CancelWatch(
 		pNode->Watch = pWatch;
 		pNode->Cancel = pCurrent;
 		(void)xrtMutexLock(&pCurrent->Lock);
-		if ( __xrtAtomicRefLoad(&pCurrent->Requested) != 0 ) {
+		if ( __xrtCancelFlagLoad(&pCurrent->Requested) > 0 ) {
 			(void)__xrtAtomicRefCompareExchange(&pWatch->Triggered, 1, 0);
 		} else {
 			pNode->Next = pCurrent->WatchHead;
+			if ( pNode->Next ) pNode->Next->Link = &pNode->Next;
+			pNode->Link = &pCurrent->WatchHead;
 			pCurrent->WatchHead = pNode;
-			pNode->Linked = true;
 		}
 		(void)xrtMutexUnlock(&pCurrent->Lock);
 	}
 
 	return pWatch;
+
+Overflow:
+	__xrtOwnershipBody_CancelDestroy(pCancel);
+	__xrtErrorSetSizeOverflow();
+	return NULL;
+FreeWatch:
+	xrtFree(pWatch);
+Fail:
+	__xrtOwnershipBody_CancelDestroy(pCancel);
+	return NULL;
 }
 
 static xcancelwatch* __xrtCancelWatchCreate(xcancel* pCancel, xcancelproc pProc,
 	ptr pData, const xcancelwatchownershipv1* pPolicy)
 {
 	xrtownershipscope Mutation = {0}; xcancelwatch* pWatch;
-	xcancelproc pStart = NULL; ptr pStartData = NULL;
 	if (!xrtOwnershipMutationBegin(&Mutation)) return NULL;
 	pWatch = __xrtOwnershipBody_CancelWatch(pCancel, pProc, pData, pPolicy);
-	if (pWatch != NULL) {
-		(void)xrtMutexLock(&pWatch->Lock);
-		pWatch->Armed = true; pStart = __xrtCancelWatchStart(pWatch, &pStartData);
-		(void)xrtMutexUnlock(&pWatch->Lock);
-	}
-	if (!xrtOwnershipScopeEnd(&Mutation)) abort();
-	if (pStart != NULL) __xrtCancelWatchRun(pWatch, pStart, pStartData);
+	if (pWatch) __xrtCancelWatchDeliver(pWatch, true, &Mutation);
+	else if (!xrtOwnershipScopeEnd(&Mutation)) abort();
 	return pWatch;
 }
 
@@ -98432,7 +98409,7 @@ XRT_API bool xrtCancelTriggered(const xcancelwatch* pWatch)
 		__xrtErrorSetInvalidArgument();
 		return false;
 	}
-	return __xrtAtomicRefLoad(&pWatch->Triggered) != 0;
+	return __xrtCancelFlagLoad(&pWatch->Triggered) != 0;
 }
 
 
@@ -98440,20 +98417,14 @@ XRT_API bool xrtCancelTriggered(const xcancelwatch* pWatch)
 /* 从一个令牌链表中移除仍然挂接的监听节点。 */
 static void __xrtCancelUnlinkNode(xcancelnode* pNode)
 {
-	xcancelnode** ppNode;
 	xcancel* pCancel = pNode->Cancel;
 
 	(void)xrtMutexLock(&pCancel->Lock);
-	if ( pNode->Linked ) {
-		ppNode = &pCancel->WatchHead;
-		while ( (*ppNode != NULL) && (*ppNode != pNode) ) {
-			ppNode = &(*ppNode)->Next;
-		}
-		if ( *ppNode == pNode ) {
-			*ppNode = pNode->Next;
-		}
+	if ( pNode->Link ) {
+		*pNode->Link = pNode->Next;
+		if ( pNode->Next ) pNode->Next->Link = pNode->Link;
 		pNode->Next = NULL;
-		pNode->Linked = false;
+		pNode->Link = NULL;
 	}
 	(void)xrtMutexUnlock(&pCancel->Lock);
 }
@@ -98487,11 +98458,13 @@ static bool __xrtCancelUnwatchChecked(xcancelwatch* pWatch)
 	(void)xrtMutexLock(&pWatch->Lock);
 	if (bFirst) pWatch->UnwatchDone = true;
 	bSelf = pWatch->CallbackActive && __xrtCancelWatchIsCallbackThread(pWatch);
-	if ( bSelf && bFirst ) {
-		pWatch->DeferredRelease = true;
+	/* Destroying 已禁止启动新回调。首次注销持有注册引用和临时引用，
+	 * 无活动回调时可在当前作用域归还一个引用，无需再次加锁等待。 */
+	if ( bFirst && (!pWatch->CallbackActive || bSelf) ) {
+		if ( bSelf ) pWatch->DeferredRelease = true;
+		else if ( xrtRefRelease(&pWatch->RefCount) < 1 ) abort();
 		(void)xrtMutexUnlock(&pWatch->Lock);
-		if (!xrtOwnershipScopeEnd(&Mutation)) abort();
-		__xrtCancelWatchRelease(pWatch);
+		__xrtCancelWatchReleaseInScope(pWatch, &Mutation);
 		return true;
 	}
 	(void)xrtMutexUnlock(&pWatch->Lock);
@@ -98662,7 +98635,7 @@ XRT_API const xrtownershipadapterv1* xrtCancelOwnershipAdapterV2(xrtownershipref
 	pCancel = Reference.Data;
 	if (pCancel->OwnershipCleared || pCancel->ActiveRequests || __xrtAtomicRefLoad(&pCancel->RefCount) <= 0) return NULL;
 	for (const xcancelnode* pNode = pCancel->WatchHead; pNode; pNode = pNode->Next) {
-		if (!pNode->Linked || pNode->Cancel != pCancel || !__xrtCancelWatchStable(pNode->Watch) ||
+		if (!pNode->Link || pNode->Cancel != pCancel || !__xrtCancelWatchStable(pNode->Watch) ||
 			pNode->Watch->Destroying || !__xrtCancelWatchPolicyKnown(pNode->Watch, pPolicies, iPolicyCount)) return NULL;
 	}
 	*ppPreparation = &Preparation; return &Adapter;
@@ -98749,12 +98722,14 @@ XRT_API const xrtownershipadapterv1* xrtCancelOwnershipAdapterV3(xrtownershipref
 	pCancel = Reference.Data;
 	if (pCancel->OwnershipCleared || pCancel->ActiveRequests || __xrtAtomicRefLoad(&pCancel->RefCount) <= 0) return NULL;
 	for (const xcancelnode* pNode = pCancel->WatchHead; pNode; pNode = pNode->Next) {
-		if (!pNode->Linked || pNode->Cancel != pCancel || !__xrtCancelWatchStable(pNode->Watch) ||
+		if (!pNode->Link || pNode->Cancel != pCancel || !__xrtCancelWatchStable(pNode->Watch) ||
 			pNode->Watch->Destroying || !__xrtCancelWatchPolicyKnown(pNode->Watch, pPolicies, iPolicyCount)) return NULL;
 	}
 	*ppCompletion = &Completion; return &Adapter;
 }
 
+#undef __xrtCancelPublish
+#undef __xrtCancelFlagLoad
 #endif
 #endif
 
@@ -100435,7 +100410,7 @@ XRT_API xwaitresult xrtFutureWait(xfuture* pFuture)
 /* 在相对毫秒数内等待 Future。 */
 XRT_API xwaitresult xrtFutureWaitFor(xfuture* pFuture, int64 iTimeout)
 {
-	return __xrtFutureWaitUntilCancel(pFuture, __xrtWaitAfter(iTimeout), NULL);
+	return xrtFutureWaitForCancel(pFuture, iTimeout, NULL);
 }
 
 
@@ -100443,8 +100418,6 @@ XRT_API xwaitresult xrtFutureWaitFor(xfuture* pFuture, int64 iTimeout)
 /* 等待 Future 到指定截止时间。 */
 XRT_API xwaitresult __xrtFutureWaitUntil(xfuture* pFuture, double iDeadline)
 {
-    if ( !__xrtWaitValid(iDeadline) ) { return XWAIT_ERROR; }
-
 	return __xrtFutureWaitUntilCancel(pFuture, iDeadline, NULL);
 }
 
@@ -100457,61 +100430,40 @@ XRT_API xwaitresult __xrtFutureWaitUntilCancel(
 	xcancel* pCancel
 )
 {
-    if ( !__xrtWaitValid(iDeadline) ) { return XWAIT_ERROR; }
-
-	xcancelwatch* pWatch = NULL;
 	xrt_future_cancel_wait CancelWait;
-	xwaitresult Result = XWAIT_OK;
+	xcancelwatch* pWatch = NULL;
+	xwaitresult Result = XWAIT_ERROR;
 
-	pFuture = xrtFutureRef(pFuture);
-	if ( pFuture == NULL ) {
-		return XWAIT_ERROR;
-	}
-	memset(&CancelWait, 0, sizeof(CancelWait));
-	CancelWait.Future = pFuture;
-	if ( pCancel != NULL ) {
-		pWatch = xrtCancelWatch(
-			pCancel,
-			__xrtFutureWaitCancelled,
-			&CancelWait
-		);
-		if ( pWatch == NULL ) {
-			xrtFutureDestroy(pFuture);
-			return XWAIT_ERROR;
-		}
-	}
-	if ( !xrtMutexLock(&pFuture->Lock) ) {
-		Result = XWAIT_ERROR;
-	} else {
-		while ( (pFuture->State == XFUTURE_PENDING) &&
-				 !CancelWait.Cancelled ) {
-			if ( __xrtWaitExpired(iDeadline) ) {
-				Result = XWAIT_TIMEOUT;
-				break;
-			}
-			Result = __xrtCondWaitUntil(&pFuture->Ready, &pFuture->Lock, iDeadline);
-			if ( Result == XWAIT_ERROR ) {
-				break;
-			}
-			if ( Result == XWAIT_TIMEOUT ) {
-				if ( CancelWait.Cancelled ) {
-					Result = XWAIT_CANCELLED;
-				} else if ( pFuture->State != XFUTURE_PENDING ) {
-					Result = XWAIT_OK;
-				}
-				break;
-			}
-		}
-		if ( CancelWait.Cancelled ) {
+	if ( !__xrtWaitValid(iDeadline) || !xrtFutureRef(pFuture) ) return XWAIT_ERROR;
+	if ( !xrtMutexLock(&pFuture->Lock) ) goto Cleanup;
+	CancelWait.Cancelled = false;
+	while ( pFuture->State == XFUTURE_PENDING && !CancelWait.Cancelled ) {
+		if ( pCancel && !pWatch && xrtCancelRequested(pCancel) ) {
 			Result = XWAIT_CANCELLED;
-		} else if ( pFuture->State != XFUTURE_PENDING ) {
-			Result = XWAIT_OK;
+			break;
 		}
-		(void)xrtMutexUnlock(&pFuture->Lock);
+		/* 注册前检查到期，注册后的剩余时间由条件等待统一计算。 */
+		if ( iDeadline == 0.0 || (!pWatch && __xrtWaitExpired(iDeadline)) ) {
+			Result = XWAIT_TIMEOUT;
+			break;
+		}
+		if ( pCancel && !pWatch ) {
+			/* 注册可同步回调。锁外装配后，重新检查终态和本次等待的取消标记。 */
+			(void)xrtMutexUnlock(&pFuture->Lock);
+			CancelWait.Future = pFuture;
+			pWatch = xrtCancelWatch(pCancel, __xrtFutureWaitCancelled, &CancelWait);
+			if ( !pWatch || !xrtMutexLock(&pFuture->Lock) ) goto Cleanup;
+			continue;
+		}
+		Result = __xrtCondWaitUntil(&pFuture->Ready, &pFuture->Lock, iDeadline);
+		if ( Result != XWAIT_OK ) break;
 	}
-	if ( pWatch != NULL ) {
-		xrtCancelUnwatch(pWatch);
-	}
+	/* 已登记的取消先取得锁时，随后发布的终态不能改写等待结果。 */
+	if ( CancelWait.Cancelled ) Result = XWAIT_CANCELLED;
+	else if ( pFuture->State != XFUTURE_PENDING ) Result = XWAIT_OK;
+	(void)xrtMutexUnlock(&pFuture->Lock);
+Cleanup:
+	if ( pWatch ) xrtCancelUnwatch(pWatch);
 	xrtFutureDestroy(pFuture);
 	return Result;
 }
@@ -100756,7 +100708,9 @@ XRT_API xwaitresult xrtFutureWaitForCancel(
 	xcancel* pCancel
 )
 {
-    return __xrtFutureWaitUntilCancel(pFuture, __xrtWaitAfter(iTimeout), pCancel);
+	/* 零超时只查询当前状态，无需读取单调时钟。 */
+	double iDeadline = iTimeout == 0 ? 0.0 : __xrtWaitAfter(iTimeout);
+	return __xrtFutureWaitUntilCancel(pFuture, iDeadline, pCancel);
 }
 #endif
 #endif
@@ -120620,6 +120574,7 @@ struct xtaskpool {
 	size_t Running;
 	size_t FinalizerQueued;
 	size_t FinalizerRunning;
+	uint64 QueueStamp; /* 0 未检查或已出队，1 首次满载，>= 2 可复用的版本。 */
 	uint64 Submitted;
 	uint64 Completed;
 	uint64 Succeeded;
@@ -120629,9 +120584,10 @@ struct xtaskpool {
 	bool Closed;
 	bool Cancelling;
 	bool Shutdown;
+	volatile int32 FullHint; /* 锁外只作提示，提交结果由池锁内的状态决定。 */
 	xrt_task_job* Head;
 	xrt_task_job* Tail;
-	xrt_task_job* RunningHead;
+	xrt_task_job* RunningHead; /* 仍需发出取消请求的运行任务。 */
 	xrt_task_finalizer* FinalizerHead;
 	xrt_task_finalizer* FinalizerTail;
 	size_t References;
@@ -120793,21 +120749,13 @@ static void __xrtTaskPoolRecordLocked(xtaskpool* pPool, xfuturestate State)
 
 
 
-/* 从双向运行链中以固定成本移除指定作业。 */
-static void __xrtTaskPoolRunningRemoveLocked(
-	xtaskpool* pPool,
-	xrt_task_job* pJob
-)
+/* 完成和取消都可摘出任务。已通知取消的任务仍计入 Running，直到清理结束。 */
+static void __xrtTaskPoolRunningRemoveLocked(xrt_task_job* pJob)
 {
-	if ( pJob->RunningPrevious != NULL ) {
-		pJob->RunningPrevious->RunningNext = pJob->RunningNext;
-	} else if ( pPool->RunningHead == pJob ) {
-		pPool->RunningHead = pJob->RunningNext;
-	}
-	if ( pJob->RunningNext != NULL ) {
-		pJob->RunningNext->RunningPrevious = pJob->RunningPrevious;
-	}
-	pJob->RunningPrevious = NULL;
+	if ( pJob->RunningLink == NULL ) return;
+	*pJob->RunningLink = pJob->RunningNext;
+	if ( pJob->RunningNext != NULL ) pJob->RunningNext->RunningLink = pJob->RunningLink;
+	pJob->RunningLink = NULL;
 	pJob->RunningNext = NULL;
 }
 
@@ -120817,22 +120765,21 @@ static void __xrtTaskPoolRunningRemoveLocked(
 static xrt_task_job* __xrtTaskPoolPruneCancelledLocked(xtaskpool* pPool)
 {
 	xrt_task_job* pCancelledHead = NULL;
-	xrt_task_job* pCancelledTail = NULL;
+	xrt_task_job** ppCancelled = &pCancelledHead;
 	xrt_task_job* pPrevious = NULL;
 	xrt_task_job** ppJob = &pPool->Head;
+	uint64 iStamp = pPool->QueueStamp ? __xrtCancelQueueStamp() : 0;
 
+	/* 首次满载只读检查。连续满载时先取版本，再标记令牌和祖先，
+	 * 这样扫描期间的取消也能使本次结果失效。 */
+	if ( iStamp && pPool->QueueStamp == iStamp ) return NULL;
 	while ( *ppJob != NULL ) {
 		xrt_task_job* pJob = *ppJob;
 
-		if ( xrtCancelRequested(pJob->Cancel) ) {
+		if ( iStamp ? __xrtCancelQueueCheck(pJob->Cancel) : xrtCancelRequested(pJob->Cancel) ) {
 			*ppJob = pJob->Next;
-			pJob->Next = NULL;
-			if ( pCancelledTail != NULL ) {
-				pCancelledTail->Next = pJob;
-			} else {
-				pCancelledHead = pJob;
-			}
-			pCancelledTail = pJob;
+			*ppCancelled = pJob;
+			ppCancelled = &pJob->Next;
 			pPool->QueueDepth--;
 		} else {
 			pPrevious = pJob;
@@ -120841,7 +120788,12 @@ static xrt_task_job* __xrtTaskPoolPruneCancelledLocked(xtaskpool* pPool)
 	}
 	pPool->Tail = pPrevious;
 	if ( pCancelledHead != NULL ) {
+		*ppCancelled = NULL;
+		(void)__xrtAtomicRefCompareExchange(&pPool->FullHint, 0, 1);
+		pPool->QueueStamp = 0;
 		(void)xrtCondBroadcast(&pPool->Space);
+	} else if ( pPool->QueueLimit >= 64 ) {
+		pPool->QueueStamp = iStamp ? iStamp : 1;
 	}
 	return pCancelledHead;
 }
@@ -120936,12 +120888,14 @@ static int32 __xrtTaskPoolWorker(ptr pData)
 			pPool->Tail = NULL;
 		}
 		pJob->Next = NULL;
-		pJob->RunningPrevious = NULL;
+		pJob->RunningLink = &pPool->RunningHead;
 		pJob->RunningNext = pPool->RunningHead;
-		if ( pPool->RunningHead != NULL ) {
-			pPool->RunningHead->RunningPrevious = pJob;
-		}
+		if ( pJob->RunningNext != NULL ) pJob->RunningNext->RunningLink = &pJob->RunningNext;
 		pPool->RunningHead = pJob;
+		pPool->QueueStamp = 0;
+		if ( pPool->QueueDepth == pPool->QueueLimit ) {
+			(void)__xrtAtomicRefCompareExchange(&pPool->FullHint, 0, 1);
+		}
 		pPool->QueueDepth--;
 		pPool->Queued--;
 		pPool->Running++;
@@ -120953,7 +120907,7 @@ static int32 __xrtTaskPoolWorker(ptr pData)
 		State = __xrtTaskState(pJob);
 
 		__xrtTaskPoolWorkerBegin(pPool, &Mutation);
-		__xrtTaskPoolRunningRemoveLocked(pPool, pJob);
+		__xrtTaskPoolRunningRemoveLocked(pJob);
 		__xrtTaskPoolWorkerEnd(pPool, &Mutation);
 		/* The worker's physical Job reference and cleanup tail remain active
 		 * until Destroy returns. Wait/retirement must not observe false idle. */
@@ -121146,6 +121100,15 @@ typedef enum xrt_task_submit_stop {
 
 
 
+/* 等待取消仅限容量等待期间，不会成为已受理任务的父令牌。 */
+typedef struct xrt_task_pool_wait {
+	double Deadline;
+	xcancel* Caller;
+	xcancel* Group;
+} xrt_task_pool_wait;
+
+
+
 /* 按立即或可等待模式提交，并且只在受理成功后取得任务数据所有权。 */
 static xfuture* __xrtTaskPoolSubmitBody(
 	xtaskpool* pPool,
@@ -121155,61 +121118,53 @@ static xfuture* __xrtTaskPoolSubmitBody(
 	xfutureownershiptrace pResultTrace,
 	const xfuturepayloadownershipv1* pResultPolicy,
 	const xtaskdataownershipv1* pDataPolicy,
-	bool bWait,
-	double iDeadline,
-	xcancel* pWaitCancel
+	const xrt_task_pool_wait* pWait
 )
 {
 	xrt_task_job* pJob;
 	xfuture* pFuture;
-	xcancelwatch* pTaskWatch = NULL;
-	xcancelwatch* pWaitWatch = NULL;
+	xcancelwatch* arrWatch[3]; /* 任务、调用方和任务组。 */
+	size_t iWatches = 0;
 	xerror* pWaitError = NULL;
 	xrt_task_job* pCancelledList = NULL;
 	xrt_task_submit_stop Stop = XRT_TASK_SUBMIT_NONE;
 	bool bCancelled = false;
-	bool bWorker = false;
-	bool bWorkerChecked = false;
+	bool bPrepared = false;
+	xcancel* pTaskCancel = NULL;
 
 	if ( (pPool == NULL) || (pProc == NULL) ) {
 		__xrtErrorSetInvalidArgument();
 		return NULL;
 	}
+	/* 立即提交遇到满队列时，先尝试回收槽位，避免为确定拒绝的任务
+	 * 分配作业和 Future。已取消的传入任务仍须受理，等待提交保留原流程。 */
+	if ( !pWait && __xrtAtomicRefLoad(&pPool->FullHint) ) {
+		(void)xrtMutexLock(&pPool->Lock);
+		if ( !pPool->Closed && pPool->QueueDepth == pPool->QueueLimit &&
+			(!pArgs || !xrtCancelRequested(pArgs->Cancel)) ) {
+			pCancelledList = __xrtTaskPoolPruneCancelledLocked(pPool);
+			if ( !pCancelledList ) {
+				pPool->Rejected++;
+				(void)xrtMutexUnlock(&pPool->Lock);
+				__xrtErrorSetAgain();
+				return NULL;
+			}
+		}
+		(void)xrtMutexUnlock(&pPool->Lock);
+	}
 	pJob = __xrtTaskCreateOwned(pProc, pData, pArgs, pDataPolicy, &pFuture);
+	/* 先读取传入参数，再在锁外运行旧任务的析构；分配失败也要完成回收。 */
+	if ( pCancelledList ) {
+		if ( !pJob ) pWaitError = xrtTakeError();
+		__xrtTaskPoolFinishCancelled(pPool, pCancelledList);
+		if ( pWaitError ) __xrtErrorRestoreOwned(pWaitError);
+	}
 	if ( pJob == NULL ) {
 		return NULL;
 	}
 	pJob->ResultTrace = pResultTrace;
 	pJob->ResultPolicy = pResultPolicy;
-	if ( bWait && (pArgs != NULL) && (pArgs->Cancel != NULL) ) {
-		pTaskWatch = xrtCancelWatch(
-			pJob->Cancel,
-			__xrtTaskPoolWakeWaiters,
-			pPool
-		);
-		if ( pTaskWatch == NULL ) {
-			__xrtTaskDestroy(pJob, false);
-			return NULL;
-		}
-	}
-	if ( bWait && (pWaitCancel != NULL) ) {
-		pWaitWatch = xrtCancelWatch(
-			pWaitCancel,
-			__xrtTaskPoolWakeWaiters,
-			pPool
-		);
-		if ( pWaitWatch == NULL ) {
-			pWaitError = xrtTakeError();
-			xrtCancelUnwatch(pTaskWatch);
-			__xrtTaskDestroy(pJob, false);
-			if ( pWaitError != NULL ) {
-				__xrtErrorRestoreOwned(pWaitError);
-			} else {
-				__xrtErrorSetInternal();
-			}
-			return NULL;
-		}
-	}
+	if ( pWait && pArgs && pArgs->Cancel ) pTaskCancel = pJob->Cancel;
 
 	(void)xrtMutexLock(&pPool->Lock);
 	for ( ;; ) {
@@ -121222,37 +121177,50 @@ static xfuture* __xrtTaskPoolSubmitBody(
 			break;
 		}
 
+		if ( !pWait ) {
+			Stop = XRT_TASK_SUBMIT_FULL;
+		} else if ( !bPrepared && __xrtTaskPoolIsWorker(pPool) ) {
+			Stop = XRT_TASK_SUBMIT_WORKER;
+		} else if ( (pWait->Caller && xrtCancelRequested(pWait->Caller)) ||
+			(pWait->Group && xrtCancelRequested(pWait->Group)) ) {
+			Stop = XRT_TASK_SUBMIT_CANCELLED;
+		} else if ( __xrtWaitExpired(pWait->Deadline) ) {
+			Stop = XRT_TASK_SUBMIT_TIMEOUT;
+		} else if ( !bPrepared && (pTaskCancel || pWait->Caller || pWait->Group) ) {
+			xcancel* arrCancel[] = { pTaskCancel, pWait->Caller, pWait->Group };
+
+			/* 注册时可能同步回调。锁外装配后必须重新检查槽位、关闭及取消。 */
+			(void)xrtMutexUnlock(&pPool->Lock);
+			for ( size_t i = 0; i < sizeof(arrCancel) / sizeof(arrCancel[0]); i++ ) {
+				if ( !arrCancel[i] ) continue;
+				arrWatch[iWatches] = xrtCancelWatch(arrCancel[i], __xrtTaskPoolWakeWaiters, pPool);
+				if ( !arrWatch[iWatches] ) {
+					Stop = XRT_TASK_SUBMIT_ERROR;
+					pWaitError = xrtTakeError();
+					goto Cleanup;
+				}
+				iWatches++;
+			}
+			bPrepared = true;
+			(void)xrtMutexLock(&pPool->Lock);
+			continue;
+		}
+
+		/* 有可回收槽位时仍优先受理。把扫描放在监听注册之后，避免首次阻塞扫两遍。 */
 		pCancelledList = __xrtTaskPoolPruneCancelledLocked(pPool);
 		if ( pCancelledList != NULL ) {
 			(void)xrtMutexUnlock(&pPool->Lock);
 			__xrtTaskPoolFinishCancelled(pPool, pCancelledList);
 			(void)xrtMutexLock(&pPool->Lock);
+			Stop = XRT_TASK_SUBMIT_NONE;
 			continue;
 		}
-		if ( !bWait ) {
-			Stop = XRT_TASK_SUBMIT_FULL;
-			break;
-		}
-		if ( !bWorkerChecked ) {
-			bWorker = __xrtTaskPoolIsWorker(pPool);
-			bWorkerChecked = true;
-		}
-		if ( bWorker ) {
-			Stop = XRT_TASK_SUBMIT_WORKER;
-			break;
-		}
-		if ( (pWaitCancel != NULL) && xrtCancelRequested(pWaitCancel) ) {
-			Stop = XRT_TASK_SUBMIT_CANCELLED;
-			break;
-		}
-		if ( __xrtWaitExpired(iDeadline) ) {
-			Stop = XRT_TASK_SUBMIT_TIMEOUT;
-			break;
-		}
+		if ( Stop != XRT_TASK_SUBMIT_NONE ) break;
+		bPrepared = true;
 		if ( __xrtCondWaitUntil(
 			&pPool->Space,
 			&pPool->Lock,
-			iDeadline
+			pWait->Deadline
 		) == XWAIT_ERROR ) {
 			Stop = XRT_TASK_SUBMIT_ERROR;
 			pWaitError = xrtTakeError();
@@ -121263,23 +121231,26 @@ static xfuture* __xrtTaskPoolSubmitBody(
 	if ( Stop == XRT_TASK_SUBMIT_NONE ) {
 		__xrtTaskAccept(pJob);
 		pPool->Submitted++;
-	}
-	if ( (Stop == XRT_TASK_SUBMIT_NONE) && !bCancelled ) {
-		if ( pPool->Tail != NULL ) {
-			pPool->Tail->Next = pJob;
-		} else {
-			pPool->Head = pJob;
-		}
-		pPool->Tail = pJob;
-		pPool->QueueDepth++;
+		/* 已取消的任务不占槽位，但析构和 Future 完成前仍计入排空等待。 */
 		pPool->Queued++;
-		(void)xrtCondSignal(&pPool->Work);
-	} else if ( Stop != XRT_TASK_SUBMIT_NONE ) {
+		if ( !bCancelled ) {
+			if ( pPool->Tail != NULL ) {
+				pPool->Tail->Next = pJob;
+			} else {
+				pPool->Head = pJob;
+			}
+			pPool->Tail = pJob;
+			if ( ++pPool->QueueDepth == pPool->QueueLimit ) {
+				(void)__xrtAtomicRefCompareExchange(&pPool->FullHint, 1, 0);
+			}
+			(void)xrtCondSignal(&pPool->Work);
+		}
+	} else {
 		pPool->Rejected++;
 	}
 	(void)xrtMutexUnlock(&pPool->Lock);
-	xrtCancelUnwatch(pWaitWatch);
-	xrtCancelUnwatch(pTaskWatch);
+Cleanup:
+	while ( iWatches ) xrtCancelUnwatch(arrWatch[--iWatches]);
 
 	if ( Stop != XRT_TASK_SUBMIT_NONE ) {
 		__xrtTaskDestroy(pJob, false);
@@ -121300,30 +121271,20 @@ static xfuture* __xrtTaskPoolSubmitBody(
 		}
 		return NULL;
 	}
-	if ( !bCancelled ) {
-		return pFuture;
+	if ( bCancelled ) {
+		__xrtTaskPoolFinishCancelled(pPool, pJob);
 	}
-
-	/* 已经取消的父上下文仍返回一个有效且立即完成的任务 Future。 */
-	__xrtTaskCancel(pJob);
-	__xrtTaskDestroy(pJob, true);
-	(void)xrtMutexLock(&pPool->Lock);
-	__xrtTaskPoolRecordLocked(pPool, XFUTURE_CANCELLED);
-	if ( __xrtTaskPoolIdleLocked(pPool) ) {
-		(void)xrtCondBroadcast(&pPool->Idle);
-	}
-	(void)xrtMutexUnlock(&pPool->Lock);
 	return pFuture;
 }
 
 static xfuture* __xrtTaskPoolSubmit(xtaskpool* pPool, xtaskproc pProc, ptr pData,
 	const xtaskargs* pArgs, xfutureownershiptrace pResultTrace,
 	const xfuturepayloadownershipv1* pResultPolicy, const xtaskdataownershipv1* pDataPolicy,
-	bool bWait, double iDeadline, xcancel* pWaitCancel)
+	const xrt_task_pool_wait* pWait)
 {
 	if (!__xrtTaskPoolEnter(pPool, false)) return NULL;
 	xfuture* pFuture = __xrtTaskPoolSubmitBody(pPool, pProc, pData, pArgs,
-		pResultTrace, pResultPolicy, pDataPolicy, bWait, iDeadline, pWaitCancel);
+		pResultTrace, pResultPolicy, pDataPolicy, pWait);
 	__xrtTaskPoolLeave(pPool); return pFuture;
 }
 
@@ -121345,8 +121306,6 @@ XRT_API xfuture* xrtTaskSubmit(
 		NULL,
 		NULL,
 		NULL,
-		false,
-		INFINITY,
 		NULL
 	);
 }
@@ -121366,7 +121325,7 @@ XRT_API xfuture* xrtTaskSubmitTraced(
 		return NULL;
 	}
 	return __xrtTaskPoolSubmit(pPool, pProc, pData, pArgs,
-		pResultTrace, NULL, NULL, false, INFINITY, NULL);
+		pResultTrace, NULL, NULL, NULL);
 }
 
 XRT_API xfuture* xrtTaskSubmitOwnedPolicyV1(xtaskpool* pPool, xtaskproc pProc,
@@ -121376,7 +121335,7 @@ XRT_API xfuture* xrtTaskSubmitOwnedPolicyV1(xtaskpool* pPool, xtaskproc pProc,
 		__xrtErrorSetInvalidArgument(); return NULL;
 	}
 	return __xrtTaskPoolSubmit(pPool, pProc, pData, pArgs,
-		pPolicy->Trace, pPolicy, NULL, false, INFINITY, NULL);
+		pPolicy->Trace, pPolicy, NULL, NULL);
 }
 
 XRT_API xfuture* xrtTaskSubmitOwnedJobV1(xtaskpool* pPool, ptr pData, xcancel* pCancel,
@@ -121391,7 +121350,17 @@ XRT_API xfuture* xrtTaskSubmitOwnedJobV1(xtaskpool* pPool, ptr pData, xcancel* p
 	}
 	xtaskargs Args = {pCancel, pDataPolicy->Drop, NULL};
 	return __xrtTaskPoolSubmit(pPool, pDataPolicy->Proc, pData, &Args,
-		pResultPolicy->Trace, pResultPolicy, pDataPolicy, false, INFINITY, NULL);
+		pResultPolicy->Trace, pResultPolicy, pDataPolicy, NULL);
+}
+
+
+
+xfuture* __xrtTaskPoolSubmitWait(xtaskpool* pPool, xtaskproc pProc, ptr pData,
+	const xtaskargs* pArgs, double iDeadline, xcancel* pCaller, xcancel* pGroupCancel)
+{
+	xrt_task_pool_wait Wait = { iDeadline, pCaller, pGroupCancel };
+
+	return __xrtTaskPoolSubmit(pPool, pProc, pData, pArgs, NULL, NULL, NULL, &Wait);
 }
 
 
@@ -121472,18 +121441,7 @@ XRT_API xfuture* __xrtTaskSubmitUntilCancel(
 {
     if ( !__xrtWaitValid(iDeadline) ) { return NULL; }
 
-	return __xrtTaskPoolSubmit(
-		pPool,
-		pProc,
-		pData,
-		pArgs,
-		NULL,
-		NULL,
-		NULL,
-		true,
-		iDeadline,
-		pCancel
-	);
+	return __xrtTaskPoolSubmitWait(pPool, pProc, pData, pArgs, iDeadline, pCancel, NULL);
 }
 
 
@@ -121575,13 +121533,10 @@ static xcancel* __xrtTaskPoolNextRunningCancel(xtaskpool* pPool)
 	xcancel* pCancel = NULL;
 
 	(void)xrtMutexLock(&pPool->Lock);
-	for ( xrt_task_job* pJob = pPool->RunningHead;
-		pJob != NULL; pJob = pJob->RunningNext ) {
-		if ( !pJob->CancelPosted ) {
-			pJob->CancelPosted = true;
-			pCancel = xrtCancelRef(pJob->Cancel);
-			break;
-		}
+	xrt_task_job* pJob = pPool->RunningHead;
+	if ( pJob != NULL ) {
+		pCancel = xrtCancelRef(pJob->Cancel);
+		if ( pCancel != NULL ) __xrtTaskPoolRunningRemoveLocked(pJob);
 	}
 	(void)xrtMutexUnlock(&pPool->Lock);
 	return pCancel;
@@ -121605,6 +121560,7 @@ static bool __xrtTaskPoolCancelBody(xtaskpool* pPool)
 	pPool->Head = NULL;
 	pPool->Tail = NULL;
 	pPool->QueueDepth = 0;
+	(void)__xrtAtomicRefCompareExchange(&pPool->FullHint, 0, 1);
 	(void)xrtCondBroadcast(&pPool->Work);
 	(void)xrtCondBroadcast(&pPool->Space);
 	(void)xrtMutexUnlock(&pPool->Lock);
@@ -121686,20 +121642,9 @@ static xwaitresult __xrtTaskPoolWaitUntilCancelBody(
 		__xrtErrorSetInvalidState();
 		return XWAIT_ERROR;
 	}
-	if ( pCancel != NULL ) {
-		pWatch = xrtCancelWatch(
-			pCancel,
-			__xrtTaskPoolWakeWaiters,
-			pPool
-		);
-		if ( pWatch == NULL ) {
-			return XWAIT_ERROR;
-		}
-	}
 	(void)xrtMutexLock(&pPool->Lock);
 	if ( !pPool->Closed ) {
 		(void)xrtMutexUnlock(&pPool->Lock);
-		xrtCancelUnwatch(pWatch);
 		__xrtErrorSetInvalidState();
 		return XWAIT_ERROR;
 	}
@@ -121711,6 +121656,14 @@ static xwaitresult __xrtTaskPoolWaitUntilCancelBody(
 		if ( __xrtWaitExpired(iDeadline) ) {
 			Result = XWAIT_TIMEOUT;
 			break;
+		}
+		/* 只有确实要睡眠时才分配监听。注册可同步回调，重新加锁后复查排空。 */
+		if ( pCancel && !pWatch ) {
+			(void)xrtMutexUnlock(&pPool->Lock);
+			pWatch = xrtCancelWatch(pCancel, __xrtTaskPoolWakeWaiters, pPool);
+			if ( !pWatch ) return XWAIT_ERROR;
+			(void)xrtMutexLock(&pPool->Lock);
+			continue;
 		}
 		Result = __xrtCondWaitUntil(&pPool->Idle, &pPool->Lock, iDeadline);
 		if ( Result == XWAIT_ERROR ) {
@@ -121725,7 +121678,7 @@ static xwaitresult __xrtTaskPoolWaitUntilCancelBody(
 		}
 	}
 	(void)xrtMutexUnlock(&pPool->Lock);
-	xrtCancelUnwatch(pWatch);
+	if ( pWatch ) xrtCancelUnwatch(pWatch);
 	if ( pWaitError != NULL ) {
 		__xrtErrorRestoreOwned(pWaitError);
 	} else if ( Result == XWAIT_ERROR ) {
@@ -121957,7 +121910,7 @@ static bool __xrtTaskPoolOwnershipCount(const void* pData, size_t* pCount)
 	size_t iJobs = 0; const xrt_task_job* pTail = NULL;
 	for (const xrt_task_job* pJob = pPool->Head; pJob; pJob = pJob->Next) {
 		if (iJobs++ == pPool->Queued || !pJob->Accepted || pJob->Active || pJob->Destroyed ||
-			pJob->RunningPrevious || pJob->RunningNext) return false;
+			pJob->RunningLink || pJob->RunningNext) return false;
 		pTail = pJob;
 	}
 	if (iJobs != pPool->Queued || pTail != pPool->Tail) return false;
@@ -134708,23 +134661,46 @@ XRT_API void xrtSetErrorFormat(
 #if defined(XRT_FEATURE_SPIN)
 
 #define XRT_SPIN_PAUSE_ROUNDS 64u
-#define XRT_SPIN_YIELD_ROUNDS 16u
+
+/* Windows 上的 TinyCC x86 和 x64 在持续竞争时更早让出时间片，减少空转。 */
+#if defined(__TINYC__) && defined(_WIN32) && (defined(__i386__) || defined(__x86_64__))
+	#define XRT_SPIN_YIELD_ROUNDS 8u
+#else
+	#define XRT_SPIN_YIELD_ROUNDS 16u
+#endif
 
 
 
-/* 验证自旋锁地址、对齐和初始化标记。 */
-static bool __xrtSpinRequire(const xspinlock* pSpin)
+enum xrt_spincheck { XRT_SPIN_STORAGE, XRT_SPIN_READY, XRT_SPIN_TRY, XRT_SPIN_HELD, XRT_SPIN_FREE };
+
+
+
+/* 校验失败时统一设置错误，让正常加锁路径保持紧凑。 */
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+__attribute__((cold))
+#endif
+static bool __xrtSpinError(void (*SetError)(void))
 {
-	if ( !xrtMemRangeValid(pSpin, sizeof(*pSpin)) ||
-		(((uintptr_t)pSpin & 3u) != 0u) ) {
-		__xrtErrorSetInvalidArgument();
-		return false;
+	SetError();
+	return false;
+}
+
+
+
+/* 初始化只要求存储有效，其他操作还要检查标记和各自的状态前提。 */
+static inline bool __xrtSpinRequire(const xspinlock* pSpin, enum xrt_spincheck Check)
+{
+	/* 无符号地址减一后，空指针和末端回绕可用同一次比较排除。 */
+	if ( ((uintptr_t)pSpin & 3u) != 0u ||
+		(uintptr_t)pSpin - 1u >= UINTPTR_MAX - sizeof(*pSpin) ) {
+		return __xrtSpinError(__xrtErrorSetInvalidArgument);
 	}
-	if ( pSpin->Magic != XRT_SPIN_MAGIC ) {
-		__xrtErrorSetInvalidState();
-		return false;
+	if ( (Check != XRT_SPIN_STORAGE && pSpin->Magic != XRT_SPIN_MAGIC) ||
+		(Check == XRT_SPIN_HELD && __xrtAtomic32LoadValue(&pSpin->State.Value, XMEMORY_RELAXED) != 1u) ||
+		(Check == XRT_SPIN_FREE && __xrtAtomic32LoadValue(&pSpin->State.Value, XMEMORY_ACQUIRE) != 0u) ) {
+		return __xrtSpinError(__xrtErrorSetInvalidState);
 	}
-	return true;
+	return Check != XRT_SPIN_TRY || __xrtAtomic32LoadValue(&pSpin->State.Value, XMEMORY_RELAXED) != 1u;
 }
 
 
@@ -134744,12 +134720,10 @@ static void __xrtSpinYield(void)
 /* 初始化调用方提供的自旋锁存储。 */
 XRT_API bool xrtSpinInit(xspinlock* pSpin)
 {
-	if ( !xrtMemRangeValid(pSpin, sizeof(*pSpin)) ||
-		(((uintptr_t)pSpin & 3u) != 0u) ) {
-		__xrtErrorSetInvalidArgument();
+	if ( !__xrtSpinRequire(pSpin, XRT_SPIN_STORAGE) ) {
 		return false;
 	}
-	xrtAtomic32Init(&pSpin->State, 0u);
+	pSpin->State.Value = 0u;
 	pSpin->Magic = XRT_SPIN_MAGIC;
 	return true;
 }
@@ -134759,11 +134733,7 @@ XRT_API bool xrtSpinInit(xspinlock* pSpin)
 /* 释放未被持有的自旋锁状态。 */
 XRT_API bool xrtSpinUnit(xspinlock* pSpin)
 {
-	if ( !__xrtSpinRequire(pSpin) ) {
-		return false;
-	}
-	if ( xrtAtomic32Load(&pSpin->State, XMEMORY_ACQUIRE) != 0u ) {
-		__xrtErrorSetInvalidState();
+	if ( !__xrtSpinRequire(pSpin, XRT_SPIN_FREE) ) {
 		return false;
 	}
 	pSpin->Magic = 0u;
@@ -134804,53 +134774,37 @@ XRT_API bool xrtSpinDestroy(xspinlock* pSpin)
 
 
 
-/* 尝试进入短临界区。 */
-XRT_API bool xrtSpinTryLock(xspinlock* pSpin)
-{
-	uint32 iExpected = 0u;
-
-	if ( !__xrtSpinRequire(pSpin) ) {
-		return false;
-	}
-	return xrtAtomic32CompareExchange(
-		&pSpin->State,
-		&iExpected,
-		1u,
-		XMEMORY_ACQUIRE,
-		XMEMORY_RELAXED
-	);
-}
-
-
-
-/* 先短暂自旋，再在长期竞争时让出处理器。 */
-XRT_API bool xrtSpinLock(xspinlock* pSpin)
+/* 只有状态 1 表示锁被持有，非法状态不能作为竞争继续等待。 */
+static inline bool __xrtSpinEnter(xspinlock* pSpin, bool bWait)
 {
 	uint32 iRounds = 0u;
 
-	if ( !__xrtSpinRequire(pSpin) ) {
+	if ( !__xrtSpinRequire(pSpin, bWait ? XRT_SPIN_READY : XRT_SPIN_TRY) ) {
 		return false;
 	}
 	for ( ;; ) {
-		uint32 iExpected = 0u;
+		uint32 iState = __xrtAtomic32CompareValue(
+			&pSpin->State.Value, 0u, 1u, XMEMORY_ACQUIRE, XMEMORY_RELAXED
+		);
 
-		if ( xrtAtomic32CompareExchange(
-			&pSpin->State,
-			&iExpected,
-			1u,
-			XMEMORY_ACQUIRE,
-			XMEMORY_RELAXED
-		) ) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+		if ( __builtin_expect(iState == 0u, 1) ) {
+#else
+		if ( iState == 0u ) {
+#endif
 			return true;
 		}
+		if ( iState != 1u ) {
+			return __xrtSpinError(__xrtErrorSetInvalidState);
+		}
+		if ( !bWait ) {
+			return false;
+		}
 		for ( uint32 i = 0u; i < XRT_SPIN_PAUSE_ROUNDS; i++ ) {
-			if ( xrtAtomic32Load(
-				&pSpin->State,
-				XMEMORY_RELAXED
-			) == 0u ) {
+			if ( __xrtAtomic32LoadValue(&pSpin->State.Value, XMEMORY_RELAXED) == 0u ) {
 				break;
 			}
-			xrtAtomicPause();
+			__xrtAtomicPause();
 		}
 		iRounds++;
 		if ( iRounds >= XRT_SPIN_YIELD_ROUNDS ) {
@@ -134862,17 +134816,29 @@ XRT_API bool xrtSpinLock(xspinlock* pSpin)
 
 
 
+/* 尝试进入短临界区。 */
+XRT_API bool xrtSpinTryLock(xspinlock* pSpin)
+{
+	return __xrtSpinEnter(pSpin, false);
+}
+
+
+
+/* 先短暂自旋，再在长期竞争时让出处理器。 */
+XRT_API bool xrtSpinLock(xspinlock* pSpin)
+{
+	return __xrtSpinEnter(pSpin, true);
+}
+
+
+
 /* 以 Release 顺序离开短临界区。 */
 XRT_API bool xrtSpinUnlock(xspinlock* pSpin)
 {
-	if ( !__xrtSpinRequire(pSpin) ) {
+	if ( !__xrtSpinRequire(pSpin, XRT_SPIN_HELD) ) {
 		return false;
 	}
-	if ( xrtAtomic32Load(&pSpin->State, XMEMORY_RELAXED) != 1u ) {
-		__xrtErrorSetInvalidState();
-		return false;
-	}
-	xrtAtomic32Store(&pSpin->State, 0u, XMEMORY_RELEASE);
+	__xrtAtomic32StoreValue(&pSpin->State.Value, 0u, XMEMORY_RELEASE);
 	return true;
 }
 
@@ -135941,12 +135907,12 @@ static xrt_channel_impl* __xrtChannelImpl(xchannel* pChannel)
 
 
 
-/* 检查 Channel 地址满足私有状态的最低对齐要求。 */
+/* 按目标 ABI 校验对齐，地址减一后同时排除空指针和存储末端回绕。 */
 static bool __xrtChannelAddressValid(const xchannel* pChannel)
 {
 	return
-		(pChannel != NULL) &&
-		(((uintptr_t)pChannel & (sizeof(uint64) - 1u)) == 0);
+		((uintptr_t)pChannel & (XRT_INTERNAL_OBJECT_ALIGNOF(xchannel) - 1u)) == 0 &&
+		(uintptr_t)pChannel - 1u < UINTPTR_MAX - sizeof(*pChannel);
 }
 
 
@@ -135975,7 +135941,6 @@ static bool __xrtChannelBufferValid(
 	iBytes = iCapacity * sizeof(ptr);
 	if (
 		((uintptr_t)pItems > (UINTPTR_MAX - iBytes)) ||
-		((uintptr_t)pChannel > (UINTPTR_MAX - sizeof(xchannel))) ||
 		__xrtRangesOverlap(
 			pChannel,
 			sizeof(xchannel),
@@ -135998,7 +135963,6 @@ static bool __xrtChannelStateValid(const xrt_channel_impl* pImpl)
 	size_t iBytes;
 
 	if (
-		(pImpl == NULL) ||
 		(pImpl->Magic != XRT_CHANNEL_MAGIC) ||
 		((pImpl->Flags & ~XRT_CHANNEL_FLAG_MASK) != 0) ||
 		(pImpl->CompletedGeneration > pImpl->NextGeneration)
@@ -136013,33 +135977,13 @@ static bool __xrtChannelStateValid(const xrt_channel_impl* pImpl)
 
 	/* 无缓冲模式只允许一个由代次标识的 rendezvous 值。 */
 	if ( pImpl->Capacity == 0 ) {
-		if (
-			(pImpl->Items != NULL) ||
-			(pImpl->Allocation != NULL) ||
-			(pImpl->Count != 0) ||
-			(pImpl->Head != 0) ||
-			(pImpl->Tail != 0) ||
-			(((pImpl->Flags & XRT_CHANNEL_FLAG_COMMITTED) != 0) &&
-			 ((pImpl->Flags & XRT_CHANNEL_FLAG_PENDING) == 0))
-		) {
+		if ( pImpl->Items || pImpl->Allocation || pImpl->Count || pImpl->Head || pImpl->Tail ) {
 			return false;
 		}
-		if (
-			((pImpl->Flags & XRT_CHANNEL_FLAG_PENDING) != 0) &&
-			(
-				(pImpl->NextGeneration == 0) ||
-				(pImpl->CompletedGeneration >= pImpl->NextGeneration)
-			)
-		) {
-			return false;
+		if ( pImpl->Flags & XRT_CHANNEL_FLAG_PENDING ) {
+			return pImpl->CompletedGeneration < pImpl->NextGeneration;
 		}
-		if (
-			((pImpl->Flags & XRT_CHANNEL_FLAG_PENDING) == 0) &&
-			(pImpl->Pending != NULL)
-		) {
-			return false;
-		}
-		return true;
+		return !(pImpl->Flags & XRT_CHANNEL_FLAG_COMMITTED) && !pImpl->Pending;
 	}
 
 	/* 有缓冲模式不使用 rendezvous 字段。 */
@@ -136048,7 +135992,6 @@ static bool __xrtChannelStateValid(const xrt_channel_impl* pImpl)
 		(((uintptr_t)pImpl->Items & (sizeof(ptr) - 1u)) != 0) ||
 		(pImpl->Count > pImpl->Capacity) ||
 		(pImpl->Head >= pImpl->Capacity) ||
-		(pImpl->Tail >= pImpl->Capacity) ||
 		((pImpl->Flags &
 		  (XRT_CHANNEL_FLAG_PENDING | XRT_CHANNEL_FLAG_COMMITTED)) != 0) ||
 		(pImpl->Pending != NULL)
@@ -136063,7 +136006,6 @@ static bool __xrtChannelStateValid(const xrt_channel_impl* pImpl)
 	iBytes = pImpl->Capacity * sizeof(ptr);
 	if (
 		((uintptr_t)pImpl->Items > (UINTPTR_MAX - iBytes)) ||
-		((uintptr_t)pImpl > (UINTPTR_MAX - sizeof(xchannel))) ||
 		__xrtRangesOverlap(
 			pImpl,
 			sizeof(xchannel),
@@ -136075,6 +136017,7 @@ static bool __xrtChannelStateValid(const xrt_channel_impl* pImpl)
 	) {
 		return false;
 	}
+	/* Head 和 Count 已受容量约束，归一化后相等也就保证了 Tail 在环内。 */
 	iExpectedTail = pImpl->Head + pImpl->Count;
 	if ( iExpectedTail >= pImpl->Capacity ) {
 		iExpectedTail -= pImpl->Capacity;
@@ -136116,8 +136059,10 @@ void __xrtChannelUnlock(xrt_channel_impl* pImpl)
 {
 	#if defined(XRT_FEATURE_CHANNEL_SUBSCRIBE)
 		xrt_channel_deferred* pWork=pImpl->DeferredHead;
-		pImpl->DeferredHead=NULL;
-		pImpl->DeferredTail=NULL;
+		if ( pWork ) {
+			pImpl->DeferredHead = NULL;
+			pImpl->DeferredTail = NULL;
+		}
 	#endif
 	(void)xrtMutexUnlock(&pImpl->Mutex);
 	#if defined(XRT_FEATURE_CHANNEL_SUBSCRIBE)
@@ -136133,46 +136078,23 @@ void __xrtChannelUnlock(xrt_channel_impl* pImpl)
 
 
 
-/* 检查接收输出没有覆盖 Channel 对象或内部指针环。 */
-bool __xrtChannelOutputValid(
-	const xrt_channel_impl* pImpl,
-	const ptr* pItem
-)
+/* 接收前锁定 Channel 并验证输出，失败时不持锁。 */
+xrt_channel_impl* __xrtChannelLockRecv(xchannel* pChannel, const ptr* pItem)
 {
-	size_t iBytes;
+	xrt_channel_impl* pImpl = __xrtChannelLock(pChannel);
 
-	if (
-		(pItem == NULL) ||
-		(((uintptr_t)pItem & (sizeof(ptr) - 1u)) != 0) ||
-		((uintptr_t)pItem > (UINTPTR_MAX - sizeof(ptr))) ||
-		__xrtRangesOverlap(
-			pImpl,
-			sizeof(xchannel),
-			pItem,
-			sizeof(ptr)
-		)
-	) {
+	if ( !pImpl ) return NULL;
+	if ( !pItem || ((uintptr_t)pItem & (sizeof(ptr) - 1u)) != 0 ||
+		(uintptr_t)pItem > UINTPTR_MAX - sizeof(ptr) ||
+		__xrtRangesOverlap(pImpl, sizeof(xchannel), pItem, sizeof(ptr)) ||
+		(pImpl->Capacity && __xrtRangesOverlap(
+			pImpl->Items, pImpl->Capacity * sizeof(ptr), pItem, sizeof(ptr)
+		)) ) {
+		__xrtChannelUnlock(pImpl);
 		__xrtErrorSetInvalidArgument();
-		return false;
+		return NULL;
 	}
-	if ( pImpl->Capacity == 0 ) {
-		return true;
-	}
-
-	/* 有缓冲模式还要拒绝写回内部环。 */
-	iBytes = pImpl->Capacity * sizeof(ptr);
-	if (
-		__xrtRangesOverlap(
-			pImpl->Items,
-			iBytes,
-			pItem,
-			sizeof(ptr)
-		)
-	) {
-		__xrtErrorSetInvalidArgument();
-		return false;
-	}
-	return true;
+	return pImpl;
 }
 
 
@@ -136253,7 +136175,7 @@ static bool __xrtChannelOffer(
 	} else {
 		pImpl->Flags &= ~XRT_CHANNEL_FLAG_COMMITTED;
 	}
-	(void)xrtCondSignal(&pImpl->Readable);
+	if ( pImpl->ReadWaiters ) (void)xrtCondSignal(&pImpl->Readable);
 	#if defined(XRT_INTERNAL_CHANNEL_WAIT)
 		__xrtChannelNotifySelectLocked(pImpl);
 	#endif
@@ -136275,7 +136197,7 @@ static void __xrtChannelTakePending(
 		~(XRT_CHANNEL_FLAG_PENDING | XRT_CHANNEL_FLAG_COMMITTED);
 
 	/* 同时唤醒值的发送者和等待发布下一个值的发送者。 */
-	(void)xrtCondBroadcast(&pImpl->Writable);
+	if ( pImpl->WriteWaiters ) (void)xrtCondBroadcast(&pImpl->Writable);
 	#if defined(XRT_INTERNAL_CHANNEL_WAIT)
 		__xrtChannelNotifySelectLocked(pImpl);
 	#endif
@@ -136299,51 +136221,24 @@ static void __xrtChannelWithdraw(xrt_channel_impl* pImpl)
 
 #if defined(XRT_INTERNAL_CHANNEL_WAIT)
 
-/* 把无缓冲发送直接提交给一个尚未选择其他 case 的接收者。 */
-static bool __xrtChannelMatchSelectRecvLocked(
-	xrt_channel_impl* pImpl,
-	ptr pItem
+/* 在同向 FIFO 段内找到第一个可提交的对端。直接交付只唤醒配对者。 */
+static bool __xrtChannelMatchSelectLocked(
+	xrt_channel_select_waiter* pFirst,
+	ptr pValue,
+	ptr* pOutput
 )
 {
-	xrt_channel_select_waiter* pWaiter = pImpl->SelectWaiters;
+	xrt_channel_select_waiter* pWaiter = pFirst;
 
-	if ( pWaiter == NULL || pWaiter->Operation != XCHANNEL_OP_RECV ) return false;
 	do {
-		if (
-			(pWaiter->Operation == XCHANNEL_OP_RECV) &&
-			__xrtChannelSelectClaim(pWaiter)
-		) {
-			*pWaiter->Output = pItem;
+		if ( __xrtChannelSelectClaim(pWaiter) ) {
+			if ( pOutput ) *pOutput = pWaiter->Value;
+			else *pWaiter->Output = pValue;
 			__xrtChannelSelectCommit(pWaiter, XCHANNEL_OK);
 			return true;
 		}
 		pWaiter = pWaiter->Next;
-	} while ( pWaiter != pImpl->SelectWaiters && pWaiter->Operation == XCHANNEL_OP_RECV );
-	return false;
-}
-
-
-
-/* 把一个等待发送的 Select case 直接交给无缓冲接收者。 */
-static bool __xrtChannelMatchSelectSendLocked(
-	xrt_channel_impl* pImpl,
-	ptr* pItem
-)
-{
-	xrt_channel_select_waiter* pWaiter = pImpl->SelectSendWaiters;
-
-	if ( pWaiter == NULL ) return false;
-	do {
-		if (
-			(pWaiter->Operation == XCHANNEL_OP_SEND) &&
-			__xrtChannelSelectClaim(pWaiter)
-		) {
-			*pItem = pWaiter->Value;
-			__xrtChannelSelectCommit(pWaiter, XCHANNEL_OK);
-			return true;
-		}
-		pWaiter = pWaiter->Next;
-	} while ( pWaiter != pImpl->SelectSendWaiters && pWaiter->Operation == XCHANNEL_OP_SEND );
+	} while ( pWaiter != pFirst && pWaiter->Operation == pFirst->Operation );
 	return false;
 }
 
@@ -136357,29 +136252,28 @@ xchannelresult __xrtChannelTrySendLocked(
 	ptr pItem
 )
 {
-	if ( (pImpl->Flags & XRT_CHANNEL_FLAG_CLOSED) != 0 ) {
-		return XCHANNEL_CLOSED;
+	#if defined(XRT_INTERNAL_CHANNEL_WAIT)
+		xrt_channel_select_waiter* pReceiver = pImpl->SelectWaiters;
+
+		if ( pReceiver && pReceiver->Operation != XCHANNEL_OP_RECV ) pReceiver = NULL;
+	#endif
+
+	/* PENDING 只存在于无缓冲通道；关闭始终优先拒绝新发送。 */
+	if ( pImpl->Flags & (XRT_CHANNEL_FLAG_CLOSED | XRT_CHANNEL_FLAG_PENDING) ) {
+		return (pImpl->Flags & XRT_CHANNEL_FLAG_CLOSED) ? XCHANNEL_CLOSED : XCHANNEL_FULL;
+	}
+	if ( pImpl->ReadWaiters && !pImpl->Capacity ) {
+		return __xrtChannelOffer(pImpl, pItem, true) ? XCHANNEL_OK : XCHANNEL_ERROR;
 	}
 
-	/* 无缓冲发送只有在接收者已经等待时才能立即提交。 */
-	if ( pImpl->Capacity == 0 ) {
-		if ( (pImpl->Flags & XRT_CHANNEL_FLAG_PENDING) != 0 ) {
-			return XCHANNEL_FULL;
-		}
-		if ( pImpl->ReadWaiters != 0 ) {
-			if ( !__xrtChannelOffer(pImpl, pItem, true) ) {
-				return XCHANNEL_ERROR;
-			}
+	#if defined(XRT_INTERNAL_CHANNEL_WAIT)
+		/* 空环或无缓冲时可以直接交付，不越过已等待的普通接收者。 */
+		if ( pReceiver &&
+			!pImpl->Count && !pImpl->ReadWaiters &&
+			__xrtChannelMatchSelectLocked(pReceiver, pItem, NULL) ) {
 			return XCHANNEL_OK;
 		}
-		#if defined(XRT_INTERNAL_CHANNEL_WAIT)
-			if ( __xrtChannelMatchSelectRecvLocked(pImpl, pItem) ) {
-				__xrtChannelNotifySelectLocked(pImpl);
-				return XCHANNEL_OK;
-			}
-		#endif
-		return XCHANNEL_FULL;
-	}
+	#endif
 
 	/* 有缓冲发送保持创建时指定的精确容量。 */
 	if ( pImpl->Count == pImpl->Capacity ) {
@@ -136388,9 +136282,9 @@ xchannelresult __xrtChannelTrySendLocked(
 	pImpl->Items[pImpl->Tail] = pItem;
 	pImpl->Tail = __xrtChannelNext(pImpl->Tail, pImpl->Capacity);
 	pImpl->Count++;
-	(void)xrtCondSignal(&pImpl->Readable);
+	if ( pImpl->ReadWaiters ) (void)xrtCondSignal(&pImpl->Readable);
 	#if defined(XRT_INTERNAL_CHANNEL_WAIT)
-		__xrtChannelNotifySelectLocked(pImpl);
+		if ( pReceiver ) __xrtChannelNotifySelectLocked(pImpl);
 	#endif
 	return XCHANNEL_OK;
 }
@@ -136403,33 +136297,42 @@ xchannelresult __xrtChannelTryRecvLocked(
 	ptr* pItem
 )
 {
-	if (
-		(pImpl->Capacity == 0) &&
-		((pImpl->Flags & XRT_CHANNEL_FLAG_PENDING) != 0)
-	) {
+	if ( pImpl->Count != 0 ) {
+		ptr* pHead = &pImpl->Items[pImpl->Head];
+
+		*pItem = *pHead;
+		pImpl->Head = __xrtChannelNext(pImpl->Head, pImpl->Capacity);
+		#if defined(XRT_INTERNAL_CHANNEL_WAIT)
+			/* 满环的原队首正是释放出的队尾槽，只让已注册的发送者补位。 */
+			if ( pImpl->SelectSendWaiters && pImpl->Count == pImpl->Capacity &&
+				!pImpl->WriteWaiters && !(pImpl->Flags & XRT_CHANNEL_FLAG_CLOSED) &&
+				__xrtChannelMatchSelectLocked(pImpl->SelectSendWaiters, NULL, pHead) ) {
+				pImpl->Tail = pImpl->Head;
+				return XCHANNEL_OK;
+			}
+		#endif
+		*pHead = NULL;
+		pImpl->Count--;
+		if ( pImpl->WriteWaiters ) (void)xrtCondSignal(&pImpl->Writable);
+		#if defined(XRT_INTERNAL_CHANNEL_WAIT)
+			if ( pImpl->SelectSendWaiters ) __xrtChannelNotifySelectLocked(pImpl);
+		#endif
+		return XCHANNEL_OK;
+	}
+
+	if ( pImpl->Flags & XRT_CHANNEL_FLAG_PENDING ) {
 		__xrtChannelTakePending(pImpl, pItem);
 		return XCHANNEL_OK;
 	}
 	#if defined(XRT_INTERNAL_CHANNEL_WAIT)
 		if (
-			(pImpl->Capacity == 0) &&
-			__xrtChannelMatchSelectSendLocked(pImpl, pItem)
+			!pImpl->Capacity && pImpl->SelectSendWaiters &&
+			((pImpl->Flags & XRT_CHANNEL_FLAG_CLOSED) == 0) &&
+			__xrtChannelMatchSelectLocked(pImpl->SelectSendWaiters, NULL, pItem)
 		) {
-			__xrtChannelNotifySelectLocked(pImpl);
 			return XCHANNEL_OK;
 		}
 	#endif
-	if ( (pImpl->Capacity != 0) && (pImpl->Count != 0) ) {
-		*pItem = pImpl->Items[pImpl->Head];
-		pImpl->Items[pImpl->Head] = NULL;
-		pImpl->Head = __xrtChannelNext(pImpl->Head, pImpl->Capacity);
-		pImpl->Count--;
-		(void)xrtCondSignal(&pImpl->Writable);
-		#if defined(XRT_INTERNAL_CHANNEL_WAIT)
-			__xrtChannelNotifySelectLocked(pImpl);
-		#endif
-		return XCHANNEL_OK;
-	}
 
 	*pItem = NULL;
 	return (pImpl->Flags & XRT_CHANNEL_FLAG_CLOSED) != 0 ?
@@ -136517,109 +136420,47 @@ static xwaitresult __xrtChannelSendWait(
 	}
 	pImpl->WriteWaiters++;
 
-	/* 循环只在谓词不满足时休眠，虚假唤醒不会改变结果。 */
+	/* 先与已就绪的线程或 Select 接收者配对，再检查取消和截止时间。 */
 	for ( ;; ) {
-		if ( pImpl->Capacity != 0 ) {
+		if ( !iGeneration ) {
 			xchannelresult iTry = __xrtChannelTrySendLocked(pImpl, pItem);
 
 			if ( iTry != XCHANNEL_FULL ) {
 				iResult = __xrtChannelWaitResult(iTry);
 				break;
 			}
-		} else if ( iGeneration == 0 ) {
-			if ( (pImpl->Flags & XRT_CHANNEL_FLAG_CLOSED) != 0 ) {
-				iResult = XWAIT_CLOSED;
+		}
+		iResult = __xrtChannelStop(iDeadline, pCancel);
+		if ( iResult != XWAIT_OK ) break;
+
+		/* 只有尚未配对的无缓冲发送需要保留代次并等待对端取值。 */
+		if ( !pImpl->Capacity && !(pImpl->Flags & XRT_CHANNEL_FLAG_PENDING) ) {
+			if ( !__xrtChannelOffer(pImpl, pItem, false) ) {
+				iResult = XWAIT_ERROR;
 				break;
 			}
-			if ( (pImpl->Flags & XRT_CHANNEL_FLAG_PENDING) == 0 ) {
-				bool bReady = pImpl->ReadWaiters != 0;
-
-				/* 已等待的接收者优先于同时到达的取消或超时。 */
-				iResult = bReady ?
-					XWAIT_OK :
-					__xrtChannelStop(iDeadline, pCancel);
-				if ( iResult != XWAIT_OK ) {
-					break;
-				}
-				if ( !__xrtChannelOffer(pImpl, pItem, bReady) ) {
-					iResult = XWAIT_ERROR;
-					break;
-				}
-				if ( bReady ) {
-					iResult = XWAIT_OK;
-					break;
-				}
-				iGeneration = pImpl->NextGeneration;
-				continue;
-			}
-		} else {
-			bool bOwnPending =
-				((pImpl->Flags & XRT_CHANNEL_FLAG_PENDING) != 0) &&
-				(pImpl->NextGeneration == iGeneration);
-			bool bCommitted =
-				bOwnPending &&
-				((pImpl->Flags & XRT_CHANNEL_FLAG_COMMITTED) != 0);
-
+			iGeneration = pImpl->NextGeneration;
+		}
+		iResult = __xrtChannelWaitCondition(pImpl, &pImpl->Writable, iDeadline);
+		if ( iGeneration ) {
+			/* 值已被取走时，即使同时发生关闭、取消或超时也不能撤销。 */
 			if ( pImpl->CompletedGeneration >= iGeneration ) {
 				iResult = XWAIT_OK;
 				break;
 			}
-			if (
-				((pImpl->Flags & XRT_CHANNEL_FLAG_CLOSED) != 0) &&
-				!bCommitted
-			) {
-				if ( bOwnPending ) {
-					__xrtChannelWithdraw(pImpl);
-				}
+			if ( pImpl->Flags & XRT_CHANNEL_FLAG_CLOSED ) {
 				iResult = XWAIT_CLOSED;
 				break;
 			}
-
-			/* 配对提交后忽略取消，避免失败返回与对端收值同时发生。 */
-			if ( !bCommitted ) {
-				iResult = __xrtChannelStop(iDeadline, pCancel);
-				if ( iResult != XWAIT_OK ) {
-					if ( bOwnPending ) {
-						__xrtChannelWithdraw(pImpl);
-					}
-					break;
-				}
-			}
 		}
-
-		/* 有缓冲满队列和 rendezvous 发送者共用可写通知。 */
-		if (
-			(pImpl->Capacity != 0) ||
-			(iGeneration == 0)
-		) {
-			iResult = __xrtChannelStop(iDeadline, pCancel);
-			if ( iResult != XWAIT_OK ) {
-				break;
-			}
-		}
-		iResult = __xrtChannelWaitCondition(
-			pImpl,
-			&pImpl->Writable,
-			iDeadline
-		);
-		if ( iResult == XWAIT_ERROR ) {
-			if (
-				(iGeneration != 0) &&
-				((pImpl->Flags & XRT_CHANNEL_FLAG_PENDING) != 0) &&
-				(pImpl->NextGeneration == iGeneration) &&
-				((pImpl->Flags & XRT_CHANNEL_FLAG_COMMITTED) == 0)
-			) {
-				__xrtChannelWithdraw(pImpl);
-			} else if (
-				(iGeneration != 0) &&
-				((pImpl->Flags & XRT_CHANNEL_FLAG_COMMITTED) != 0)
-			) {
-				iResult = XWAIT_OK;
-			}
-			break;
-		}
+		if ( iResult == XWAIT_ERROR ) break;
 	}
 
+	/* 关闭会自行撤回未配对的值，失败时只撤回自己的那一代。 */
+	if ( iGeneration && (pImpl->NextGeneration == iGeneration) &&
+		 (pImpl->Flags & XRT_CHANNEL_FLAG_PENDING) ) {
+		__xrtChannelWithdraw(pImpl);
+	}
 	pImpl->WriteWaiters--;
 	__xrtChannelUnlock(pImpl);
 	return iResult;
@@ -136635,23 +136476,12 @@ static xwaitresult __xrtChannelRecvWait(
 	ptr pCancel
 )
 {
-	xrt_channel_impl* pImpl = __xrtChannelLock(pChannel);
-	xwaitresult iResult = XWAIT_ERROR;
+	xrt_channel_impl* pImpl = __xrtChannelLockRecv(pChannel, pItem);
+	xwaitresult iResult;
+	bool bWaiting = false;
 
 	if ( pImpl == NULL ) {
 		return XWAIT_ERROR;
-	}
-	if ( !__xrtChannelOutputValid(pImpl, pItem) ) {
-		__xrtChannelUnlock(pImpl);
-		return XWAIT_ERROR;
-	}
-	*pItem = NULL;
-	pImpl->ReadWaiters++;
-	if ( pImpl->Capacity == 0 ) {
-		(void)xrtCondBroadcast(&pImpl->Writable);
-		#if defined(XRT_INTERNAL_CHANNEL_WAIT)
-			__xrtChannelNotifySelectLocked(pImpl);
-		#endif
 	}
 
 	/* 可接收值优先于关闭、取消和截止时间。 */
@@ -136666,6 +136496,16 @@ static xwaitresult __xrtChannelRecvWait(
 		if ( iResult != XWAIT_OK ) {
 			break;
 		}
+
+		/* 仅真正进入等待的接收者才会向 Select 发送者提供新机会。 */
+		if ( !bWaiting ) {
+			bWaiting = true;
+			pImpl->ReadWaiters++;
+			#if defined(XRT_INTERNAL_CHANNEL_WAIT)
+				if ( !pImpl->Capacity && pImpl->SelectSendWaiters )
+					__xrtChannelNotifySelectLocked(pImpl);
+			#endif
+		}
 		iResult = __xrtChannelWaitCondition(
 			pImpl,
 			&pImpl->Readable,
@@ -136676,7 +136516,7 @@ static xwaitresult __xrtChannelRecvWait(
 		}
 	}
 
-	pImpl->ReadWaiters--;
+	if ( bWaiting ) pImpl->ReadWaiters--;
 	__xrtChannelUnlock(pImpl);
 	return iResult;
 }
@@ -136760,7 +136600,7 @@ XRT_API bool xrtChannelInitBuffer(
 )
 {
 	if ( !__xrtChannelBufferValid(pChannel, pItems, iCapacity) ) {
-		if ( pChannel != NULL ) {
+		if ( __xrtChannelAddressValid(pChannel) ) {
 			memset(pChannel, 0, sizeof(xchannel));
 		}
 		return false;
@@ -136880,11 +136720,8 @@ XRT_API xwaitresult xrtChannelSendFor(
 	int64 iTimeout
 )
 {
-	return __xrtChannelSendUntil(
-		pChannel,
-		pItem,
-		__xrtWaitAfter(iTimeout)
-	);
+	if ( iTimeout == 0 ) return __xrtChannelWaitResult(xrtChannelTrySend(pChannel, pItem));
+	return __xrtChannelSendUntil(pChannel, pItem, __xrtWaitAfter(iTimeout));
 }
 
 
@@ -136914,14 +136751,10 @@ XRT_API xchannelresult xrtChannelTryRecv(
 	ptr* pItem
 )
 {
-	xrt_channel_impl* pImpl = __xrtChannelLock(pChannel);
+	xrt_channel_impl* pImpl = __xrtChannelLockRecv(pChannel, pItem);
 	xchannelresult iResult;
 
 	if ( pImpl == NULL ) {
-		return XCHANNEL_ERROR;
-	}
-	if ( !__xrtChannelOutputValid(pImpl, pItem) ) {
-		__xrtChannelUnlock(pImpl);
 		return XCHANNEL_ERROR;
 	}
 	iResult = __xrtChannelTryRecvLocked(pImpl, pItem);
@@ -136951,11 +136784,8 @@ XRT_API xwaitresult xrtChannelRecvFor(
 	int64 iTimeout
 )
 {
-	return __xrtChannelRecvUntil(
-		pChannel,
-		pItem,
-		__xrtWaitAfter(iTimeout)
-	);
+	if ( iTimeout == 0 ) return __xrtChannelWaitResult(xrtChannelTryRecv(pChannel, pItem));
+	return __xrtChannelRecvUntil(pChannel, pItem, __xrtWaitAfter(iTimeout));
 }
 
 
@@ -136980,6 +136810,16 @@ XRT_API xwaitresult __xrtChannelRecvUntil(
 
 
 #if defined(XRT_FEATURE_CHANNEL_CANCEL)
+
+/* 零超时先尝试提交。仅当通道尚未就绪时，取消优先于超时。 */
+static xwaitresult __xrtChannelPollResult(xchannelresult iTry, xcancel* pCancel)
+{
+	xwaitresult iResult = __xrtChannelWaitResult(iTry);
+	if ( iResult == XWAIT_TIMEOUT && pCancel && xrtCancelRequested(pCancel) ) return XWAIT_CANCELLED;
+	return iResult;
+}
+
+
 
 /* 无限等待发送，并允许取消尚未提交的操作。 */
 XRT_API xwaitresult xrtChannelSendCancel(
@@ -137006,12 +136846,8 @@ XRT_API xwaitresult xrtChannelSendForCancel(
 	xcancel* pCancel
 )
 {
-	return __xrtChannelSendUntilCancel(
-		pChannel,
-		pItem,
-		__xrtWaitAfter(iTimeout),
-		pCancel
-	);
+	if ( iTimeout == 0 ) return __xrtChannelPollResult(xrtChannelTrySend(pChannel, pItem), pCancel);
+	return __xrtChannelSendUntilCancel(pChannel, pItem, __xrtWaitAfter(iTimeout), pCancel);
 }
 
 
@@ -137024,24 +136860,14 @@ XRT_API xwaitresult __xrtChannelSendUntilCancel(
 	xcancel* pCancel
 )
 {
-    if ( !__xrtWaitValid(iDeadline) ) { return XWAIT_ERROR; }
-
 	xcancelwatch* pWatch;
-	xrt_channel_impl* pImpl;
 	xchannelresult iTry;
 	xwaitresult iResult;
 
-	if ( pCancel == NULL ) {
-		return __xrtChannelSendUntil(pChannel, pItem, iDeadline);
-	}
+	if ( !__xrtWaitValid(iDeadline) ) return XWAIT_ERROR;
+	if ( !pCancel ) return __xrtChannelSendWait(pChannel, pItem, iDeadline, NULL);
 
-	/* 有缓冲的立即成功路径不为取消监听分配内存。 */
-	pImpl = __xrtChannelLock(pChannel);
-	if ( pImpl == NULL ) {
-		return XWAIT_ERROR;
-	}
-	iTry = __xrtChannelTrySendLocked(pImpl, pItem);
-	__xrtChannelUnlock(pImpl);
+	iTry = xrtChannelTrySend(pChannel, pItem);
 	if ( iTry != XCHANNEL_FULL ) {
 		return __xrtChannelWaitResult(iTry);
 	}
@@ -137051,20 +136877,11 @@ XRT_API xwaitresult __xrtChannelSendUntilCancel(
 	}
 
 	/* 监听在 Channel 锁外装配，迟到取消会同步触发广播。 */
-	pWatch = xrtCancelWatch(
-		pCancel,
-		__xrtChannelCancelWake,
-		pChannel
-	);
+	pWatch = xrtCancelWatch(pCancel, __xrtChannelCancelWake, pChannel);
 	if ( pWatch == NULL ) {
 		return XWAIT_ERROR;
 	}
-	iResult = __xrtChannelSendWait(
-		pChannel,
-		pItem,
-		iDeadline,
-		(ptr)pCancel
-	);
+	iResult = __xrtChannelSendWait(pChannel, pItem, iDeadline, pCancel);
 	xrtCancelUnwatch(pWatch);
 	return iResult;
 }
@@ -137096,12 +136913,8 @@ XRT_API xwaitresult xrtChannelRecvForCancel(
 	xcancel* pCancel
 )
 {
-	return __xrtChannelRecvUntilCancel(
-		pChannel,
-		pItem,
-		__xrtWaitAfter(iTimeout),
-		pCancel
-	);
+	if ( iTimeout == 0 ) return __xrtChannelPollResult(xrtChannelTryRecv(pChannel, pItem), pCancel);
+	return __xrtChannelRecvUntilCancel(pChannel, pItem, __xrtWaitAfter(iTimeout), pCancel);
 }
 
 
@@ -137114,28 +136927,14 @@ XRT_API xwaitresult __xrtChannelRecvUntilCancel(
 	xcancel* pCancel
 )
 {
-    if ( !__xrtWaitValid(iDeadline) ) { return XWAIT_ERROR; }
-
 	xcancelwatch* pWatch;
-	xrt_channel_impl* pImpl;
 	xchannelresult iTry;
 	xwaitresult iResult;
 
-	if ( pCancel == NULL ) {
-		return __xrtChannelRecvUntil(pChannel, pItem, iDeadline);
-	}
+	if ( !__xrtWaitValid(iDeadline) ) return XWAIT_ERROR;
+	if ( !pCancel ) return __xrtChannelRecvWait(pChannel, pItem, iDeadline, NULL);
 
-	/* 已经可接收的值优先于监听分配、取消和截止时间。 */
-	pImpl = __xrtChannelLock(pChannel);
-	if ( pImpl == NULL ) {
-		return XWAIT_ERROR;
-	}
-	if ( !__xrtChannelOutputValid(pImpl, pItem) ) {
-		__xrtChannelUnlock(pImpl);
-		return XWAIT_ERROR;
-	}
-	iTry = __xrtChannelTryRecvLocked(pImpl, pItem);
-	__xrtChannelUnlock(pImpl);
+	iTry = xrtChannelTryRecv(pChannel, pItem);
 	if ( iTry != XCHANNEL_EMPTY ) {
 		return __xrtChannelWaitResult(iTry);
 	}
@@ -137145,20 +136944,11 @@ XRT_API xwaitresult __xrtChannelRecvUntilCancel(
 	}
 
 	/* 监听回调和条件检查共用 Channel mutex，不会丢失取消通知。 */
-	pWatch = xrtCancelWatch(
-		pCancel,
-		__xrtChannelCancelWake,
-		pChannel
-	);
+	pWatch = xrtCancelWatch(pCancel, __xrtChannelCancelWake, pChannel);
 	if ( pWatch == NULL ) {
 		return XWAIT_ERROR;
 	}
-	iResult = __xrtChannelRecvWait(
-		pChannel,
-		pItem,
-		iDeadline,
-		(ptr)pCancel
-	);
+	iResult = __xrtChannelRecvWait(pChannel, pItem, iDeadline, pCancel);
 	xrtCancelUnwatch(pWatch);
 	return iResult;
 }
@@ -137361,9 +137151,6 @@ XRT_API bool xrtChannelReset(xchannel* pChannel)
 			pImpl->Capacity * sizeof(ptr)
 		);
 	}
-	#if defined(XRT_INTERNAL_CHANNEL_WAIT)
-		__xrtChannelNotifySelectLocked(pImpl);
-	#endif
 	__xrtChannelUnlock(pImpl);
 	return true;
 }
@@ -137839,13 +137626,15 @@ static xwaitresult __xrtChannelSelectStopReason(
 
 
 
-/* 检查 case 数组、操作、对象、输出和跨 Channel 别名。 */
-bool __xrtChannelSelectCasesValid(
+/* 检查全部 case 和跨 Channel 别名。单 case 成功时保留锁供立即尝试。 */
+static bool __xrtChannelSelectValidate(
 	const xchannelcase* pCases,
-	size_t iCount
+	size_t iCount,
+	xrt_channel_impl** ppSingle
 )
 {
 	size_t iCaseBytes;
+	uintptr_t iFirst = UINTPTR_MAX, iLimit = 0;
 
 	if (
 		(pCases == NULL) ||
@@ -137863,107 +137652,90 @@ bool __xrtChannelSelectCasesValid(
 		return false;
 	}
 
-	/* 先拒绝无效操作和会被接收写回破坏的 case 数组。 */
+	/* 先校验描述符，并汇总全部接收输出的半开地址区间。 */
 	for ( size_t i = 0; i < iCount; i++ ) {
-		if (
-			(pCases[i].Channel == NULL) ||
-			(
-				(pCases[i].Operation != XCHANNEL_OP_RECV) &&
-				(pCases[i].Operation != XCHANNEL_OP_SEND)
-			) ||
-			__xrtRangesOverlap(
-				pCases[i].Channel,
-				sizeof(xchannel),
-				pCases,
-				iCaseBytes
-			)
-		) {
+		const xchannelcase* pCase = &pCases[i];
+		uintptr_t iOutput;
+
+		if ( !pCase->Channel ||
+			(pCase->Operation != XCHANNEL_OP_RECV && pCase->Operation != XCHANNEL_OP_SEND) ||
+			__xrtRangesOverlap(pCase->Channel, sizeof(xchannel), pCases, iCaseBytes) ) {
 			__xrtErrorSetInvalidArgument();
 			return false;
 		}
-		if (
-			(pCases[i].Operation == XCHANNEL_OP_RECV) &&
-			(
-				(pCases[i].Output == NULL) ||
-				(((uintptr_t)pCases[i].Output &
-				  (sizeof(ptr) - 1u)) != 0) ||
-				((uintptr_t)pCases[i].Output >
-				 (UINTPTR_MAX - sizeof(ptr))) ||
-				__xrtRangesOverlap(
-					pCases[i].Output,
-					sizeof(ptr),
-					pCases,
-					iCaseBytes
-				)
-			)
-		) {
+		if ( pCase->Operation == XCHANNEL_OP_SEND ) continue;
+		iOutput = (uintptr_t)pCase->Output;
+		if ( !iOutput ||
+			(iOutput & (sizeof(ptr) - 1u)) != 0 ||
+			iOutput > UINTPTR_MAX - sizeof(ptr) ||
+			__xrtRangesOverlap(pCase->Output, sizeof(ptr), pCases, iCaseBytes) ) {
 			__xrtErrorSetInvalidArgument();
 			return false;
 		}
+		if ( iOutput < iFirst ) iFirst = iOutput;
+		if ( iOutput + sizeof(ptr) > iLimit ) iLimit = iOutput + sizeof(ptr);
 	}
 
-	/* 每个接收输出都必须与全部参与 Channel 及其消息环分离。 */
+	/* 连续重复的 Channel 只检查一次。锁内取得环范围，锁外复核分散的输出。 */
 	for ( size_t i = 0; i < iCount; i++ ) {
-		xrt_channel_impl* pImpl = __xrtChannelLock(
-			pCases[i].Channel
-		);
+		xchannel* pChannel = pCases[i].Channel;
+		xrt_channel_impl* pImpl;
+		uintptr_t iChannel = (uintptr_t)pChannel;
+		uintptr_t iItems;
 		size_t iItemBytes;
 
-		if ( pImpl == NULL ) {
-			return false;
-		}
+		if ( i && pChannel == pCases[i - 1u].Channel ) continue;
+		pImpl = __xrtChannelLock(pChannel);
+		if ( !pImpl ) return false;
+		iItems = (uintptr_t)pImpl->Items;
 		iItemBytes = pImpl->Capacity * sizeof(ptr);
-		if (
-			__xrtRangesOverlap(
-				pImpl,
-				sizeof(xchannel),
-				pCases,
-				iCaseBytes
-			) ||
-			(
-				(pImpl->Capacity != 0) &&
-				__xrtRangesOverlap(
-					pImpl->Items,
-					iItemBytes,
-					pCases,
-					iCaseBytes
-				)
-			)
-		) {
+		if ( iItemBytes &&
+			__xrtRangesOverlap(pImpl->Items, iItemBytes, pCases, iCaseBytes) ) {
 			__xrtChannelUnlock(pImpl);
 			__xrtErrorSetInvalidArgument();
 			return false;
 		}
+
+		/* 对象、消息环和输出都已排除地址回绕。纯发送时 iLimit 为零。 */
+		if ( (iChannel >= iLimit || iChannel + sizeof(xchannel) <= iFirst) &&
+			(iItems >= iLimit || iItems + iItemBytes <= iFirst) ) {
+			if ( iCount == 1u ) {
+				*ppSingle = pImpl;
+				return true;
+			}
+			__xrtChannelUnlock(pImpl);
+			continue;
+		}
+		__xrtChannelUnlock(pImpl);
 		for ( size_t j = 0; j < iCount; j++ ) {
-			if (
-				(pCases[j].Operation == XCHANNEL_OP_RECV) &&
-				!__xrtChannelOutputValid(
-					pImpl,
-					pCases[j].Output
-				)
-			) {
-				__xrtChannelUnlock(pImpl);
+			uintptr_t iOutput;
+
+			if ( pCases[j].Operation != XCHANNEL_OP_RECV ) continue;
+			iOutput = (uintptr_t)pCases[j].Output;
+			if ( (iOutput < iChannel + sizeof(xchannel) && iOutput + sizeof(ptr) > iChannel) ||
+				(iOutput < iItems + iItemBytes && iOutput + sizeof(ptr) > iItems) ) {
+				__xrtErrorSetInvalidArgument();
 				return false;
 			}
 		}
-		__xrtChannelUnlock(pImpl);
 	}
 	return true;
 }
 
 
 
-/* 尝试一个未注册 case，并保证未选接收输出保持不变。 */
+/* 尝试一个未注册 case，单 case 复用校验时的锁。只写回选中的接收输出。 */
 static xchannelresult __xrtChannelSelectTryCase(
-	const xchannelcase* pCase
+	const xchannelcase* pCase,
+	xrt_channel_impl* pImpl
 )
 {
-	xrt_channel_impl* pImpl = __xrtChannelLock(pCase->Channel);
 	xchannelresult iResult;
 	ptr pItem = NULL;
 
-	if ( pImpl == NULL ) {
-		return XCHANNEL_ERROR;
+	if ( !pImpl ) {
+		pImpl = __xrtChannelLock(pCase->Channel);
+		if ( !pImpl ) return XCHANNEL_ERROR;
 	}
 	if ( pCase->Operation == XCHANNEL_OP_SEND ) {
 		iResult = __xrtChannelTrySendLocked(
@@ -137986,20 +137758,26 @@ static xchannelresult __xrtChannelSelectTryCase(
 
 
 /* 按轮转起点尝试全部未注册 case。 */
-xchannelselectresult __xrtChannelSelectTryCases(
+static xchannelselectresult __xrtChannelSelectTryCases(
 	const xchannelcase* pCases,
 	size_t iCount,
-	size_t iStart
+	size_t* pStart
 )
 {
+	xrt_channel_impl* pSingle = NULL;
+
+	if ( !__xrtChannelSelectValidate(pCases, iCount, &pSingle) ) {
+		return __xrtChannelSelectEmpty(XWAIT_ERROR);
+	}
+	*pStart = __xrtChannelSelectStartIndex(iCount);
 	for ( size_t i = 0; i < iCount; i++ ) {
-		size_t iIndex = iStart + i;
+		size_t iIndex = *pStart + i;
 		xchannelresult iResult;
 
 		if ( iIndex >= iCount ) {
 			iIndex -= iCount;
 		}
-		iResult = __xrtChannelSelectTryCase(&pCases[iIndex]);
+		iResult = __xrtChannelSelectTryCase(&pCases[iIndex], pSingle);
 		if (
 			(iResult != XCHANNEL_EMPTY) &&
 			(iResult != XCHANNEL_FULL)
@@ -138226,15 +138004,7 @@ xchannelselectresult __xrtChannelSelectWait(
 		__xrtErrorSetInvalidArgument();
 		return __xrtChannelSelectEmpty(XWAIT_ERROR);
 	}
-	if ( !__xrtChannelSelectCasesValid(pCases, iCount) ) {
-		return __xrtChannelSelectEmpty(XWAIT_ERROR);
-	}
-	iStart=__xrtChannelSelectStartIndex(iCount);
-	tTry = __xrtChannelSelectTryCases(
-		pCases,
-		iCount,
-		iStart
-	);
+	tTry = __xrtChannelSelectTryCases(pCases, iCount, &iStart);
 	if ( tTry.Wait != XWAIT_TIMEOUT ) {
 		return tTry;
 	}
@@ -138254,20 +138024,15 @@ xchannelselectresult __xrtChannelSelectWait(
 
 	bAllocated = iCount > XRT_CHANNEL_SELECT_INLINE_CASES;
 	if ( bAllocated ) {
-		pWaiters = (xrt_channel_select_waiter*)xrtMalloc(
-			iCount * sizeof(xrt_channel_select_waiter)
-		);
+		/* 交由分配器校验节点总字节数，避免窄平台乘法回绕。 */
+		pWaiters = (xrt_channel_select_waiter*)xrtCalloc(iCount, sizeof(*pWaiters));
 		if ( pWaiters == NULL ) {
 			return __xrtChannelSelectEmpty(XWAIT_ERROR);
 		}
 	} else {
 		pWaiters = arrInline;
+		memset(pWaiters, 0, iCount * sizeof(*pWaiters));
 	}
-	memset(
-		pWaiters,
-		0,
-		iCount * sizeof(xrt_channel_select_waiter)
-	);
 	memset(&tSelect, 0, sizeof(tSelect));
 	xrtAtomic32Init(
 		&tSelect.Winner,
@@ -138501,27 +138266,6 @@ XRT_API xchannelcase xrtChannelCaseRecv(
 
 #if defined(XRT_FEATURE_CHANNEL_SELECT)
 
-/* 公平地尝试全部同步 Select case。 */
-static xchannelselectresult __xrtChannelSelectTry(
-	const xchannelcase* pCases,
-	size_t iCount
-)
-{
-	size_t iStart;
-
-	if ( !__xrtChannelSelectCasesValid(pCases, iCount) ) {
-		return __xrtChannelSelectEmpty(XWAIT_ERROR);
-	}
-	iStart=__xrtChannelSelectStartIndex(iCount);
-	return __xrtChannelSelectTryCases(
-		pCases,
-		iCount,
-		iStart
-	);
-}
-
-
-
 /* 原生事件驱动只在真正需要阻塞时初始化事件。 */
 typedef struct xrt_channel_select_event {
 	xevent Event;
@@ -138586,7 +138330,11 @@ static xchannelselectresult __xrtChannelSelectEvent(
 	xrt_channel_select_event tEvent;
 	xchannelselectresult tResult;
 
-	memset(&tEvent, 0, sizeof(tEvent));
+	/* 非法时限必须在轮转和提交任何就绪 case 之前拒绝。 */
+	if ( !__xrtWaitValid(iDeadline) ) {
+		return __xrtChannelSelectEmpty(XWAIT_ERROR);
+	}
+	tEvent.Initialized = false;
 	tResult = __xrtChannelSelectWait(
 		pCases,
 		iCount,
@@ -138611,7 +138359,9 @@ XRT_API xchannelselectresult xrtChannelSelectTry(
 	size_t iCount
 )
 {
-	return __xrtChannelSelectTry(pCases, iCount);
+	size_t iStart;
+
+	return __xrtChannelSelectTryCases(pCases, iCount, &iStart);
 }
 
 
@@ -138639,11 +138389,8 @@ XRT_API xchannelselectresult xrtChannelSelectFor(
 	int64 iTimeout
 )
 {
-	return __xrtChannelSelectUntil(
-		pCases,
-		iCount,
-		__xrtWaitAfter(iTimeout)
-	);
+	if ( iTimeout == 0 ) return xrtChannelSelectTry(pCases, iCount);
+	return __xrtChannelSelectEvent(pCases, iCount, __xrtWaitAfter(iTimeout), NULL);
 }
 
 
@@ -138655,14 +138402,7 @@ XRT_API xchannelselectresult __xrtChannelSelectUntil(
 	double iDeadline
 )
 {
-    if ( !__xrtWaitValid(iDeadline) ) { return (xchannelselectresult){XWAIT_ERROR, SIZE_MAX, XCHANNEL_ERROR}; }
-
-	return __xrtChannelSelectEvent(
-		pCases,
-		iCount,
-		iDeadline,
-		NULL
-	);
+	return __xrtChannelSelectEvent(pCases, iCount, iDeadline, NULL);
 }
 
 
@@ -138677,30 +138417,12 @@ XRT_API xchannelselectresult __xrtChannelSelectUntilCancel(
 	xcancel* pCancel
 )
 {
-	if ( pCancel == NULL ) {
-    if ( !__xrtWaitValid(iDeadline) ) { return (xchannelselectresult){XWAIT_ERROR, SIZE_MAX, XCHANNEL_ERROR}; }
-
-		return __xrtChannelSelectUntil(
-			pCases,
-			iCount,
-			iDeadline
-		);
-	}
-	return __xrtChannelSelectEvent(
-		pCases,
-		iCount,
-		iDeadline,
-		(ptr)pCancel
-	);
+	return __xrtChannelSelectEvent(pCases, iCount, iDeadline, pCancel);
 }
 
-#endif
 
-#endif
 
-#endif
-
-#if (defined(XRT_FEATURE_CHANNEL)) && (defined(XRT_FEATURE_CHANNEL_SELECT_CANCEL))
+/* 在相对毫秒数内等待可取消的选择。 */
 XRT_API xchannelselectresult xrtChannelSelectForCancel(
 	const xchannelcase* pCases,
 	size_t iCount,
@@ -138708,8 +138430,20 @@ XRT_API xchannelselectresult xrtChannelSelectForCancel(
 	xcancel* pCancel
 )
 {
-    return __xrtChannelSelectUntilCancel(pCases, iCount, __xrtWaitAfter(iTimeout), pCancel);
+	if ( iTimeout == 0 ) {
+		xchannelselectresult tResult = xrtChannelSelectTry(pCases, iCount);
+		if ( tResult.Wait == XWAIT_TIMEOUT && pCancel && xrtCancelRequested(pCancel) ) {
+			tResult.Wait = XWAIT_CANCELLED;
+		}
+		return tResult;
+	}
+	return __xrtChannelSelectEvent(pCases, iCount, __xrtWaitAfter(iTimeout), pCancel);
 }
+
+#endif
+
+#endif
+
 #endif
 #endif
 
@@ -138910,7 +138644,6 @@ static xchannelsubscription* __xrtChannelSubscribeCreate(
 	const xchannelsubscribeownershipv1* pOwnedPolicy)
 {
 	xchannelsubscription* pSubscription;
-	xchannelcase* pValidation;
 	size_t iBytes;
 	if((pOwnedPolicy ? !pData || pOwnedPolicy->size!=sizeof(*pOwnedPolicy) ||
 		!pOwnedPolicy->Notify || !pOwnedPolicy->Drop || !pOwnedPolicy->Ops ||
@@ -138920,7 +138653,7 @@ static xchannelsubscription* __xrtChannelSubscribeCreate(
 		((uintptr_t)pCases&(sizeof(ptr)-1u)) ||
 		iCount>((size_t)XRT_CHANNEL_SELECT_MAX_INDEX+1u) ||
 		iCount>(SIZE_MAX-sizeof(*pSubscription))/sizeof(xrt_channel_select_waiter) ||
-		iCount>SIZE_MAX/sizeof(xchannelcase) ||
+		iCount>SIZE_MAX/sizeof(*pCases) ||
 		(uintptr_t)pCases>UINTPTR_MAX-iCount*sizeof(*pCases)) {
 		__xrtErrorSetInvalidArgument();
 		return NULL;
@@ -138929,30 +138662,33 @@ static xchannelsubscription* __xrtChannelSubscribeCreate(
 	pSubscription=(xchannelsubscription*)xrtMalloc(iBytes);
 	if(!pSubscription) return NULL;
 	memset(pSubscription,0,iBytes);
-	pValidation=(xchannelcase*)xrtMalloc(iCount*sizeof(xchannelcase));
-	if(!pValidation) { xrtFree(pSubscription); return NULL; }
 	for(size_t i=0;i<iCount;i++) {
-		pValidation[i].Channel=pCases[i].Channel;
-		pValidation[i].Operation=pCases[i].Operation;
-		pValidation[i].Value=pCases[i].Value;
-		pValidation[i].Output=&pSubscription->Received;
-	}
-	if(!__xrtChannelSelectCasesValid(pValidation,iCount)) {
-		xrtFree(pValidation);
-		xrtFree(pSubscription);
-		return NULL;
-	}
-	for(size_t i=0;i<iCount;i++) {
+		const xchannelsubscribecase* pCase=&pCases[i];
 		xrt_channel_select_waiter* pWaiter=&pSubscription->Waiters[i];
+		if(!pCase->Channel || (pCase->Operation!=XCHANNEL_OP_RECV &&
+				pCase->Operation!=XCHANNEL_OP_SEND)) {
+			__xrtErrorSetInvalidArgument();
+			xrtFree(pSubscription);
+			return NULL;
+		}
 		pWaiter->Select=&pSubscription->Select;
-		pWaiter->Channel=pValidation[i].Channel;
-		pWaiter->Value=pValidation[i].Value;
+		pWaiter->Channel=pCase->Channel;
+		pWaiter->Value=pCase->Value;
 		pWaiter->Output=&pSubscription->Received;
 		pWaiter->Index=(uint32)i;
-		pWaiter->Operation=pValidation[i].Operation;
+		pWaiter->Operation=pCase->Operation;
 		pWaiter->Result=XCHANNEL_ERROR;
 	}
-	xrtFree(pValidation);
+	/* 全部接收 case 共用一个私有输出槽，对每条通道只需校验一次。 */
+	for(size_t i=0;i<iCount;i++) {
+		xrt_channel_impl* pImpl=__xrtChannelLockRecv(
+			pSubscription->Waiters[i].Channel,&pSubscription->Received);
+		if(!pImpl) {
+			xrtFree(pSubscription);
+			return NULL;
+		}
+		__xrtChannelUnlock(pImpl);
+	}
 	xrtAtomic32Init(&pSubscription->References,1u);
 	xrtAtomic32Init(&pSubscription->External,1u);
 	xrtAtomic32Init(&pSubscription->Started,0u);
@@ -194229,10 +193965,10 @@ XRT_API bool xrtTlsCompressedCertificateEncode(
 
 #if defined(XRT_FEATURE_BUFFER)
 
-/* 转换为字节数组，交给公开数组入口校验布局。 */
+/* 映射到字节数组，供扩容及数组操作复用。 */
 static bool __xrtBufferAsArray(const xbuffer* pBuffer, xarray* pArray)
 {
-	if ( (pBuffer == NULL) || (pArray == NULL) ) {
+	if ( pBuffer == NULL ) {
 		__xrtErrorSetInvalidArgument();
 		return false;
 	}
@@ -194248,10 +193984,29 @@ static bool __xrtBufferAsArray(const xbuffer* pBuffer, xarray* pArray)
 
 
 
-/* 直接操作存储或调用内部数组函数时，先在这里校验。 */
-static bool __xrtBufferArray(const xbuffer* pBuffer, xarray* pArray)
+/* 字节缓冲的分配起点就是数据起点，容量也就是字节数。 */
+static bool __xrtBufferLayoutValid(bytes pData, size_t iSize, size_t iCapacity)
 {
-	return __xrtBufferAsArray(pBuffer, pArray) && __xrtArrayValid(pArray);
+	if ( iSize > iCapacity ) return false;
+	if ( !iCapacity ) return pData == NULL;
+	return ((uintptr_t)pData & (XRT_ARRAY_ALIGNMENT_DEFAULT - 1u)) == 0 &&
+		__xrtRangeValid(pData, iCapacity);
+}
+
+
+
+/* 直接检查公开布局，避免为已有容量内的操作构造数组。 */
+static bool __xrtBufferValid(const xbuffer* pBuffer)
+{
+	if ( !pBuffer ) {
+		__xrtErrorSetInvalidArgument();
+		return false;
+	}
+	if ( !__xrtBufferLayoutValid(pBuffer->Data, pBuffer->Size, pBuffer->Capacity) ) {
+		__xrtErrorSetInvalidState();
+		return false;
+	}
+	return true;
 }
 
 
@@ -194266,85 +194021,20 @@ static void __xrtBufferSync(xbuffer* pBuffer, const xarray* pArray)
 
 
 
-/* 验证字节视图及其与缓冲分配区的关系，并返回有效区偏移。 */
-static bool __xrtBufferSource(
+/* 只有容量不足时才借用数组的增长策略，失败时不写回。 */
+static bool __xrtBufferGrow(
 	const xbuffer* pBuffer,
-	xbytesview Data,
-	bool* pAlias,
-	size_t* pOffset
+	size_t iNeed,
+	bytes* pData,
+	size_t* pCapacity
 )
 {
-	uintptr_t iBuffer;
-	uintptr_t iSource;
+	xarray tArray;
 
-	*pAlias = false;
-	*pOffset = 0;
-	if ( !__xrtRangeValid(Data.Data, Data.Size) ) {
-		__xrtErrorSetInvalidArgument();
-		return false;
-	}
-	if ( (Data.Size == 0) || (pBuffer->Data == NULL) ) {
-		return true;
-	}
-	if ( !__xrtRangesOverlap(
-		pBuffer->Data,
-		pBuffer->Capacity,
-		Data.Data,
-		Data.Size
-	) ) {
-		return true;
-	}
-
-	iBuffer = (uintptr_t)pBuffer->Data;
-	iSource = (uintptr_t)Data.Data;
-	if (
-		(iSource < iBuffer) ||
-		((iSource - iBuffer) > pBuffer->Size) ||
-		(Data.Size > (pBuffer->Size - (size_t)(iSource - iBuffer)))
-	) {
-		__xrtErrorSetInvalidArgument();
-		return false;
-	}
-
-	*pAlias = true;
-	*pOffset = (size_t)(iSource - iBuffer);
-	return true;
-}
-
-
-
-/* 验证所有权槽没有位于任一被释放或接管的内存中。 */
-static bool __xrtBufferTakeSlotValid(
-	const xbuffer* pBuffer,
-	const bytes* pData,
-	bytes pOwned,
-	size_t iCapacity
-)
-{
-	if (
-		__xrtRangesOverlap(
-			pData,
-			sizeof(*pData),
-			pBuffer->Data,
-			pBuffer->Capacity
-		) ||
-		__xrtRangesOverlap(
-			pData,
-			sizeof(*pData),
-			pOwned,
-			iCapacity
-		) ||
-		__xrtRangesOverlap(
-			pBuffer->Data,
-			pBuffer->Capacity,
-			pOwned,
-			iCapacity
-		)
-	) {
-		__xrtErrorSetInvalidArgument();
-		return false;
-	}
-
+	if ( !__xrtBufferAsArray(pBuffer, &tArray) ||
+		 !__xrtArrayReserveValid(&tArray, iNeed) ) return false;
+	*pData = tArray.Data;
+	*pCapacity = tArray.Capacity;
 	return true;
 }
 
@@ -194407,12 +194097,7 @@ XRT_API void xrtBufferDestroy(xbuffer* pBuffer)
 /* 清空有效内容但保留容量。 */
 XRT_API void xrtBufferClear(xbuffer* pBuffer)
 {
-	xarray tArray;
-
-	if ( !__xrtBufferArray(pBuffer, &tArray) ) {
-		return;
-	}
-	pBuffer->Size = 0;
+	if ( __xrtBufferValid(pBuffer) ) pBuffer->Size = 0;
 }
 
 
@@ -194420,11 +194105,7 @@ XRT_API void xrtBufferClear(xbuffer* pBuffer)
 /* 返回当前有效内容的借用视图。 */
 XRT_API xbytesview xrtBufferView(const xbuffer* pBuffer)
 {
-	xarray tArray;
-
-	if ( !__xrtBufferArray(pBuffer, &tArray) ) {
-		return (xbytesview){ NULL, 0 };
-	}
+	if ( !__xrtBufferValid(pBuffer) ) return (xbytesview){ NULL, 0 };
 	return (xbytesview){ pBuffer->Data, pBuffer->Size };
 }
 
@@ -194433,14 +194114,9 @@ XRT_API xbytesview xrtBufferView(const xbuffer* pBuffer)
 /* 保证缓冲至少具有指定容量，实际容量可以按几何策略增长。 */
 XRT_API bool xrtBufferReserve(xbuffer* pBuffer, size_t iCapacity)
 {
-	xarray tArray;
-
-	if ( !__xrtBufferArray(pBuffer, &tArray) ||
-		 !__xrtArrayReserveValid(&tArray, iCapacity) ) {
-		return false;
-	}
-	__xrtBufferSync(pBuffer, &tArray);
-	return true;
+	return __xrtBufferValid(pBuffer) &&
+		(iCapacity <= pBuffer->Capacity ||
+		 __xrtBufferGrow(pBuffer, iCapacity, &pBuffer->Data, &pBuffer->Capacity));
 }
 
 
@@ -194448,13 +194124,11 @@ XRT_API bool xrtBufferReserve(xbuffer* pBuffer, size_t iCapacity)
 /* 调整有效长度，扩展区域全部填零，缩小时保留容量。 */
 XRT_API bool xrtBufferResize(xbuffer* pBuffer, size_t iSize)
 {
-	xarray tArray;
-
-	if ( !__xrtBufferAsArray(pBuffer, &tArray) ||
-		 !xrtArrayResize(&tArray, iSize) ) {
-		return false;
+	if ( !xrtBufferReserve(pBuffer, iSize) ) return false;
+	if ( iSize > pBuffer->Size ) {
+		memset(pBuffer->Data + pBuffer->Size, 0, iSize - pBuffer->Size);
 	}
-	__xrtBufferSync(pBuffer, &tArray);
+	pBuffer->Size = iSize;
 	return true;
 }
 
@@ -194478,17 +194152,20 @@ XRT_API bool xrtBufferTrim(xbuffer* pBuffer)
 /* 在末尾增加未初始化字节并返回首地址。 */
 XRT_API bytes xrtBufferAdd(xbuffer* pBuffer, size_t iSize)
 {
-	xarray tArray;
 	bytes pData;
 
-	if ( !__xrtBufferArray(pBuffer, &tArray) ) {
-		return NULL;
+	if ( !__xrtBufferValid(pBuffer) ) return NULL;
+	if ( iSize == 0 || iSize > pBuffer->Capacity - pBuffer->Size ) {
+		xarray tArray;
+
+		if ( !__xrtBufferAsArray(pBuffer, &tArray) ) return NULL;
+		pData = (bytes)__xrtArrayAddValid(&tArray, iSize);
+		if ( !pData ) return NULL;
+		__xrtBufferSync(pBuffer, &tArray);
+		return pData;
 	}
-	pData = (bytes)__xrtArrayAddValid(&tArray, iSize);
-	if ( pData == NULL ) {
-		return NULL;
-	}
-	__xrtBufferSync(pBuffer, &tArray);
+	pData = pBuffer->Data + pBuffer->Size;
+	pBuffer->Size += iSize;
 	return pData;
 }
 
@@ -194517,29 +194194,58 @@ XRT_API bytes xrtBufferInsertSpace(
 
 
 
+/* 赋值、追加和随机写入共享来源校验与扩容。 */
+static bool __xrtBufferWriteBytes(xbuffer* pBuffer, size_t iOffset, cbytes pSource, size_t iSize)
+{
+	bytes pTarget;
+	size_t iEnd, iCapacity;
+	uintptr_t iSource, iBase;
+	bool bAlias;
+
+	if ( !__xrtBufferValid(pBuffer) ) return false;
+	if ( !iSize ) return true;
+	if ( !__xrtRangeValid(pSource, iSize) ) {
+		__xrtErrorSetInvalidArgument();
+		return false;
+	}
+	pTarget = pBuffer->Data;
+	iCapacity = pBuffer->Capacity;
+	iSource = (uintptr_t)pSource;
+	iBase = (uintptr_t)pTarget;
+	/* 两个区间的末地址均已校验，可直接比较半开区间。 */
+	bAlias = iCapacity && iSource < iBase + iCapacity && iSource + iSize > iBase;
+	if ( bAlias && (iSource < iBase || iSource + iSize > iBase + pBuffer->Size) ) {
+		__xrtErrorSetInvalidArgument();
+		return false;
+	}
+	if ( iSize > SIZE_MAX - iOffset ) {
+		__xrtErrorSetSizeOverflow();
+		return false;
+	}
+
+	/* 来源也可能引用缓冲结构的字段，复制完成后再发布新布局。 */
+	iEnd = iOffset + iSize;
+	if ( iEnd > iCapacity ) {
+		if ( !__xrtBufferGrow(pBuffer, iEnd, &pTarget, &iCapacity) ) return false;
+		if ( bAlias ) pSource = pTarget + (iSource - iBase);
+	}
+	if ( iOffset > pBuffer->Size ) {
+		memset(pTarget + pBuffer->Size, 0, iOffset - pBuffer->Size);
+	}
+	memmove(pTarget + iOffset, pSource, iSize);
+	pBuffer->Data = pTarget;
+	pBuffer->Capacity = iCapacity;
+	if ( iEnd > pBuffer->Size ) pBuffer->Size = iEnd;
+	return true;
+}
+
+
+
 /* 用字节视图替换全部有效内容，失败时保留原缓冲。 */
 XRT_API bool xrtBufferAssign(xbuffer* pBuffer, xbytesview Data)
 {
-	xarray tArray;
-	bool bAlias;
-	size_t iOffset;
-	cbytes pSource;
-
-	if ( !__xrtBufferArray(pBuffer, &tArray) ||
-		 !__xrtBufferSource(pBuffer, Data, &bAlias, &iOffset) ) {
-		return false;
-	}
-	if ( Data.Size == 0 ) {
-		pBuffer->Size = 0;
-		return true;
-	}
-	if ( !__xrtArrayReserveValid(&tArray, Data.Size) ) {
-		return false;
-	}
-	pSource = bAlias ? tArray.Data + iOffset : Data.Data;
-	memmove(tArray.Data, pSource, Data.Size);
-	tArray.Count = Data.Size;
-	__xrtBufferSync(pBuffer, &tArray);
+	if ( !__xrtBufferWriteBytes(pBuffer, 0, Data.Data, Data.Size) ) return false;
+	pBuffer->Size = Data.Size;
 	return true;
 }
 
@@ -194548,7 +194254,7 @@ XRT_API bool xrtBufferAssign(xbuffer* pBuffer, xbytesview Data)
 /* 复制追加字节视图，允许来源是缓冲自身的有效子视图。 */
 XRT_API bool xrtBufferAppend(xbuffer* pBuffer, xbytesview Data)
 {
-	return xrtBufferWrite(pBuffer, pBuffer ? pBuffer->Size : 0, Data);
+	return __xrtBufferWriteBytes(pBuffer, pBuffer ? pBuffer->Size : 0, Data.Data, Data.Size);
 }
 
 
@@ -194591,34 +194297,7 @@ XRT_API bool xrtBufferWrite(
 	xbytesview Data
 )
 {
-	xarray tArray;
-	bool bAlias;
-	size_t iSourceOffset;
-	size_t iEnd;
-	cbytes pSource;
-
-	if ( !__xrtBufferArray(pBuffer, &tArray) ||
-		 !__xrtBufferSource(pBuffer, Data, &bAlias, &iSourceOffset) ) {
-		return false;
-	}
-	if ( Data.Size == 0 ) {
-		return true;
-	}
-	if ( Data.Size > (SIZE_MAX - iOffset) ) {
-		__xrtErrorSetSizeOverflow();
-		return false;
-	}
-	iEnd = iOffset + Data.Size;
-	if ( iEnd > tArray.Count ) {
-		if ( !__xrtArrayReserveValid(&tArray, iEnd) ) return false;
-		/* 被写入的部分无需先清零，只填充旧末尾与写入起点之间的空洞。 */
-		if ( iOffset > tArray.Count ) memset(tArray.Data + tArray.Count, 0, iOffset - tArray.Count);
-		tArray.Count = iEnd;
-	}
-	pSource = bAlias ? tArray.Data + iSourceOffset : Data.Data;
-	memmove(tArray.Data + iOffset, pSource, Data.Size);
-	__xrtBufferSync(pBuffer, &tArray);
-	return true;
+	return __xrtBufferWriteBytes(pBuffer, iOffset, Data.Data, Data.Size);
 }
 
 
@@ -194650,11 +194329,10 @@ XRT_API bool xrtBufferSetTake(
 	size_t iCapacity
 )
 {
-	xarray tArray;
 	bytes pOwned;
 	bytes pOld;
 
-	if ( !__xrtBufferArray(pBuffer, &tArray) ) {
+	if ( !__xrtBufferValid(pBuffer) ) {
 		return false;
 	}
 	if ( pData == NULL ) {
@@ -194663,16 +194341,13 @@ XRT_API bool xrtBufferSetTake(
 	}
 	pOwned = *pData;
 	if (
-		(iSize > iCapacity) ||
-		((iCapacity == 0) && (pOwned != NULL)) ||
-		((iCapacity != 0) && (pOwned == NULL)) ||
-		((pOwned != NULL) &&
-		 (((uintptr_t)pOwned & (XRT_ARRAY_ALIGNMENT_DEFAULT - 1u)) != 0))
+		!__xrtBufferLayoutValid(pOwned, iSize, iCapacity) ||
+		__xrtRangesOverlap(pBuffer, sizeof(*pBuffer), pOwned, iCapacity) ||
+		__xrtRangesOverlap(pData, sizeof(*pData), pBuffer->Data, pBuffer->Capacity) ||
+		__xrtRangesOverlap(pData, sizeof(*pData), pOwned, iCapacity) ||
+		__xrtRangesOverlap(pBuffer->Data, pBuffer->Capacity, pOwned, iCapacity)
 	) {
 		__xrtErrorSetInvalidArgument();
-		return false;
-	}
-	if ( !__xrtBufferTakeSlotValid(pBuffer, pData, pOwned, iCapacity) ) {
 		return false;
 	}
 
@@ -194694,10 +194369,9 @@ XRT_API bytes xrtBufferTake(
 	size_t* pCapacity
 )
 {
-	xarray tArray;
 	bytes pData;
 
-	if ( !__xrtBufferArray(pBuffer, &tArray) ) {
+	if ( !__xrtBufferValid(pBuffer) ) {
 		return NULL;
 	}
 	if (
@@ -251628,16 +251302,8 @@ typedef struct xrt_task_group_pool_start {
 	const xtaskargs* Args;
 	double Deadline;
 	xcancel* Cancel;
-	bool Wait;
+	xcancel* GroupCancel;
 } xrt_task_group_pool_start;
-
-
-
-/* 把组取消转发到一次性的组合容量等待令牌。 */
-static void __xrtTaskGroupPoolCancel(ptr pData)
-{
-	(void)xrtCancelRequest((xcancel*)pData);
-}
 
 
 
@@ -251647,7 +251313,7 @@ static xfuture* __xrtTaskGroupPoolStart(ptr pData)
 	xrt_task_group_pool_start* pStart =
 		(xrt_task_group_pool_start*)pData;
 
-	if ( !pStart->Wait ) {
+	if ( !pStart->GroupCancel ) {
 		return xrtTaskSubmit(
 			pStart->Pool,
 			pStart->Proc,
@@ -251655,44 +251321,20 @@ static xfuture* __xrtTaskGroupPoolStart(ptr pData)
 			pStart->Args
 		);
 	}
-	return __xrtTaskSubmitUntilCancel(
+	return __xrtTaskPoolSubmitWait(
 		pStart->Pool,
 		pStart->Proc,
 		pStart->Data,
 		pStart->Args,
 		pStart->Deadline,
-		pStart->Cancel
+		pStart->Cancel,
+		pStart->GroupCancel
 	);
 }
 
 
 
-/* 保存失败错误，再释放组合取消对象，避免清理覆盖原始原因。 */
-static xfuture* __xrtTaskGroupPoolFinish(
-	xfuture* pFuture,
-	xcancelwatch* pWatch,
-	xcancel* pCombined,
-	xcancel* pGroupCancel
-)
-{
-	xerror* pError = pFuture == NULL ? xrtTakeError() : NULL;
-
-	xrtCancelUnwatch(pWatch);
-	xrtCancelDestroy(pCombined);
-	xrtCancelDestroy(pGroupCancel);
-	if ( pFuture == NULL ) {
-		if ( pError != NULL ) {
-			__xrtErrorRestoreOwned(pError);
-		} else {
-			__xrtErrorSetInternal();
-		}
-	}
-	return pFuture;
-}
-
-
-
-/* 统一实现立即提交和带组合取消的容量等待提交。 */
+/* 组令牌只在容量等待期间借给任务池。 */
 static xfuture* __xrtTaskGroupPoolSubmit(
 	xtaskgroup* pGroup,
 	xtaskpool* pPool,
@@ -251704,61 +251346,23 @@ static xfuture* __xrtTaskGroupPoolSubmit(
 	xcancel* pCancel
 )
 {
-	xrt_task_group_pool_start tStart;
-	xcancel* pGroupCancel = NULL;
-	xcancel* pCombined = NULL;
-	xcancelwatch* pWatch = NULL;
-	xfuture* pFuture;
+	xrt_task_group_pool_start tStart = { pPool, pProc, pData, pArgs, iDeadline, pCancel, NULL };
 
-	if ( (pGroup == NULL) || (pPool == NULL) || (pProc == NULL) ) {
+	if ( !pGroup || !pPool || !pProc ) {
 		__xrtErrorSetInvalidArgument();
 		return NULL;
 	}
-	memset(&tStart, 0, sizeof(tStart));
-	tStart.Pool = pPool;
-	tStart.Proc = pProc;
-	tStart.Data = pData;
-	tStart.Args = pArgs;
-	tStart.Deadline = iDeadline;
-	tStart.Wait = bWait;
-	if ( !bWait ) {
-		return xrtTaskGroupStart(
-			pGroup,
-			__xrtTaskGroupPoolStart,
-			&tStart
-		);
+	if ( bWait ) {
+		tStart.GroupCancel = xrtTaskGroupCancelToken(pGroup);
+		if ( !tStart.GroupCancel ) return NULL;
 	}
-
-	/* 子令牌继承调用方取消，监听再把组取消并入同一个等待源。 */
-	pGroupCancel = xrtTaskGroupCancelToken(pGroup);
-	if ( pGroupCancel == NULL ) {
-		return NULL;
+	xfuture* pFuture = xrtTaskGroupStart(pGroup, __xrtTaskGroupPoolStart, &tStart);
+	if ( tStart.GroupCancel ) {
+		xerror* pError = pFuture ? NULL : xrtTakeError();
+		xrtCancelDestroy(tStart.GroupCancel);
+		if ( pError ) __xrtErrorRestoreOwned(pError);
 	}
-	pCombined = xrtCancelChild(pCancel);
-	if ( pCombined == NULL ) {
-		xrtCancelDestroy(pGroupCancel);
-		return NULL;
-	}
-	pWatch = xrtCancelWatch(
-		pGroupCancel,
-		__xrtTaskGroupPoolCancel,
-		pCombined
-	);
-	if ( pWatch == NULL ) {
-		return __xrtTaskGroupPoolFinish(NULL, NULL, pCombined, pGroupCancel);
-	}
-	tStart.Cancel = pCombined;
-	pFuture = xrtTaskGroupStart(
-		pGroup,
-		__xrtTaskGroupPoolStart,
-		&tStart
-	);
-	return __xrtTaskGroupPoolFinish(
-		pFuture,
-		pWatch,
-		pCombined,
-		pGroupCancel
-	);
+	return pFuture;
 }
 
 
@@ -300706,6 +300310,9 @@ typedef enum __xrt_copy_mode {
 
 
 /* 设置带稳定域、代码和操作名的 IO 错误。 */
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+__attribute__((cold))
+#endif
 void __xrtIoError(
 	xerrkind Kind,
 	xioerror Code,
@@ -300713,24 +300320,23 @@ void __xrtIoError(
 	cstr sMessage
 )
 {
-	xerrordesc Desc;
-	xerror* pError;
+	xerrordescview Desc = {
+		Kind, (int32)Code, 0, XRT_STR_LITERAL("xrt.io"),
+		{ sOperation, sOperation ? strlen(sOperation) : 0u },
+		{ sMessage, sMessage ? strlen(sMessage) : 0u },
+		{ NULL, 0u }, NULL
+	};
+	xerror* pError = xrtErrorBuildView(&Desc);
 
-	memset(&Desc, 0, sizeof(Desc));
-	Desc.Kind = Kind;
-	Desc.Code = (int32)Code;
-	Desc.Domain = "xrt.io";
-	Desc.Operation = sOperation;
-	Desc.Message = sMessage;
-	pError = xrtErrorBuild(&Desc);
-	if ( pError != NULL ) {
-		__xrtErrorSetOwned(pError);
-	}
+	if ( pError ) __xrtErrorSetOwned(pError);
 }
 
 
 
 /* 回调没有提供错误时补充 IO 层上下文。 */
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+__attribute__((cold))
+#endif
 static void __xrtIoFallback(
 	xerror* pPrevious,
 	xioerror Code,
@@ -300782,48 +300388,31 @@ bool __xrtIoMove(
 
 
 
-/* 验证可选 size_t 输出槽不会覆盖对象或数据范围。 */
-static bool __xrtIoSizeOutput(
-	const void* pObject,
-	size_t iObjectSize,
-	const void* pData,
-	size_t iDataSize,
-	size_t* pValue
-)
-{
-	if ( pValue == NULL ) {
-		return true;
-	}
-	if ( !__xrtRangeValid(pValue, sizeof(*pValue)) ||
-		 __xrtRangesOverlap(pValue, sizeof(*pValue), pObject, iObjectSize) ||
-		 __xrtRangesOverlap(pValue, sizeof(*pValue), pData, iDataSize) ) {
-		__xrtErrorSetInvalidArgument();
-		return false;
-	}
-	return true;
-}
-
-
-
-/* 验证可选 uint64 输出槽不会覆盖一个或两个对象。 */
-static bool __xrtIoUint64Output(
+/* 一次校验 IO 对象、数据或第二个对象，以及可选计数槽。
+   短读写只会缩小请求范围，循环内无需重复校验。 */
+static bool __xrtIoRangesValid(
 	const void* pFirst,
 	size_t iFirstSize,
 	const void* pSecond,
 	size_t iSecondSize,
-	uint64* pValue
+	const void* pOutput,
+	size_t iOutputSize
 )
 {
-	if ( pValue == NULL ) {
-		return true;
-	}
-	if ( !__xrtRangeValid(pValue, sizeof(*pValue)) ||
-		 __xrtRangesOverlap(pValue, sizeof(*pValue), pFirst, iFirstSize) ||
-		 __xrtRangesOverlap(pValue, sizeof(*pValue), pSecond, iSecondSize) ) {
-		__xrtErrorSetInvalidArgument();
-		return false;
-	}
-	return true;
+	uintptr_t iFirst = (uintptr_t)pFirst;
+	uintptr_t iSecond = (uintptr_t)pSecond;
+	uintptr_t iStart;
+	uintptr_t iEnd;
+
+	/* 先验证三个半开区间的末地址，再排除输出槽重叠。 */
+	if ( !pFirst || iFirstSize > UINTPTR_MAX - iFirst ||
+		 iSecondSize > UINTPTR_MAX - iSecond || (!pSecond && iSecondSize) ) return false;
+	if ( !pOutput ) return true;
+	iStart = (uintptr_t)pOutput;
+	if ( iOutputSize > UINTPTR_MAX - iStart ) return false;
+	iEnd = iStart + iOutputSize;
+	return (iEnd <= iFirst || iStart >= iFirst + iFirstSize) &&
+		(!iSecondSize || iEnd <= iSecond || iStart >= iSecond + iSecondSize);
 }
 
 
@@ -301190,8 +300779,8 @@ XRT_API xwriter* xrtWriterDiscard(void)
 
 
 
-/* 执行一次经过契约验证的同步读取。 */
-XRT_API bool xrtReaderRead(
+/* 对已校验的非空请求执行一次读取，调用方已将计数清零。 */
+static bool __xrtReaderRead(
 	xreader* pReader,
 	ptr pBuffer,
 	size_t iRequest,
@@ -301201,25 +300790,6 @@ XRT_API bool xrtReaderRead(
 	size_t iDone = 0;
 	xerror* pPrevious;
 
-	if ( (pReader == NULL) ||
-		 !__xrtRangeValid(pReader, sizeof(*pReader)) ||
-		 !__xrtRangeValid(pBuffer, iRequest) ||
-		 !__xrtIoSizeOutput(
-			pReader,
-			sizeof(*pReader),
-			pBuffer,
-			iRequest,
-			pRead
-		) ) {
-		__xrtErrorSetInvalidArgument();
-		return false;
-	}
-	if ( pRead != NULL ) {
-		*pRead = 0u;
-	}
-	if ( iRequest == 0u ) {
-		return true;
-	}
 	if ( pReader->AtEnd ) {
 		return true;
 	}
@@ -301260,6 +300830,27 @@ XRT_API bool xrtReaderRead(
 
 
 
+/* 执行一次经过契约验证的同步读取。 */
+XRT_API bool xrtReaderRead(
+	xreader* pReader,
+	ptr pBuffer,
+	size_t iRequest,
+	size_t* pRead
+)
+{
+	if ( !__xrtIoRangesValid(pReader, sizeof(*pReader), pBuffer, iRequest,
+		pRead, sizeof(*pRead)) ) {
+		__xrtErrorSetInvalidArgument();
+		return false;
+	}
+	if ( pRead != NULL ) {
+		*pRead = 0u;
+	}
+	return iRequest == 0u || __xrtReaderRead(pReader, pBuffer, iRequest, pRead);
+}
+
+
+
 /* 持续读取直到填满输出或报告提前 EOF。 */
 XRT_API bool xrtReaderReadFull(
 	xreader* pReader,
@@ -301270,31 +300861,21 @@ XRT_API bool xrtReaderReadFull(
 {
 	size_t iTotal = 0;
 
-	if ( (pReader == NULL) ||
-		 !__xrtRangeValid(pBuffer, iRequest) ||
-		 !__xrtIoSizeOutput(
-			pReader,
-			sizeof(*pReader),
-			pBuffer,
-			iRequest,
-			pRead
-		) ) {
+	if ( !__xrtIoRangesValid(pReader, sizeof(*pReader), pBuffer, iRequest,
+		pRead, sizeof(*pRead)) ) {
 		__xrtErrorSetInvalidArgument();
 		return false;
 	}
 	while ( iTotal < iRequest ) {
 		size_t iDone = 0;
 
-		if ( !xrtReaderRead(
+		if ( !__xrtReaderRead(
 			pReader,
 			(bytes)pBuffer + iTotal,
 			iRequest - iTotal,
 			&iDone
 		) ) {
-			if ( pRead != NULL ) {
-				*pRead = iTotal;
-			}
-			return false;
+			break;
 		}
 		if ( iDone == 0u ) {
 			if ( pRead != NULL ) {
@@ -301313,7 +300894,7 @@ XRT_API bool xrtReaderReadFull(
 	if ( pRead != NULL ) {
 		*pRead = iTotal;
 	}
-	return true;
+	return iTotal == iRequest;
 }
 
 
@@ -301331,16 +300912,8 @@ static bool __xrtReaderCopyRun(
 	uint64 iTotal = 0;
 	bool bResult = false;
 
-	if ( (pReader == NULL) || (pWriter == NULL) ||
-		 !__xrtRangeValid(pReader, sizeof(*pReader)) ||
-		 !__xrtRangeValid(pWriter, sizeof(*pWriter)) ||
-		 !__xrtIoUint64Output(
-			pReader,
-			sizeof(*pReader),
-			pWriter,
-			sizeof(*pWriter),
-			pCopied
-		) ) {
+	if ( !__xrtIoRangesValid(pReader, sizeof(*pReader), pWriter, sizeof(*pWriter),
+		pCopied, sizeof(*pCopied)) ) {
 		__xrtErrorSetInvalidArgument();
 		return false;
 	}
@@ -301514,16 +301087,9 @@ XRT_API bool xrtReaderSeek(
 	xerror* pPrevious;
 
 	if ( (pReader == NULL) ||
-		 ((Origin != XSEEK_START) &&
-		  (Origin != XSEEK_CURRENT) &&
-		  (Origin != XSEEK_END)) ||
-		 !__xrtIoUint64Output(
-			pReader,
-			sizeof(*pReader),
-			NULL,
-			0u,
-			pPosition
-		) ) {
+		 ((Origin != XSEEK_START) && (Origin != XSEEK_CURRENT) && (Origin != XSEEK_END)) ||
+		 (pPosition && !__xrtIoRangesValid(pReader, sizeof(*pReader), NULL, 0,
+			pPosition, sizeof(*pPosition))) ) {
 		__xrtErrorSetInvalidArgument();
 		return false;
 	}
@@ -301575,14 +301141,8 @@ XRT_API bool xrtReaderTell(xreader* pReader, uint64* pPosition)
 	uint64 iResult;
 	xerror* pPrevious;
 
-	if ( (pReader == NULL) || (pPosition == NULL) ||
-		 !__xrtIoUint64Output(
-			pReader,
-			sizeof(*pReader),
-			NULL,
-			0u,
-			pPosition
-		) ) {
+	if ( (pPosition == NULL) ||
+		 !__xrtIoRangesValid(pReader, sizeof(*pReader), NULL, 0, pPosition, sizeof(*pPosition)) ) {
 		__xrtErrorSetInvalidArgument();
 		return false;
 	}
@@ -301625,14 +301185,8 @@ XRT_API bool xrtReaderSize(xreader* pReader, uint64* pSize)
 	uint64 iResult;
 	xerror* pPrevious;
 
-	if ( (pReader == NULL) || (pSize == NULL) ||
-		 !__xrtIoUint64Output(
-			pReader,
-			sizeof(*pReader),
-			NULL,
-			0u,
-			pSize
-		) ) {
+	if ( (pSize == NULL) ||
+		 !__xrtIoRangesValid(pReader, sizeof(*pReader), NULL, 0, pSize, sizeof(*pSize)) ) {
 		__xrtErrorSetInvalidArgument();
 		return false;
 	}
@@ -301714,8 +301268,8 @@ XRT_API bool xrtReaderDestroy(xreader* pReader)
 
 
 
-/* 执行一次经过契约验证的同步写入。 */
-XRT_API bool xrtWriterWrite(
+/* 对已校验的非空请求执行一次写入，调用方已将计数清零。 */
+static bool __xrtWriterWrite(
 	xwriter* pWriter,
 	const void* pBuffer,
 	size_t iRequest,
@@ -301725,25 +301279,6 @@ XRT_API bool xrtWriterWrite(
 	size_t iDone = 0;
 	xerror* pPrevious;
 
-	if ( (pWriter == NULL) ||
-		 !__xrtRangeValid(pWriter, sizeof(*pWriter)) ||
-		 !__xrtRangeValid(pBuffer, iRequest) ||
-		 !__xrtIoSizeOutput(
-			pWriter,
-			sizeof(*pWriter),
-			pBuffer,
-			iRequest,
-			pWritten
-		) ) {
-		__xrtErrorSetInvalidArgument();
-		return false;
-	}
-	if ( pWritten != NULL ) {
-		*pWritten = 0u;
-	}
-	if ( iRequest == 0u ) {
-		return true;
-	}
 	pPrevious = __xrtErrorCallbackBegin();
 	if ( !pWriter->Ops.Write(
 		pWriter->Context,
@@ -301786,6 +301321,27 @@ XRT_API bool xrtWriterWrite(
 
 
 
+/* 执行一次经过契约验证的同步写入。 */
+XRT_API bool xrtWriterWrite(
+	xwriter* pWriter,
+	const void* pBuffer,
+	size_t iRequest,
+	size_t* pWritten
+)
+{
+	if ( !__xrtIoRangesValid(pWriter, sizeof(*pWriter), pBuffer, iRequest,
+		pWritten, sizeof(*pWritten)) ) {
+		__xrtErrorSetInvalidArgument();
+		return false;
+	}
+	if ( pWritten != NULL ) {
+		*pWritten = 0u;
+	}
+	return iRequest == 0u || __xrtWriterWrite(pWriter, pBuffer, iRequest, pWritten);
+}
+
+
+
 /* 持续写入直到消费全部输入。 */
 XRT_API bool xrtWriterWriteFull(
 	xwriter* pWriter,
@@ -301796,38 +301352,28 @@ XRT_API bool xrtWriterWriteFull(
 {
 	size_t iTotal = 0;
 
-	if ( (pWriter == NULL) ||
-		 !__xrtRangeValid(pBuffer, iRequest) ||
-		 !__xrtIoSizeOutput(
-			pWriter,
-			sizeof(*pWriter),
-			pBuffer,
-			iRequest,
-			pWritten
-		) ) {
+	if ( !__xrtIoRangesValid(pWriter, sizeof(*pWriter), pBuffer, iRequest,
+		pWritten, sizeof(*pWritten)) ) {
 		__xrtErrorSetInvalidArgument();
 		return false;
 	}
 	while ( iTotal < iRequest ) {
 		size_t iDone = 0;
 
-		if ( !xrtWriterWrite(
+		if ( !__xrtWriterWrite(
 			pWriter,
 			(cbytes)pBuffer + iTotal,
 			iRequest - iTotal,
 			&iDone
 		) ) {
-			if ( pWritten != NULL ) {
-				*pWritten = iTotal;
-			}
-			return false;
+			break;
 		}
 		iTotal += iDone;
 	}
 	if ( pWritten != NULL ) {
 		*pWritten = iTotal;
 	}
-	return true;
+	return iTotal == iRequest;
 }
 
 
@@ -301844,16 +301390,9 @@ XRT_API bool xrtWriterSeek(
 	xerror* pPrevious;
 
 	if ( (pWriter == NULL) ||
-		 ((Origin != XSEEK_START) &&
-		  (Origin != XSEEK_CURRENT) &&
-		  (Origin != XSEEK_END)) ||
-		 !__xrtIoUint64Output(
-			pWriter,
-			sizeof(*pWriter),
-			NULL,
-			0u,
-			pPosition
-		) ) {
+		 ((Origin != XSEEK_START) && (Origin != XSEEK_CURRENT) && (Origin != XSEEK_END)) ||
+		 (pPosition && !__xrtIoRangesValid(pWriter, sizeof(*pWriter), NULL, 0,
+			pPosition, sizeof(*pPosition))) ) {
 		__xrtErrorSetInvalidArgument();
 		return false;
 	}
@@ -301896,14 +301435,8 @@ XRT_API bool xrtWriterTell(xwriter* pWriter, uint64* pPosition)
 	uint64 iResult;
 	xerror* pPrevious;
 
-	if ( (pWriter == NULL) || (pPosition == NULL) ||
-		 !__xrtIoUint64Output(
-			pWriter,
-			sizeof(*pWriter),
-			NULL,
-			0u,
-			pPosition
-		) ) {
+	if ( (pPosition == NULL) ||
+		 !__xrtIoRangesValid(pWriter, sizeof(*pWriter), NULL, 0, pPosition, sizeof(*pPosition)) ) {
 		__xrtErrorSetInvalidArgument();
 		return false;
 	}
@@ -301939,14 +301472,8 @@ XRT_API bool xrtWriterSize(xwriter* pWriter, uint64* pSize)
 	uint64 iResult;
 	xerror* pPrevious;
 
-	if ( (pWriter == NULL) || (pSize == NULL) ||
-		 !__xrtIoUint64Output(
-			pWriter,
-			sizeof(*pWriter),
-			NULL,
-			0u,
-			pSize
-		) ) {
+	if ( (pSize == NULL) ||
+		 !__xrtIoRangesValid(pWriter, sizeof(*pWriter), NULL, 0, pSize, sizeof(*pSize)) ) {
 		__xrtErrorSetInvalidArgument();
 		return false;
 	}
@@ -302069,7 +301596,6 @@ XRT_API bool xrtWriterDestroy(xwriter* pWriter)
 typedef struct __xrt_buffer_reader {
 	const xbuffer* Buffer;
 	size_t Position;
-	bool Own;
 } __xrt_buffer_reader;
 
 
@@ -302193,52 +301719,31 @@ static bool __xrtBufferReaderSize(ptr pContext, uint64* pSize)
 
 
 
-/* 释放接管的 Buffer，借用模式没有资源动作。 */
+/* 关闭时释放接管的 Buffer。 */
 static bool __xrtBufferReaderClose(ptr pContext)
 {
 	__xrt_buffer_reader* pReader = (__xrt_buffer_reader*)pContext;
 
-	if ( pReader->Own ) {
-		xrtBufferDestroy((xbuffer*)pReader->Buffer);
-		pReader->Buffer = NULL;
-	}
+	xrtBufferDestroy((xbuffer*)pReader->Buffer);
 	return true;
 }
 
 
 
-/* 创建借用或接管 Buffer 的共享 Reader 实现。 */
-static xreader* __xrtReaderBufferCreate(
-	const xbuffer* pBuffer,
-	bool bOwn
-)
+/* 仅接管模式设置关闭回调，缓冲本身已由调用方校验。 */
+static xreader* __xrtReaderBufferCreate(const xbuffer* pBuffer, xcloseproc Close)
 {
-	xreaderops Ops;
-	xreader* pResult;
-	__xrt_buffer_reader* pReader;
-	ptr pContext;
+	const xreaderops Ops = {
+		__xrtBufferRead, __xrtBufferReaderSeek, __xrtBufferReaderTell,
+		__xrtBufferReaderSize, Close
+	};
+	xreader* pReader;
 
-	if ( !__xrtIoBufferValid(pBuffer) ) {
-		return NULL;
+	pReader = __xrtReaderCreateInline(&Ops, sizeof(__xrt_buffer_reader), NULL);
+	if ( pReader ) {
+		((__xrt_buffer_reader*)pReader->Context)->Buffer = pBuffer;
 	}
-	memset(&Ops, 0, sizeof(Ops));
-	Ops.Read = __xrtBufferRead;
-	Ops.Seek = __xrtBufferReaderSeek;
-	Ops.Tell = __xrtBufferReaderTell;
-	Ops.Size = __xrtBufferReaderSize;
-	Ops.Close = __xrtBufferReaderClose;
-	pResult = __xrtReaderCreateInline(
-		&Ops,
-		sizeof(__xrt_buffer_reader),
-		&pContext
-	);
-	if ( pResult == NULL ) {
-		return NULL;
-	}
-	pReader = (__xrt_buffer_reader*)pContext;
-	pReader->Buffer = pBuffer;
-	pReader->Own = bOwn;
-	return pResult;
+	return pReader;
 }
 
 
@@ -302246,7 +301751,8 @@ static xreader* __xrtReaderBufferCreate(
 /* 创建借用 Buffer 的 Reader。 */
 XRT_API xreader* xrtReaderFromBuffer(const xbuffer* pBuffer)
 {
-	return __xrtReaderBufferCreate(pBuffer, false);
+	if ( !__xrtIoBufferValid(pBuffer) ) return NULL;
+	return __xrtReaderBufferCreate(pBuffer, NULL);
 }
 
 
@@ -302257,29 +301763,18 @@ XRT_API xreader* xrtReaderTakeBuffer(xbuffer** ppBuffer)
 	xbuffer* pBuffer;
 	xreader* pReader;
 
-	if ( (ppBuffer == NULL) ||
-		 !__xrtRangeValid(ppBuffer, sizeof(*ppBuffer)) ) {
+	if ( !__xrtRangeValid(ppBuffer, sizeof(*ppBuffer)) ) {
 		__xrtErrorSetInvalidArgument();
 		return NULL;
 	}
 	pBuffer = *ppBuffer;
-	if ( !__xrtIoBufferValid(pBuffer) ||
-		 __xrtRangesOverlap(
-			ppBuffer,
-			sizeof(*ppBuffer),
-			pBuffer,
-			sizeof(*pBuffer)
-		) ||
-		 __xrtRangesOverlap(
-			ppBuffer,
-			sizeof(*ppBuffer),
-			pBuffer->Data,
-			pBuffer->Capacity
-		) ) {
+	if ( !__xrtIoBufferValid(pBuffer) ) return NULL;
+	if ( __xrtRangesOverlap(ppBuffer, sizeof(*ppBuffer), pBuffer, sizeof(*pBuffer)) ||
+		 __xrtRangesOverlap(ppBuffer, sizeof(*ppBuffer), pBuffer->Data, pBuffer->Capacity) ) {
 		__xrtErrorSetInvalidArgument();
 		return NULL;
 	}
-	pReader = __xrtReaderBufferCreate(pBuffer, true);
+	pReader = __xrtReaderBufferCreate(pBuffer, __xrtBufferReaderClose);
 	if ( pReader != NULL ) {
 		*ppBuffer = NULL;
 	}
