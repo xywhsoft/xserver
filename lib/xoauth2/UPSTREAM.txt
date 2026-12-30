@@ -1,5 +1,5 @@
 Source: xrt extlibs/xoauth2
-Snapshot: 3537e1dbddfee88e7ca5dd8a29e5f263f6464001
+Snapshot: f2041dbcd4ecf23546ebdde85ec82acd2842c3fc
 Upstream source bytes and SHA256 are recorded in ../xrt_sources.lock.json.
 Native sources, public headers and module configuration are vendored.
 Native module sources compile separately; single-header implementations are not used.
