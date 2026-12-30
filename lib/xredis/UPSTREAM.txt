@@ -1,5 +1,5 @@
 Source: xrt extlibs/xredis
-Snapshot: ce05854a898b632fea31cf5c3a79fc15ad6f2543
+Snapshot: 6c39a9ab95189217a93b12bd11396e7047dbb330
 Upstream source bytes and SHA256 are recorded in ../xrt_sources.lock.json.
 Native sources, public headers and module configuration are vendored.
 Native module sources compile separately; single-header implementations are not used.
