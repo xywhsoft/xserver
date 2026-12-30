@@ -35,6 +35,49 @@ bool xllm__sse_open_draft(const xllm_call *call)
 /* A nested code can veto a generic temporary type. Preserve both fields,
  * including numeric provider codes. Only the Responses error event permits
  * an untagged interruption. A regular JSON error never comes through here. */
+static bool xllm__sse_nonbusiness_tag(xstrview type)
+{
+    static const char *const veto[] = {
+        "auth","permission","denied","forbid","request","invalid","unsupported","config",
+        "account","credential","key","token","quota","limit","rate","balance","billing",
+        "payment","credit","policy","safety","content","filter","refus","block","cancel",
+        "moderation","context","length","input","access","budget","subscription","exhaust",
+        "fund","insufficien","reject","restrict","disabled","usage","exceed","suspend",
+        "too_many","too_large","entitlement","prohibit","denial","expired",
+        "unauthor","license","banned","abuse","security","unsafe","malformed","forbidden",
+        "not_found","not_allowed","not_supported","misuse"
+    };
+    char tag[96];
+    if (type.Size >= sizeof(tag)) return false;
+    for (size_t i=0; i<type.Size; ++i) {
+        unsigned char c=(unsigned char)type.Data[i];
+        if (c < 33 || c >= 127) return false;
+        tag[i]=(char)(c>='A' && c<='Z' ? c+32 : c);
+    }
+    tag[type.Size]=0;
+    for (size_t i=0;i<sizeof(veto)/sizeof(veto[0]);++i)
+        if (strstr(tag,veto[i])) return false;
+    return true;
+}
+
+/* Attest to the shape of an unfinished Responses draft. Only the caller
+ * knows whether it can discard the generation without repeating effects. */
+static bool xllm__sse_server_fault(const xllm_call *call, xstrview code, xstrview type)
+{
+    if (call->pDialect != xllm__dialect_responses() || call->bCompactionTrigger ||
+        !call->pResponse || !xllm__view_is(type,"server_error") ||
+        !code.Data || !code.Size || code.Size >= sizeof(call->tError.sProviderCode)) return false;
+    if (xllm__view_is(code, "500") || xllm__view_is(code,"502") ||
+        xllm__view_is(code, "503") || xllm__view_is(code,"504")) return true;
+    if (!(code.Data[0]>='a' && code.Data[0]<='z') &&
+        !(code.Data[0]>='A' && code.Data[0]<='Z')) return false;
+    for (size_t i=1; i<code.Size; ++i) {
+        unsigned char c=(unsigned char)code.Data[i];
+        if (!((c>='a' && c<='z') || (c>='A' && c<='Z') || c=='_' || c=='-' || c=='.')) return false;
+    }
+    return xllm__sse_nonbusiness_tag(code);
+}
+
 static bool xllm__sse_failure_wrapper(const xllm_call *call, xstrview code, xstrview type)
 {
     if (!code.Size) return false;
@@ -46,22 +89,7 @@ static bool xllm__sse_failure_wrapper(const xllm_call *call, xstrview code, xstr
         call->eLastProgress != XLLM_PROGRESS_NONE ||
         !xllm__view_is(code, "internal_server_error") || !type.Data || type.Size >= 96u)
         return false;
-    static const char *const veto[] = {
-        "auth","permission","denied","forbid","request","invalid","unsupported","config",
-        "account","credential","key","token","quota","limit","rate","balance","billing",
-        "payment","credit","policy","safety","content","filter","refus","block","cancel",
-        "moderation","context","length","input","access","budget","subscription","exhaust"
-    };
-    char tag[96];
-    for (size_t i=0; i<type.Size; ++i) {
-        unsigned char c=(unsigned char)type.Data[i];
-        if (c < 33 || c >= 127) return false;
-        tag[i]=(char)(c>='A' && c<='Z' ? c+32 : c);
-    }
-    tag[type.Size]=0;
-    for (size_t i=0;i<sizeof(veto)/sizeof(veto[0]);++i)
-        if (strstr(tag,veto[i])) return false;
-    return true;
+    return xllm__sse_nonbusiness_tag(type);
 }
 
 void xllm__sse_provider_error(xllm_call *call, xvalue *envelope, bool allowUntagged,
@@ -92,14 +120,28 @@ void xllm__sse_provider_error(xllm_call *call, xvalue *envelope, bool allowUntag
     /* A wrapper is neutral only alongside a specific transient code.
      * A conflicting business type or unknown code must still veto replay. */
     bool wrapper = xllm__sse_failure_wrapper(call, code, type);
-    bool incomplete = xllm__sse_open_draft(call) &&
+    bool open = xllm__sse_open_draft(call) &&
         (!nested || xrtValueType(nested) == XVALUE_OBJECT) &&
         (!raw || code.Data) && (!xllm__json_get(nested, "type") || type.Data) &&
         (!(inner && outer) || (code.Size && xrtStrEqual(code, xllm__json_text(envelope, "code")))) &&
-        (allowUntagged || code.Size || type.Size) &&
+        (allowUntagged || code.Size || type.Size);
+    bool incomplete = open &&
         xllm__sse_interruption_tag(code) && (wrapper || xllm__sse_interruption_tag(type));
     xllm__error_set(error, incomplete ? XLLM_ERROR_INCOMPLETE_RESPONSE : XLLM_ERROR_UPSTREAM,
                     incomplete ? "provider interrupted an unfinished response stream" : message);
+    if (open && !incomplete && xllm__sse_server_fault(call,code,type)) {
+        /* Deferred decoding has no live progress clock. Inspect the assembled
+         * blocks so mixed drafts never qualify as private text summaries. */
+        bool text = false, tool = call->pResponse->iToolCallCount != 0;
+        for (size_t i=0; i<call->pResponse->iBlockCount; ++i) {
+            const xllm_block *block = &call->pResponse->pBlocks[i];
+            if (block->eKind == XLLM_BLOCK_TOOL_CALL) tool = true;
+            if (block->eKind == XLLM_BLOCK_TEXT && block->sText &&
+                block->sText[strspn(block->sText," \r\n\t")]) text = true;
+        }
+        if (tool) strcpy(error->tCause.sOperation, XLLM_SSE_TOOL_DRAFT);
+        else if (text) strcpy(error->tCause.sOperation, XLLM_SSE_SERVER_DRAFT);
+    }
 }
 
 /* SSE framing: split the byte stream into lines, collect field values into
