@@ -161,6 +161,7 @@ def check(exe: Path) -> None:
         (site / "wwwroot").mkdir(parents=True)
         (run / "wwwroot").mkdir(parents=True)
         (site / "wwwroot/index.txt").write_text("packed static", encoding="utf-8")
+        (site / "wwwroot/index.html").write_text("default index", encoding="utf-8")
         # Nested source lookup uses TCC's ASCII-insensitive keys. Unused
         # headers must stay outside the shared archive data cache.
         headers = site / "Headers"
@@ -203,6 +204,7 @@ def check(exe: Path) -> None:
                   "path": "wwwroot", "devlang": "c", "devfile": (directory / "main.c").as_posix(),
                   "dev_inc": f"{missing};  ; \t{include.as_posix()}  ", "dev_lib": missing}
                  for i in range(4)]
+        hosts[0]["static"] = {"index": ["missing.html", "index.txt"]}
         config = {"services": [{"enabled": True, "class": "http", "name": "t",
                                 "ip": "127.0.0.1", "port": port,
                                 "host_default": hosts[0], "hosts": hosts[1:]}]}
@@ -223,6 +225,8 @@ def check(exe: Path) -> None:
         invalid = subprocess.run([str(packed)], cwd=site, capture_output=True, timeout=10)
         assert invalid.returncode == 1 and b"config load failed" in invalid.stdout
         config["services"][0]["override"] = True
+        packed_index = hosts[0]["static"]["index"]
+        hosts[0]["static"]["index"] = []
         disk_config.write_text(json.dumps(config), encoding="utf-8")
         with subprocess.Popen([str(packed)], cwd=site, stdout=subprocess.DEVNULL,
                               stderr=subprocess.STDOUT) as cold:
@@ -237,9 +241,17 @@ def check(exe: Path) -> None:
                         time.sleep(0.05)
                 reload_site(port, "all")
                 assert get(port, "/config") == (200, "disk")
+                assert get(port, "/")[0] == 404
+                assert get(port, "/", "h1.local") == (200, "default index")
+                hosts[0]["static"]["index"] = ["index.html", 123]
+                disk_config.write_text(json.dumps(config), encoding="utf-8")
+                reload_site(port, "all", "failed")
+                assert get(port, "/")[0] == 404
+                hosts[0]["static"]["index"] = packed_index
                 disk_config.unlink()
                 reload_site(port, "all")
                 assert get(port, "/config") == (200, "pack")
+                assert get(port, "/") == (200, "packed static")
             finally:
                 if cold.poll() is None:
                     cold.kill()
@@ -275,6 +287,7 @@ def check(exe: Path) -> None:
                     revisions.append(reload_site(port, kind))
                     check_hosts(port, "pack-v1")
                     assert get(port, "/index.txt") == (200, "packed static")
+                    assert get(port, "/") == (200, "packed static")
                     print("PASS VFS-only reload:", kind, flush=True)
                 assert len(set(revisions)) == 1 and revisions[0] != 0
                 (run / "xs.json").write_text("{ broken config", encoding="utf-8")

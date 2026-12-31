@@ -66,6 +66,7 @@ typedef struct XS_HttpHostHdrs {
 	bool			bDenyDot;
 	bool			bScript;
 	xroot			pRoot;		/* 锚定 host 根，所有静态文件操作都在根内解析 */
+	const xvalue*		pIndex;		/* 借用本代已校验的 static.index，空数组保留原义 */
 	xvalue*			pErrorPages;	/* 借用本代已校验的 static.error_pages */
 	char*			sBlob;		/* 持久分配，随 runtime 释放 */
 	xhttpfield		arrFields[XS_HTTP_MAX_EXTRA_FIELDS];
@@ -833,43 +834,26 @@ static void XS_HttpStatic(XS_HttpRecord* pRec)
 	}
 
 	if ( bDirectory ) {
-		xvalue* pStatic = XS_HttpStaticCfg(pRec->pHost);
-		xvalue* pIndex = pStatic != NULL ?
-			xrtValueObjectGet(pStatic, XRT_STR_LITERAL("index")) : NULL;
-		size_t iCount = pIndex != NULL && xrtValueType(pIndex) == XVALUE_ARRAY ?
-			xrtValueCount(pIndex) : 1u;
-		size_t iIdx;
+		const xvalue* pIndex = pSite->pIndex;
+		size_t iCount = pIndex ? xrtValueCount(pIndex) : 1u;
+		size_t iBase = iDecoded - 1;
+		bool bSlash = iBase && sRel[iBase - 1] != '/';
+		size_t iPrefix = iBase + bSlash;
 
-		for ( iIdx = 0; iIdx < iCount && hFile == NULL; iIdx++ ) {
-			xstrview tName;
-			bool bHas;
-			size_t iBase = strlen(sRel);
-			size_t iNeed;
-
-			if ( pIndex != NULL && xrtValueType(pIndex) == XVALUE_ARRAY ) {
-				xvalue* pItem = xrtValueArrayGet(pIndex, iIdx);
-				bHas = pItem != NULL && xrtValueGetString(pItem, &tName);
-			} else {
-				tName = XRT_STR_LITERAL("index.html");
-				bHas = true;
-			}
-			if ( !bHas || !XS_HttpSafeRelative(tName) || tName.Data[0] == '.' ||
-			     iBase > SIZE_MAX - tName.Size - 2u ) continue;
-			iNeed = iBase + (iBase > 0 ? 1u : 0u) + tName.Size + 1u;
+		for ( size_t iIdx = 0; iIdx < iCount && !hFile; ++iIdx ) {
+			xstrview tName = XRT_STR_LITERAL("index.html");
+			if ( pIndex && !xrtValueGetString(xrtValueArrayGet(pIndex, iIdx), &tName) ) continue;
+			if ( tName.Size >= SIZE_MAX - iPrefix ) continue;
+			size_t iNeed = iPrefix + tName.Size + 1;
 			sIndexPath = iNeed <= sizeof(arrIndex) ? arrIndex : (char*)xrtMalloc(iNeed);
 			if ( sIndexPath == NULL ) {
 				XS_HttpErrorPage(pRec, 500);
 				goto cleanup;
 			}
-			if ( iBase > 0 ) {
-				memcpy(sIndexPath, sRel, iBase);
-				/* 仅在需要时补分隔：尾斜杠请求（/dir/）拼出规范
-				 * dir/index.html，磁盘与包内条目路径一致 */
-				if ( sIndexPath[iBase - 1] != '/' )
-					sIndexPath[iBase++] = '/';
-			}
-			memcpy(sIndexPath + iBase, tName.Data, tName.Size);
-			sIndexPath[iBase + tName.Size] = '\0';
+			memcpy(sIndexPath, sRel, iBase);
+			if ( bSlash ) sIndexPath[iBase] = '/';
+			memcpy(sIndexPath + iPrefix, tName.Data, tName.Size);
+			sIndexPath[iPrefix + tName.Size] = '\0';
 			hFile = XS_HttpRootOpenFile(pSite->pRoot, sIndexPath, &tInfo);
 			if ( hFile == NULL ) {
 				if ( XS_HttpVfsServe(pRec, sIndexPath) ) goto cleanup;
@@ -1641,6 +1625,7 @@ static XS_HttpHostHdrs* XS_HttpHdrCacheBuild(
 			}
 		}
 	}
+	pHdrs->pIndex = pOption;
 	pOption = xrtValueObjectGet(pStatic, XRT_STR_LITERAL("error_pages"));
 	if ( pOption != NULL ) {
 		if ( xrtValueType(pOption) != XVALUE_OBJECT ) {
