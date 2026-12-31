@@ -1050,7 +1050,7 @@ static bool XS_WsStartEx(
 			(pServer->IP ? pServer->IP : "0.0.0.0"), pServer->PortTLS);
 	}
 	printf("%s%s\n",
-		pRuntime->sProtocol != NULL ? " (subprotocol required)" : "",
+		pRuntime->sProtocol != NULL ? " (subprotocols configured)" : "",
 		pRuntime->tRegistry.iIdleMs > 0 ? " (idle protected)" : "");
 	return true;
 }

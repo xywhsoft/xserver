@@ -115,6 +115,7 @@ def handshake_limit(exe, packed):
         site.data = {'engine': {'workers': 2}, 'services': [site.service]}
         with site.running(packed=packed, ready=False):
             site.wait('[xs] running')
+            assert '(subprotocols configured)' in site.log(), site.log()
             def connect(endpoint):
                 sock = socket.create_connection(('127.0.0.1', endpoint), timeout=3)
                 if endpoint == secure:
@@ -122,6 +123,11 @@ def handshake_limit(exe, packed):
                 return sock
 
             for endpoint in (site.port, secure):
+                # Configuring supported protocols does not require a match.
+                for offer in (b'', b'Sec-WebSocket-Protocol: other\r\n'):
+                    with connect(endpoint) as sock:
+                        sock.sendall(UPGRADE + offer + b'\r\n')
+                        assert b'Sec-WebSocket-Protocol:' not in expect_upgrade(sock)
                 # A 357-byte token fills the entire 512-byte response buffer.
                 for protocol in protocols:
                     with connect(endpoint) as sock:
