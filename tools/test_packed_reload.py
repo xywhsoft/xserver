@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import http.client
 import json
 import os
@@ -69,12 +70,14 @@ static int CheckSources(void) {
     FILE* restored = tcc_vfs_fopen(key, "rb");
     return restored && !tcc_vfs_fclose(restored) && CheckLibrary();
 }
+static XS_HostInfo* owner;
+void ServiceInit(XS_HostInfo* host) { owner = host; }
 XS_RequestResult RequestProc(XS_HttpReq* req) {
     char path[128], body[160], response[512];
     size_t n = req->head->Target.Size;
     int status = 200, length;
     XS_ReloadId id = 0;
-    if (n >= sizeof(path)) return XS_FALLBACK;
+    if (req->host != owner || n >= sizeof(path)) return XS_FALLBACK;
     memcpy(path, req->head->Target.Data, n); path[n] = 0;
     if (!strcmp(path, "/revision")) {
 #if defined(XS_USE_GRAPHQLITE) || defined(XS_USE_SQLITE_VEC)
@@ -276,8 +279,18 @@ def check(exe: Path) -> None:
                 assert get(port, "/sources") == (200, "restored")
                 local = overrides / "Local.h"
                 local.write_text('#define PROBE_VERSION "disk-header"\n', encoding="utf-8")
-                reload_site(port, "all")
-                check_hosts(port, "disk-header")
+                # Keep the old generation, but route every request to its own script.
+                with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as old:
+                    old.connect()
+                    original = old.sock
+                    for i in range(4):
+                        old.request("GET", "/revision", headers={"Host": f"h{i}.local"})
+                        response = old.getresponse()
+                        assert response.status == 200 and response.read() == b"pack-v1"
+                        assert old.sock is original
+                        if i == 0:
+                            reload_site(port, "all")
+                            check_hosts(port, "disk-header")
                 local.unlink()
                 reload_site(port, "all")
                 check_hosts(port, "pack-v1")

@@ -963,7 +963,9 @@ static bool XS_HttpDispatch(XS_HttpRecord* pRec, size_t wire)
 {
 	XS_HttpRuntime* pRuntime = pRec->pRuntime;
 	bool bScript = pRuntime->arrHdrCache[pRec->iSite]->bScript;
-	XS_ScriptRuntime* pScript = bScript ? XS_ScriptAcquireHost(pRec->pHost) : NULL;
+	/* 连接持有本代，发布后 host 的脚本直到 GenerationFinalize 才卸载。
+	 * 每次按当前请求的路由借用，只有接管才给记录单独留引用。 */
+	XS_ScriptRuntime* pScript = bScript ? pRec->pHost->Runtime : NULL;
 	XS_HttpReq tReq;
 	XS_RequestResult eResult = XS_FALLBACK;
 	bool bClose;
@@ -974,7 +976,7 @@ static bool XS_HttpDispatch(XS_HttpRecord* pRec, size_t wire)
 	tReq.body = &pRec->tBody;
 	tReq.host = pRec->pHost;
 	tReq.server = pRuntime->pServer;
-	if ( bScript && !pScript ) {
+	if ( bScript && XS_ScriptIsRetired(pScript) ) {
 		XS_HttpErrorPage(pRec, 503);
 		XS_HttpFinishRequest(pRec, true);
 		return false;
@@ -987,8 +989,8 @@ static bool XS_HttpDispatch(XS_HttpRecord* pRec, size_t wire)
 	}
 	/* 边界已验证，不再复制、解码脚本未读的余量。接管时把未读字节留给应用。 */
 	size_t used = eResult == XS_TAKEOVER ? (size_t)pRec->tBody.WireBytes : wire;
-	if ( pRec->tBody.WireBytes > wire || (used && !XS_HttpConsume(pRec, used)) ) {
-		XS_ScriptRelease(pScript);
+	if ( pRec->tBody.WireBytes > wire || (used && !XS_HttpConsume(pRec, used)) ||
+	     (eResult == XS_TAKEOVER && !XS_ScriptRetain(pScript)) ) {
 		XS_HttpFinishRequest(pRec, true);
 		return false;
 	}
@@ -1016,7 +1018,6 @@ static bool XS_HttpDispatch(XS_HttpRecord* pRec, size_t wire)
 		xrtAtomic32Store(&pRec->tReg.tApplicationIdle, 1, XMEMORY_RELEASE);
 		return false;
 	}
-	XS_ScriptRelease(pScript);
 	if ( eResult != XS_OK && eResult != XS_FALLBACK ) {
 		/* XS_HTTP_ERROR 和未知返回值都不能复用连接。 */
 		XS_HttpFinishRequest(pRec, true);
