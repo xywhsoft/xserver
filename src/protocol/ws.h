@@ -48,17 +48,17 @@ static unsigned XS_WsCacheIndex(size_t capacity)
 
 typedef struct XS_WsRuntime {
 	XS_ServerInfo*		pServer;
-	bool			bTls;
 	XS_ListenerSlot*	pListenerSlot;
 	XS_TlsTable		tTls;
 	xhttp1limits		tLimits;
 	size_t			iReceiveLimit;	/* 握手期线路硬边界，防止 ReadLimit 满后永久 MORE */
-	str			sProtocol;	/* ws_protocol 旋钮（可空） */
+	xstrview		tProtocols;	/* 借用本代不可变的 ws_protocol 配置 */
 	uint64			iMessageLimit;	/* effective limit shared with the native stream */
 	XS_ByteBudget		tMessageBudget;
 	XS_WsCache*		pCaches;
-	uint32			iCacheCount;
 	size_t			iCacheLimit;
+	uint32			iCacheCount;
+	bool			bTls;
 	XS_ConnRegistry		tRegistry;
 	XS_ServerGeneration*	pGeneration;
 } XS_WsRuntime;
@@ -89,7 +89,6 @@ typedef struct XS_WsConn {
 	size_t			iMsgCap;
 	uint8			iMsgOpcode;
 	bool			bUpgradeStarted;
-	bool			bHandshakeDone;
 	bool			bSkipMessage;
 } XS_WsConn;
 
@@ -244,34 +243,6 @@ static void XS_WsConnRelease(XS_WsConn* pConn)
 	XS_StreamFree(&pConn->tReg);
 }
 
-static bool XS_WsNetCallbackEnter(XS_WsConn* pConn, xnetstream* pStream)
-{
-	if ( !XS_WsConnRetain(pConn) ) return false;
-	if ( xrtNetStreamRef(pStream) != NULL ) return true;
-	XS_WsConnRelease(pConn);
-	return false;
-}
-
-static void XS_WsNetCallbackLeave(XS_WsConn* pConn, xnetstream* pStream)
-{
-	xrtNetStreamDestroy(pStream);
-	XS_WsConnRelease(pConn);
-}
-
-static bool XS_WsTlsCallbackEnter(XS_WsConn* pConn, xtlsstream* pStream)
-{
-	if ( !XS_WsConnRetain(pConn) ) return false;
-	if ( xrtTlsStreamRef(pStream) != NULL ) return true;
-	XS_WsConnRelease(pConn);
-	return false;
-}
-
-static void XS_WsTlsCallbackLeave(XS_WsConn* pConn, xtlsstream* pStream)
-{
-	xrtTlsStreamDestroy(pStream);
-	XS_WsConnRelease(pConn);
-}
-
 static bool XS_WsStreamCallbackEnter(XS_WsConn* pConn, xwsstream* pStream)
 {
 	if ( !XS_WsConnRetain(pConn) ) return false;
@@ -342,7 +313,7 @@ static void XS_WsUpgrade(XS_WsConn* pConn)
 	XS_HostInfo* pHost = NULL;
 	XS_ScriptRuntime* pScript = NULL;
 	XS_VHostResult eRoute;
-	xwsupgradeserverconfig tSrvCfg;
+	xwsupgradeserverconfig tSrvCfg = { .Protocols = pRuntime->tProtocols };
 	xwsupgrade tUpgrade;
 	xhttpfield arrFields[XWS_UPGRADE_RESPONSE_FIELDS_MAX];
 	size_t iCount = 0;
@@ -352,10 +323,6 @@ static void XS_WsUpgrade(XS_WsConn* pConn)
 	size_t iSize = 0;
 	xstrview reason = XRT_STR_LITERAL("Switching Protocols");
 
-	memset(&tSrvCfg, 0, sizeof(tSrvCfg));
-	if ( pRuntime->sProtocol != NULL ) {
-		tSrvCfg.Protocols = xrtStrView(pRuntime->sProtocol);
-	}
 	if ( !xrtWsUpgradeRequestCheck(&pConn->handshake.head, &tSrvCfg, &tUpgrade) ) {
 		XS_WsReject(pConn, 400);
 		return;
@@ -442,7 +409,6 @@ static void XS_WsAttach(XS_WsConn* pConn, const xwsupgrade* pUpgrade, const char
 	}
 	xrtMutexLock(pRuntime->tRegistry.pLock);
 	pConn->pWs = pWs;
-	pConn->bHandshakeDone = true;
 	xrtMutexUnlock(pRuntime->tRegistry.pLock);
 	pWsGuard = xrtWsStreamRef(pWs);
 	if ( pWsGuard == NULL ) {
@@ -482,7 +448,7 @@ static void XS_WsHandshakeRead(XS_WsConn* pConn, const xnetbuf* pBuffer)
 	xhttp1errorinfo err = {0};
 
 	XS_RegistryTouch(&pConn->tReg);
-	if ( pConn->bHandshakeDone || pConn->bUpgradeStarted ) return;
+	if ( pConn->bUpgradeStarted ) return;
 
 	size_t avail = xrtNetBufSize(pBuffer);
 	if ( !avail ) return;
@@ -510,9 +476,12 @@ static void XS_WsOnRead(xnetstream* pStream, xnetbuf* pBuffer, ptr pData)
 {
 	XS_WsConn* pConn = (XS_WsConn*)pData;
 
-	if ( !XS_WsNetCallbackEnter(pConn, pStream) ) return;
-	XS_WsHandshakeRead(pConn, pBuffer);
-	XS_WsNetCallbackLeave(pConn, pStream);
+	if ( !XS_WsConnRetain(pConn) ) return;
+	if ( xrtNetStreamRef(pStream) ) {
+		XS_WsHandshakeRead(pConn, pBuffer);
+		xrtNetStreamDestroy(pStream);
+	}
+	XS_WsConnRelease(pConn);
 }
 
 static void XS_WsOnEnd(xnetstream* pStream, ptr pData)
@@ -526,7 +495,7 @@ static void XS_WsOnClose(xnetstream* pStream, xnetresult iResult, const xerror* 
 	XS_WsConn* pConn = (XS_WsConn*)pData;
 
 	(void)iResult; (void)pError;
-	if ( !pConn->bHandshakeDone ) {
+	if ( !pConn->pWs ) {
 		XS_RegistryRemove(pConn->tReg.pRegistry, &pConn->tReg);
 		xrtNetStreamDestroy(pStream);
 		XS_WsConnRelease(pConn);
@@ -542,9 +511,12 @@ static void XS_WsTlsOnRead(xtlsstream* pStream, const xnetbuf* pBuffer, ptr pDat
 {
 	XS_WsConn* pConn = (XS_WsConn*)pData;
 
-	if ( !XS_WsTlsCallbackEnter(pConn, pStream) ) return;
-	XS_WsHandshakeRead(pConn, pBuffer);
-	XS_WsTlsCallbackLeave(pConn, pStream);
+	if ( !XS_WsConnRetain(pConn) ) return;
+	if ( xrtTlsStreamRef(pStream) ) {
+		XS_WsHandshakeRead(pConn, pBuffer);
+		xrtTlsStreamDestroy(pStream);
+	}
+	XS_WsConnRelease(pConn);
 }
 
 static void XS_WsTlsOnEnd(xtlsstream* pStream, ptr pData)
@@ -558,7 +530,7 @@ static void XS_WsTlsOnClose(xtlsstream* pStream, xnetresult iResult, const xerro
 	XS_WsConn* pConn = (XS_WsConn*)pData;
 
 	(void)iResult; (void)pError;
-	if ( !pConn->bHandshakeDone ) {
+	if ( !pConn->pWs ) {
 		XS_RegistryRemove(pConn->tReg.pRegistry, &pConn->tReg);
 		xrtTlsStreamDestroy(pStream);
 		XS_WsConnRelease(pConn);
@@ -846,8 +818,7 @@ static bool XS_WsStartEx(
 	size_t iErrCap)
 {
 	XS_WsRuntime* pRuntime = (XS_WsRuntime*)xrtCalloc(1, sizeof(XS_WsRuntime));
-	xhttp1limits tDef;
-	xnetlistenconfig tNetDef;
+	xnetlistenconfig tListen;
 	xnetaddr tAddr;
 	xnetaddr tTlsAddr;
 	uint64 iVal = 0;
@@ -865,24 +836,7 @@ static bool XS_WsStartEx(
 	}
 	pServer->Runtime = pRuntime;
 
-	{
-		uint32 i;
-
-		for ( i = 0; i <= pServer->HostCount; i++ ) {
-			XS_HostInfo* pHost = i == 0 ? pServer->DefaultHost : pServer->Hosts[i - 1];
-			XS_ScriptRuntime* pScript;
-
-			if ( pHost == NULL || !pHost->Enabled ) continue;
-			pScript = (XS_ScriptRuntime*)pHost->Runtime;
-			if ( pScript == NULL ||
-			     (pScript->procWsText == NULL && pScript->procWsBinary == NULL) ) {
-				snprintf(sErr, iErrCap,
-					"ws host '%s/%s' requires script exporting WsText/WsBinary",
-					pServer->Name, pHost->Name != NULL ? pHost->Name : "?");
-				return false;
-			}
-		}
-	}
+	/* XS_ServerPrepareScripts 已在启动和重载时逐个验证启用的 WS host。 */
 	if ( !xrtNetAddrParse(&tAddr, pServer->IP ? pServer->IP : "0.0.0.0", pServer->Port) ) {
 		snprintf(sErr, iErrCap, "ws server '%s' addr parse failed", pServer->Name);
 		return false;
@@ -893,11 +847,10 @@ static bool XS_WsStartEx(
 		snprintf(sErr, iErrCap, "wss server '%s' tls addr parse failed", pServer->Name);
 		return false;
 	}
-	xrtHttp1LimitsInit(&tDef);
-	pRuntime->tLimits = tDef;
-	xrtNetListenConfigInit(&tNetDef);
+	xrtHttp1LimitsInit(&pRuntime->tLimits);
+	xrtNetListenConfigInit(&tListen);
 	pRuntime->iReceiveLimit = pServer->RecvLimit > 0 ?
-		pServer->RecvLimit : tNetDef.Stream.ReadLimit;
+		pServer->RecvLimit : tListen.Stream.ReadLimit;
 	if ( pRuntime->tLimits.MaxFields > XS_WS_MAX_FIELDS ) {
 		pRuntime->tLimits.MaxFields = XS_WS_MAX_FIELDS;
 	}
@@ -924,30 +877,15 @@ static bool XS_WsStartEx(
 	if ( !XS_CustomReadUInt(pServer->Custom, "retire_timeout", &pRuntime->tRegistry.iRetireMs,
 		sErr, iErrCap) ) return false;
 	pRuntime->tRegistry.iIdleMs = iVal;
-	{
-		if ( pServer->Custom != NULL ) {
-			xvalue* pVal = xrtValueObjectGet(pServer->Custom,
-				xrtStrViewN("ws_protocol", strlen("ws_protocol")));
-			xstrview tView;
-
-			if ( pVal != NULL ) {
-				if ( !xrtValueGetString(pVal, &tView) ) {
-					snprintf(sErr, iErrCap, "custom field 'ws_protocol' expect string");
-					return false;
-				}
-				if ( tView.Size > 0 && !xrtWsProtocolsValid(tView) ) {
-					snprintf(sErr, iErrCap, "custom field 'ws_protocol' is invalid");
-					return false;
-				}
-				if ( tView.Size > 0 ) {
-					pRuntime->sProtocol = xrtStrDupN(tView.Data, tView.Size);
-					if ( pRuntime->sProtocol == NULL ) {
-						snprintf(sErr, iErrCap, "out of memory reading ws_protocol");
-						return false;
-					}
-				}
-			}
-		}
+	xvalue* protocols = pServer->Custom ?
+		xrtValueObjectGet(pServer->Custom, XRT_STR_LITERAL("ws_protocol")) : NULL;
+	if ( protocols && !xrtValueGetString(protocols, &pRuntime->tProtocols) ) {
+		snprintf(sErr, iErrCap, "custom field 'ws_protocol' expect string");
+		return false;
+	}
+	if ( pRuntime->tProtocols.Size && !xrtWsProtocolsValid(pRuntime->tProtocols) ) {
+		snprintf(sErr, iErrCap, "custom field 'ws_protocol' is invalid");
+		return false;
 	}
 
 	if ( pServer->TLS ) {
@@ -972,10 +910,8 @@ static bool XS_WsStartEx(
 	}
 
 	if ( bStartEndpoint ) {
-		xnetlistenconfig tListen;
 		xnetlistener* pListener;
 
-		xrtNetListenConfigInit(&tListen);
 		tListen.Address = tAddr;
 		tListen.ReuseAddress = true;
 		tListen.ExclusiveAddress = false;
@@ -1050,7 +986,7 @@ static bool XS_WsStartEx(
 			(pServer->IP ? pServer->IP : "0.0.0.0"), pServer->PortTLS);
 	}
 	printf("%s%s\n",
-		pRuntime->sProtocol != NULL ? " (subprotocols configured)" : "",
+		pRuntime->tProtocols.Size ? " (subprotocols configured)" : "",
 		pRuntime->tRegistry.iIdleMs > 0 ? " (idle protected)" : "");
 	return true;
 }
@@ -1071,7 +1007,6 @@ static void XS_WsUnit(void* data)
 		for ( unsigned j = 0; j < XS_WS_CACHE_SLOTS; ++j )
 			XS_WsClearCache(pRuntime, &pRuntime->pCaches[i].slots[j]);
 	xrtFree(pRuntime->pCaches);
-	xrtFree(pRuntime->sProtocol);
 	XS_TlsTableUnit(&pRuntime->tTls);
 	if ( pRuntime->pListenerSlot != NULL ) {
 		XS_ListenerSlotDestroyEmpty(pRuntime->pListenerSlot);

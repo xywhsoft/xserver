@@ -77,6 +77,12 @@ def config_matrix():
             'devlang': 'c', 'devfile': str(RELEASE / 'script' / 'ws_main.c'),
             'ws_protocol': 1,
         }]}), "ws_protocol' expect string"),
+        ('ws-host-without-message-handler', json.dumps({'services': [{
+            'class': 'ws', 'name': 'x', 'port': 1,
+            'devfile': str(RELEASE / 'script' / 'ws_main.c'),
+            'hosts': [{'name': 'second', 'host': 'second.local',
+                       'devfile': str(RELEASE / 'script' / 'tcp_main.c')}],
+        }]}), "ws host 'second' requires script exporting WsText/WsBinary"),
         ('dup-host-name', '{"services":[{"class":"http","name":"x","port":1,"hosts":['
                           '{"name":"a","host":"a.example"},{"name":"a","host":"b.example"}]}]}',
          'duplicate host name'),
