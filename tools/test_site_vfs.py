@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PORT = 0
 PASSED = 0
 FAILED = 0
+LARGE_HEADERS = {f"X-Part-{i}": str(i) * 300 for i in range(8)}
 MIME_CASES = {
     "bundle.min.Js": "text/javascript; charset=utf-8",
     "face.WoFf2": "font/woff2",
@@ -141,6 +142,7 @@ def make_site(dir_: Path, dev_inc: str | None = None) -> None:
     hosts = [{"enabled": True, "name": f"h{i}", "host": f"h{i}.local",
               "path": "wwwroot", "devlang": "c", "devfile": "main.c"}
              for i in range(4)]
+    hosts[2]["static"] = {"headers": LARGE_HEADERS}
     hosts[3]["host"] += ";" + ";".join(f"alias{i:03d}.local" for i in reversed(range(128)))
     hosts[3]["static"] = {"headers": {"X-Site": "last"}, "error_pages": {"404": "about.html", "500": "about.html"}}
     hosts.insert(2, {"name": "off", "enabled": False, "host": "disabled.local"})
@@ -230,6 +232,15 @@ def main() -> int:
                       code == 200 and b"pack-index" in body)
             conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=5)
             try:
+                index_body = (site / "wwwroot/index.html").read_bytes()
+                for method in ("HEAD", "GET"):
+                    conn.request(method, "/index.html", headers={"Host": "h2.local"})
+                    with conn.getresponse() as response:
+                        data = response.read()
+                        check(f"{method} with eight headers exceeding 2 KiB",
+                              response.status == 200 and data == (index_body if method == "GET" else b"")
+                              and response.getheader("Content-Length") == str(len(index_body))
+                              and all(response.getheader(k) == v for k, v in LARGE_HEADERS.items()))
                 for key, site_header in [("Alias000.LOCAL:80", "last"), ("alias064.local", "last"),
                                          ("alias127.local", "last"), ("missing.local", None)]:
                     conn.request("GET", "/index.html", headers={"Host": key})
