@@ -1770,6 +1770,24 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
                         reset(clients, gate)
                         other.result(timeout=3)
 
+    def test_udp_start_failure(self):
+        with socket.socket(type=socket.SOCK_DGRAM) as held:
+            if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+                held.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            held.bind(('127.0.0.1', 0))
+            service = {'class': 'udp', 'name': 'grams', 'ip': '127.0.0.1', 'port': held.getsockname()[1]}
+            self.cfg['services'] = [service]
+            service['proxy'] = {'endpoint': f'udp://127.0.0.1:{port(True)}'}
+            self.reject("udp server 'grams' bind failed")
+            del service['proxy']
+            service['devfile'] = 'udp.c'
+            script = self.root/'udp.c'
+            script.write_text('#include <xsbase.h>\nvoid ServiceInit(XS_HostInfo* h) {}\n', encoding='utf8')
+            self.reject('requires script exporting EventDgram')
+            script.write_text('#include <xsbase.h>\nvoid EventDgram(XS_HostInfo* h, xnetudp* udp, '
+                              'const xnetudpmessage* msg) {}\n', encoding='utf8')
+            self.reject("udp server 'grams' bind failed")
+
     def test_udp_reload(self):
         from test_guard import SCRIPT
         self.s['host_default'].update(devfile='app.c', devlang='c')
