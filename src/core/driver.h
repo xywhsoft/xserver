@@ -32,17 +32,17 @@ static XS_Driver XS_DriverFor(XS_ServerInfo* s)
 	if ( XS_ClassIsHttp(s->Class) ) {
 		XS_HttpRuntime* r = s->Runtime;
 		return (XS_Driver){ XS_HttpStartEx, XS_HttpStop, XS_HttpUnit,
-			r ? &r->pListenerSlot : NULL, r && r->bTls ? &r->tTls : NULL };
+			r ? &r->pListenerSlot : NULL, r && s->TLS ? &r->tTls : NULL };
 	}
 	if ( !strcmp(s->Class, "tcp") ) {
 		XS_TcpRuntime* r = s->Runtime;
 		return (XS_Driver){ XS_TcpStartEx, XS_TcpStop, XS_TcpUnit,
-			r ? &r->pListenerSlot : NULL, r && r->bTls ? &r->tTls : NULL };
+			r ? &r->pListenerSlot : NULL, r && s->TLS ? &r->tTls : NULL };
 	}
 	if ( !strcmp(s->Class, "ws") ) {
 		XS_WsRuntime* r = s->Runtime;
 		return (XS_Driver){ XS_WsStartEx, XS_WsStop, XS_WsUnit,
-			r ? &r->pListenerSlot : NULL, r && r->bTls ? &r->tTls : NULL };
+			r ? &r->pListenerSlot : NULL, r && s->TLS ? &r->tTls : NULL };
 	}
 	if ( !strcmp(s->Class, "udp") ) {
 		XS_UdpRuntime* r = s->Runtime;

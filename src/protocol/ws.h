@@ -58,7 +58,6 @@ typedef struct XS_WsRuntime {
 	XS_WsCache*		pCaches;
 	size_t			iCacheLimit;
 	uint32			iCacheCount;
-	bool			bTls;
 	XS_ConnRegistry		tRegistry;
 	XS_ServerGeneration*	pGeneration;
 } XS_WsRuntime;
@@ -818,9 +817,6 @@ static bool XS_WsStartEx(
 	size_t iErrCap)
 {
 	XS_WsRuntime* pRuntime = (XS_WsRuntime*)xrtCalloc(1, sizeof(XS_WsRuntime));
-	xnetlistenconfig tListen;
-	xnetaddr tAddr;
-	xnetaddr tTlsAddr;
 	uint64 iVal = 0;
 
 	if ( pRuntime == NULL ) {
@@ -837,20 +833,14 @@ static bool XS_WsStartEx(
 	pServer->Runtime = pRuntime;
 
 	/* XS_ServerPrepareScripts 已在启动和重载时逐个验证启用的 WS host。 */
-	if ( !xrtNetAddrParse(&tAddr, pServer->IP ? pServer->IP : "0.0.0.0", pServer->Port) ) {
-		snprintf(sErr, iErrCap, "ws server '%s' addr parse failed", pServer->Name);
-		return false;
-	}
-	if ( pServer->TLS && !xrtNetAddrParse(&tTlsAddr,
-		pServer->IPTLS ? pServer->IPTLS : (pServer->IP ? pServer->IP : "0.0.0.0"),
-		pServer->PortTLS) ) {
-		snprintf(sErr, iErrCap, "wss server '%s' tls addr parse failed", pServer->Name);
-		return false;
-	}
+	XS_StreamEndpoint endpoint = {
+		.protocol = "ws", .server = pServer, .identities = &pRuntime->tTls,
+		.listenerEvents = &g_XS_WsListenerEvents, .streamEvents = &g_XS_WsTransportEvents,
+		.tlsEvents = &g_XS_WsTlsListenerEvents
+	};
+	if ( !XS_StreamPrepare(&endpoint, sErr, iErrCap) ) return false;
 	xrtHttp1LimitsInit(&pRuntime->tLimits);
-	xrtNetListenConfigInit(&tListen);
-	pRuntime->iReceiveLimit = pServer->RecvLimit > 0 ?
-		pServer->RecvLimit : tListen.Stream.ReadLimit;
+	pRuntime->iReceiveLimit = endpoint.listen.Stream.ReadLimit;
 	if ( pRuntime->tLimits.MaxFields > XS_WS_MAX_FIELDS ) {
 		pRuntime->tLimits.MaxFields = XS_WS_MAX_FIELDS;
 	}
@@ -872,11 +862,7 @@ static bool XS_WsStartEx(
 	}
 	XS_ByteBudgetInit(&pRuntime->tMessageBudget, iVal);
 	XS_WsCacheInit(pRuntime);
-	if ( !XS_CustomReadUIntDefault(pServer->Custom, "idle_timeout", &iVal,
-		XS_IDLE_TIMEOUT_DEFAULT_MS, sErr, iErrCap) ) return false;
-	if ( !XS_CustomReadUInt(pServer->Custom, "retire_timeout", &pRuntime->tRegistry.iRetireMs,
-		sErr, iErrCap) ) return false;
-	pRuntime->tRegistry.iIdleMs = iVal;
+	if ( !XS_StreamTimeouts(&pRuntime->tRegistry, pServer->Custom, sErr, iErrCap) ) return false;
 	xvalue* protocols = pServer->Custom ?
 		xrtValueObjectGet(pServer->Custom, XRT_STR_LITERAL("ws_protocol")) : NULL;
 	if ( protocols && !xrtValueGetString(protocols, &pRuntime->tProtocols) ) {
@@ -888,103 +874,14 @@ static bool XS_WsStartEx(
 		return false;
 	}
 
-	if ( pServer->TLS ) {
-		if ( XS_TlsSharedContext() == NULL ||
-		     !XS_TlsTableBuild(pServer, &pRuntime->tTls, sErr, iErrCap) ||
-		     pRuntime->tTls.iCount == 0 ) {
-			if ( sErr[0] == '\0' ) {
-				snprintf(sErr, iErrCap,
-					"wss server '%s' has no usable tls identity", pServer->Name);
-			}
-			return false;
-		}
-		pRuntime->bTls = true;
-	}
-	if ( bStartEndpoint ) {
-		pRuntime->pListenerSlot = XS_ListenerSlotCreate(pRuntime, pRuntime->pGeneration,
-			pRuntime->bTls ? (void*)&pRuntime->tTls : NULL, false);
-		if ( pRuntime->pListenerSlot == NULL ) {
-			snprintf(sErr, iErrCap, "ws listener slot create failed");
-			return false;
-		}
-	}
+	if ( !XS_StreamStart(&endpoint, &pRuntime->pListenerSlot, bStartEndpoint, sErr, iErrCap) )
+		return false;
+	if ( bStartEndpoint && pServer->TLS &&
+	     !XS_StreamListenTls(&endpoint, pRuntime->pListenerSlot, XS_TlsSharedContext(), sErr, iErrCap) )
+		return false;
 
-	if ( bStartEndpoint ) {
-		xnetlistener* pListener;
-
-		tListen.Address = tAddr;
-		tListen.ReuseAddress = true;
-		tListen.ExclusiveAddress = false;
-		if ( pServer->Backlog > 0 ) {
-			tListen.Backlog = (int)pServer->Backlog;
-		}
-		XS_StreamApplyReceiveLimit(&tListen.Stream, pServer->RecvLimit);
-		if ( !XS_ListenerSlotResourceAdd(pRuntime->pListenerSlot,
-		     XS_LISTENER_RESOURCE_PLAIN) ) return false;
-		pListener = xrtNetListen(pServer->Engine, &tListen,
-			&g_XS_WsListenerEvents, &g_XS_WsTransportEvents, pRuntime->pListenerSlot);
-		if ( pListener == NULL ) {
-			XS_ListenerSlotResourceCancel(pRuntime->pListenerSlot,
-				XS_LISTENER_RESOURCE_PLAIN);
-			XS_ListenerSlotDestroyEmpty(pRuntime->pListenerSlot);
-			pRuntime->pListenerSlot = NULL;
-			const xerror* pErr = xrtGetError();
-			snprintf(sErr, iErrCap, "ws server '%s' listen failed (port %u): %s",
-				pServer->Name, pServer->Port, pErr ? xrtErrorMessage(pErr) : "unknown");
-			return false;
-		}
-		if ( !XS_ListenerSlotResourceAttach(pRuntime->pListenerSlot,
-		     XS_LISTENER_RESOURCE_PLAIN, pListener) ) {
-			XS_ListenerSlotDestroyEmpty(pRuntime->pListenerSlot);
-			pRuntime->pListenerSlot = NULL;
-			snprintf(sErr, iErrCap, "ws server '%s' listener closed during start",
-				pServer->Name);
-			return false;
-		}
-	}
-	if ( bStartEndpoint && pServer->TLS ) {
-		xtlslistenerconfig tTlsListen;
-		xtlscontext* pContext = XS_TlsSharedContext();
-		xtlslistener* pTlsListener;
-
-		xrtTlsListenerConfigInit(&tTlsListen);
-		tTlsListen.Listen.Address = tTlsAddr;
-		tTlsListen.Listen.ReuseAddress = true;
-		tTlsListen.Listen.ExclusiveAddress = false;
-		if ( pServer->Backlog > 0 ) {
-			tTlsListen.Listen.Backlog = (int)pServer->Backlog;
-		}
-		XS_StreamApplyReceiveLimit(&tTlsListen.Listen.Stream, pServer->RecvLimit);
-		tTlsListen.Tls.Context = pContext;
-		tTlsListen.Tls.Identity = pRuntime->tTls.pEntries[0].pIdentity;
-		tTlsListen.Tls.Select = XS_TlsSlotSelect;
-		tTlsListen.Tls.SelectContext = pRuntime->pListenerSlot;
-		if ( !XS_ListenerSlotResourceAdd(pRuntime->pListenerSlot,
-		     XS_LISTENER_RESOURCE_TLS) ) return false;
-		pTlsListener = xrtTlsListenerStart(pServer->Engine, &tTlsListen,
-			&g_XS_WsTlsListenerEvents, NULL, pRuntime->pListenerSlot);
-		if ( pTlsListener == NULL ) {
-			XS_ListenerSlotResourceCancel(pRuntime->pListenerSlot,
-				XS_LISTENER_RESOURCE_TLS);
-			snprintf(sErr, iErrCap, "wss server '%s' listen failed (port %u)", pServer->Name, pServer->PortTLS);
-			return false;
-		}
-		if ( !XS_ListenerSlotResourceAttach(pRuntime->pListenerSlot,
-		     XS_LISTENER_RESOURCE_TLS, pTlsListener) ) {
-			snprintf(sErr, iErrCap, "wss server '%s' listener closed during start",
-				pServer->Name);
-			return false;
-		}
-	}
 	XS_RegistryWatch(&pRuntime->tRegistry, XS_WsRef);
-	printf("[xs] server '%s' ws%s %s on %s:%u", pServer->Name,
-		pRuntime->bTls ? "+wss" : "",
-		bStartEndpoint ? "bound" : "prepared",
-		pServer->IP ? pServer->IP : "0.0.0.0", pServer->Port);
-	if ( pRuntime->bTls ) {
-		printf(" and %s:%u", pServer->IPTLS ? pServer->IPTLS :
-			(pServer->IP ? pServer->IP : "0.0.0.0"), pServer->PortTLS);
-	}
+	XS_StreamLogEndpoint(&endpoint, bStartEndpoint);
 	printf("%s%s\n",
 		pRuntime->tProtocols.Size ? " (subprotocols configured)" : "",
 		pRuntime->tRegistry.iIdleMs > 0 ? " (idle protected)" : "");

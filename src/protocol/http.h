@@ -43,7 +43,6 @@ typedef struct XS_HttpRuntime {
 	XS_PConfig proxy;
 	XS_ServerInfo*		pServer;
 	XS_HostInfo*		pDefaultHost;
-	bool			bTls;
 	XS_ListenerSlot*	pListenerSlot;
 	XS_TlsTable		tTls;
 	XS_ConnRegistry		tRegistry;
@@ -1714,10 +1713,6 @@ static bool XS_HttpStartEx(
 	size_t iErrCap)
 {
 	XS_HttpRuntime* pRuntime = (XS_HttpRuntime*)xrtCalloc(1, sizeof(XS_HttpRuntime));
-	xhttp1limits tDef;
-	xnetlistenconfig tNetDef;
-	xnetaddr tAddr;
-	xnetaddr tTlsAddr;
 	uint64 iVal = 0;
 	uint32 i;
 	bool bHasRequestProc = false;
@@ -1754,16 +1749,12 @@ static bool XS_HttpStartEx(
 		/* 无 RequestProc：纯静态服务（设计 §5.3：static 也走 fallback） */
 		printf("[xs] http server '%s' static-only mode\n", pServer->Name);
 	}
-	if ( !xrtNetAddrParse(&tAddr, pServer->IP ? pServer->IP : "0.0.0.0", pServer->Port) ) {
-		snprintf(sErr, iErrCap, "http server '%s' addr parse failed", pServer->Name);
-		return false;
-	}
-	if ( pServer->TLS && !xrtNetAddrParse(&tTlsAddr,
-		pServer->IPTLS ? pServer->IPTLS : (pServer->IP ? pServer->IP : "0.0.0.0"),
-		pServer->PortTLS) ) {
-		snprintf(sErr, iErrCap, "https server '%s' tls addr parse failed", pServer->Name);
-		return false;
-	}
+	XS_StreamEndpoint endpoint = {
+		.protocol = "http", .server = pServer, .identities = &pRuntime->tTls,
+		.listenerEvents = &g_XS_HttpListenerEvents, .streamEvents = &g_XS_HttpStreamEvents,
+		.tlsEvents = &g_XS_HttpTlsListenerEvents
+	};
+	if ( !XS_StreamPrepare(&endpoint, sErr, iErrCap) ) return false;
 	if ( !XS_RegistryInit(&pRuntime->tRegistry) ) {
 		snprintf(sErr, iErrCap, "registry init failed");
 		return false;
@@ -1773,11 +1764,8 @@ static bool XS_HttpStartEx(
 	pRuntime->bBufferedFile = !IsWindowsServer();
 #endif
 	/* 限额旋钮：header_limit / path_limit / body_limit / idle_timeout */
-	xrtNetListenConfigInit(&tNetDef);
-	pRuntime->iReceiveLimit = pServer->RecvLimit > 0 ?
-		pServer->RecvLimit : tNetDef.Stream.ReadLimit;
-	xrtHttp1LimitsInit(&tDef);
-	pRuntime->tLimits = tDef;
+	pRuntime->iReceiveLimit = endpoint.listen.Stream.ReadLimit;
+	xrtHttp1LimitsInit(&pRuntime->tLimits);
 	if ( !XS_CustomReadUInt(pServer->Custom, "header_limit", &iVal,
 		sErr, iErrCap) ) return false;
 	if ( iVal > (uint64)SIZE_MAX ) {
@@ -1809,11 +1797,7 @@ static bool XS_HttpStartEx(
 			"http server '%s' body_limit exceeds recv_limit", pServer->Name);
 		return false;
 	}
-	if ( !XS_CustomReadUIntDefault(pServer->Custom, "idle_timeout", &iVal,
-		XS_IDLE_TIMEOUT_DEFAULT_MS, sErr, iErrCap) ) return false;
-	if ( !XS_CustomReadUInt(pServer->Custom, "retire_timeout", &pRuntime->tRegistry.iRetireMs,
-		sErr, iErrCap) ) return false;
-	pRuntime->tRegistry.iIdleMs = iVal;
+	if ( !XS_StreamTimeouts(&pRuntime->tRegistry, pServer->Custom, sErr, iErrCap) ) return false;
 	if ( !XS_CustomReadUInt(pServer->Custom, "header_timeout", &pRuntime->iHeaderMs, sErr, iErrCap) ||
 	     !XS_CustomReadUInt(pServer->Custom, "body_timeout", &pRuntime->iBodyMs, sErr, iErrCap) ||
 	     !XS_CustomReadUInt(pServer->Custom, "send_timeout", &pRuntime->iSendMs, sErr, iErrCap) ) return false;
@@ -1836,77 +1820,12 @@ static bool XS_HttpStartEx(
 		return false;
 	}
 
-	if ( pServer->TLS ) {
-		if ( XS_TlsSharedContext() == NULL ||
-		     !XS_TlsTableBuild(pServer, &pRuntime->tTls, sErr, iErrCap) ||
-		     pRuntime->tTls.iCount == 0 ) {
-			if ( sErr[0] == '\0' ) {
-				snprintf(sErr, iErrCap,
-					"https server '%s' has no usable tls identity", pServer->Name);
-			}
-			return false;
-		}
-		pRuntime->bTls = true;
-	}
-	if ( bStartEndpoint ) {
-		pRuntime->pListenerSlot = XS_ListenerSlotCreate(pRuntime, pRuntime->pGeneration,
-			pRuntime->bTls ? (void*)&pRuntime->tTls : NULL, false);
-		if ( pRuntime->pListenerSlot == NULL ) {
-			snprintf(sErr, iErrCap, "http listener slot create failed");
-			return false;
-		}
-	}
-
-	if ( bStartEndpoint ) {
-		xnetlistenconfig tListen;
-		xnetlistener* pListener;
-
-		xrtNetListenConfigInit(&tListen);
-		tListen.Address = tAddr;
-		tListen.ReuseAddress = true;
-		tListen.ExclusiveAddress = false;
-		if ( pServer->Backlog > 0 ) {
-			tListen.Backlog = (int)pServer->Backlog;
-		}
-		XS_StreamApplyReceiveLimit(&tListen.Stream, pServer->RecvLimit);
-		if ( !XS_ListenerSlotResourceAdd(pRuntime->pListenerSlot,
-		     XS_LISTENER_RESOURCE_PLAIN) ) return false;
-		pListener = xrtNetListen(pServer->Engine, &tListen,
-			&g_XS_HttpListenerEvents, &g_XS_HttpStreamEvents, pRuntime->pListenerSlot);
-		if ( pListener == NULL ) {
-			XS_ListenerSlotResourceCancel(pRuntime->pListenerSlot,
-				XS_LISTENER_RESOURCE_PLAIN);
-			XS_ListenerSlotDestroyEmpty(pRuntime->pListenerSlot);
-			pRuntime->pListenerSlot = NULL;
-			const xerror* pErr = xrtGetError();
-			snprintf(sErr, iErrCap, "http server '%s' listen failed (port %u): %s",
-				pServer->Name, pServer->Port, pErr ? xrtErrorMessage(pErr) : "unknown");
-			return false;
-		}
-		if ( !XS_ListenerSlotResourceAttach(pRuntime->pListenerSlot,
-		     XS_LISTENER_RESOURCE_PLAIN, pListener) ) {
-			XS_ListenerSlotDestroyEmpty(pRuntime->pListenerSlot);
-			pRuntime->pListenerSlot = NULL;
-			snprintf(sErr, iErrCap, "http server '%s' listener closed during start",
-				pServer->Name);
-			return false;
-		}
-		/* 固定端口与粘滞端口已知，只有 bind(0) 需要向系统查询。 */
-		if ( !pServer->Port ) {
-			xnetaddr tLocal;
-			if ( !xrtNetListenerLocal(pListener, &tLocal) || !tLocal.Port ) {
-				snprintf(sErr, iErrCap, "http server '%s' cannot query bound port", pServer->Name);
-				return false;
-			}
-			pServer->Port = tLocal.Port;
-		}
-	}
+	if ( !XS_StreamStart(&endpoint, &pRuntime->pListenerSlot, bStartEndpoint, sErr, iErrCap) )
+		return false;
 	if ( bStartEndpoint && pServer->TLS ) {
-		xtlslistenerconfig tTlsListen;
 		xtlscontextconfig tContextConfig;
 		xtlscontext* pShared = XS_TlsSharedContext();
 		xtlscontext* pContext;
-		xtlslistener* pTlsListener;
 
 		/* RequestProc sees a complete body. The TLS plaintext queue must reach
 		 * HTTP's receive window before that callback can consume it; the xrt
@@ -1928,49 +1847,13 @@ static bool XS_HttpStartEx(
 			snprintf(sErr, iErrCap, "https server '%s' TLS receive context creation failed", pServer->Name);
 			return false;
 		}
-		xrtTlsListenerConfigInit(&tTlsListen);
-		tTlsListen.Listen.Address = tTlsAddr;
-		tTlsListen.Listen.ReuseAddress = true;
-		tTlsListen.Listen.ExclusiveAddress = false;
-		if ( pServer->Backlog > 0 ) {
-			tTlsListen.Listen.Backlog = (int)pServer->Backlog;
-		}
-		XS_StreamApplyReceiveLimit(&tTlsListen.Listen.Stream, pServer->RecvLimit);
-		tTlsListen.Tls.Context = pContext;
-		tTlsListen.Tls.Identity = pRuntime->tTls.pEntries[0].pIdentity;
-		tTlsListen.Tls.Select = XS_TlsSlotSelect;
-		tTlsListen.Tls.SelectContext = pRuntime->pListenerSlot;
-		if ( !XS_ListenerSlotResourceAdd(pRuntime->pListenerSlot,
-		     XS_LISTENER_RESOURCE_TLS) ) {
-			xrtTlsContextRelease(pContext);
-			return false;
-		}
-		pTlsListener = xrtTlsListenerStart(pServer->Engine, &tTlsListen,
-			&g_XS_HttpTlsListenerEvents, NULL, pRuntime->pListenerSlot);
+		bool listening = XS_StreamListenTls(&endpoint, pRuntime->pListenerSlot, pContext, sErr, iErrCap);
 		/* The listener retained its context; failed start retained nothing. */
 		xrtTlsContextRelease(pContext);
-		if ( pTlsListener == NULL ) {
-			XS_ListenerSlotResourceCancel(pRuntime->pListenerSlot,
-				XS_LISTENER_RESOURCE_TLS);
-			snprintf(sErr, iErrCap, "https server '%s' listen failed (port %u)", pServer->Name, pServer->PortTLS);
-			return false;
-		}
-		if ( !XS_ListenerSlotResourceAttach(pRuntime->pListenerSlot,
-		     XS_LISTENER_RESOURCE_TLS, pTlsListener) ) {
-			snprintf(sErr, iErrCap, "https server '%s' listener closed during start",
-				pServer->Name);
-			return false;
-		}
+		if ( !listening ) return false;
 	}
 	XS_RegistryWatch(&pRuntime->tRegistry, NULL);
-	printf("[xs] server '%s' http%s %s on %s:%u", pServer->Name,
-		pRuntime->bTls ? "+https" : "",
-		bStartEndpoint ? "bound" : "prepared",
-		pServer->IP ? pServer->IP : "0.0.0.0", pServer->Port);
-	if ( pRuntime->bTls ) {
-		printf(" and %s:%u", pServer->IPTLS ? pServer->IPTLS :
-			(pServer->IP ? pServer->IP : "0.0.0.0"), pServer->PortTLS);
-	}
+	XS_StreamLogEndpoint(&endpoint, bStartEndpoint);
 	printf("\n");
 	return true;
 }

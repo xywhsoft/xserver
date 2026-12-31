@@ -146,49 +146,39 @@ def config_matrix():
 
 def listener_failure_matrix():
     """第二个 TLS endpoint 失败时，第一个 plain listener 必须完整回滚。"""
-    used = set()
-    plain_port = free_port(socket.SOCK_STREAM, used)
-    tls_blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
-        tls_blocker.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-    tls_blocker.bind(('127.0.0.1', 0))
-    tls_blocker.listen(1)
-    tls_port = int(tls_blocker.getsockname()[1])
-    config = {
-        'services': [{
-            'class': 'http', 'name': 'partial-listener',
-            'ip': '127.0.0.1', 'port': plain_port,
-            'tls': True, 'ip_tls': '127.0.0.1', 'port_tls': tls_port,
-            'host_default': {
-                'name': 'default',
-                'tls_cert': str(RELEASE / 'tls' / 'xtps_cert.pem'),
-                'tls_key': str(RELEASE / 'tls' / 'xtps_key.pem'),
-            },
-        }],
-    }
-    with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False,
-                                     encoding='utf-8') as fp:
-        json.dump(config, fp)
-        path = fp.name
-    try:
-        proc = subprocess.run(
-            [str(EXE), path], capture_output=True, text=True, encoding='utf-8',
-            timeout=20, cwd=str(RELEASE))
-        if proc.returncode != 1 or 'listen failed' not in proc.stdout + proc.stderr:
-            fail('listener/partial-tls-failure',
-                 f'exit={proc.returncode} output={(proc.stdout + proc.stderr)[-200:]}')
-        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            probe.bind(('127.0.0.1', plain_port))
-        except OSError as exc:
-            fail('listener/plain-rollback-release', str(exc))
-        finally:
-            probe.close()
-    except subprocess.TimeoutExpired:
-        fail('listener/partial-tls-failure', 'process did not fail-fast')
-    finally:
-        tls_blocker.close()
-        os.unlink(path)
+    with socket.socket() as blocker, tempfile.TemporaryDirectory(prefix='xs-bind-') as tmp:
+        if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+            blocker.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        blocker.bind(('127.0.0.1', 0))
+        blocker.listen(1)
+        tls_port = blocker.getsockname()[1]
+        path = Path(tmp) / 'xs.json'
+        for kind in ('http', 'tcp', 'ws'):
+            plain_port = free_port(socket.SOCK_STREAM, {tls_port})
+            host = {'name': 'default', 'tls_cert': str(RELEASE / 'tls' / 'xtps_cert.pem'),
+                    'tls_key': str(RELEASE / 'tls' / 'xtps_key.pem')}
+            if kind != 'http':
+                host['devfile'] = str(RELEASE / 'script' / f'{kind}_main.c')
+            config = {'services': [{
+                'class': kind, 'name': 'partial-listener', 'host_default': host,
+                'ip': '127.0.0.1', 'port': plain_port,
+                'tls': True, 'ip_tls': '127.0.0.1', 'port_tls': tls_port,
+            }]}
+            path.write_text(json.dumps(config), encoding='utf-8')
+            try:
+                proc = subprocess.run([str(EXE), str(path)], capture_output=True, text=True,
+                                      encoding='utf-8', timeout=20, cwd=str(RELEASE))
+            except subprocess.TimeoutExpired:
+                fail(f'listener/{kind}-partial-tls-failure', 'process did not fail-fast')
+                continue
+            output = proc.stdout + proc.stderr
+            if proc.returncode != 1 or f"{kind}s server 'partial-listener' listen failed" not in output:
+                fail(f'listener/{kind}-partial-tls-failure', f'exit={proc.returncode} output={output[-300:]}')
+            with socket.socket() as probe:
+                try:
+                    probe.bind(('127.0.0.1', plain_port))
+                except OSError as exc:
+                    fail(f'listener/{kind}-plain-rollback-release', str(exc))
 
 
 def tls_identity_diagnostic_matrix():
