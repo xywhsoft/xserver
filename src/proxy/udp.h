@@ -177,13 +177,17 @@ static XS_PDatagram* XS_PMapping(XS_PMap* m,xnetudp* udp,const xnetudpmessage* m
 		if ( !(msg->Meta.Flags&XNET_DGRAM_META_DESTINATION) ) return NULL;
 		local=msg->Meta.Destination;
 	}
-	for ( unsigned i=0;i<16;i++ ) hash=hash*31+msg->Remote.Address[i];
+	bool ipv4=msg->Remote.Family==XNET_FAMILY_IPV4;
+	unsigned bytes=ipv4 ? 4 : 16;
+	for ( unsigned i=0;i<bytes;i++ ) hash=hash*31+msg->Remote.Address[i];
 	XS_PDatagram** bucket=&m->buckets[hash%1024];
 	for ( XS_PDatagram* d=*bucket;d;d=d->next ) {
 		if ( d->remote.Family!=msg->Remote.Family || memcmp(d->remote.Address,msg->Remote.Address,16) )
 			continue;
+		/* The quota groups all ports and scopes for this address. */
 		++count;
-		if ( xrtNetAddrEqual(&d->remote,&msg->Remote) &&
+		if ( d->remote.Port==msg->Remote.Port &&
+		     (ipv4 || (msg->Remote.Family==XNET_FAMILY_IPV6 && d->remote.Scope==msg->Remote.Scope)) &&
 		     (!m->wildcard || xrtNetAddrEqual(&d->local,&local)) ) return d;
 	}
 	if ( count>=m->perIp || !XS_PAdmit(&g->quota->open,g->maxOpen) ) return NULL;

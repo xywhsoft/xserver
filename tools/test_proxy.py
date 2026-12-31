@@ -1858,13 +1858,15 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
                     back.recv(9000)
 
     def test_udp(self):
-        for ip in ['127.0.0.1', '0.0.0.0']:
-            with self.subTest(ip=ip), socket.socket(type=socket.SOCK_DGRAM) as back:
+        # Each quota must reject a third port without blocking existing mappings.
+        for ip, limit in [('127.0.0.1', 'max_connections'), ('0.0.0.0', 'max_connections'),
+                          ('127.0.0.1', 'max_per_ip'), ('0.0.0.0', 'max_per_ip')]:
+            with self.subTest(ip=ip, limit=limit), socket.socket(type=socket.SOCK_DGRAM) as back:
                 back.bind(('127.0.0.1', 0))
                 back.settimeout(1)
                 p = port(True)
                 options = {'endpoint': f'udp://127.0.0.1:{back.getsockname()[1]}',
-                           'max_connections': 2, 'idle_timeout': 300, 'max_datagram': 32}
+                           limit: 2, 'idle_timeout': 300, 'max_datagram': 32}
                 self.cfg['services'] = [{'name': 'udp', 'class': 'udp', 'ip': ip,
                                          'port': p, 'proxy': options}]
                 with self.running(), contextlib.ExitStack() as stack:
