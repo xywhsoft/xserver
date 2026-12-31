@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
 import socket
@@ -19,6 +20,7 @@ import time
 
 
 ROOT = Path(__file__).resolve().parent.parent
+UDP_LIMIT = 1024
 
 
 def free_port(sock_type: int, used: set[int]) -> int:
@@ -142,6 +144,18 @@ def udp_echo(port: int, payload: bytes) -> None:
         assert data == payload, data
 
 
+def udp_echo_limits(port: int) -> None:
+    """空报文可回显，超限报文不能当成合法的等长前缀回显。"""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(3)
+        sock.connect(("127.0.0.1", port))
+        sock.send(b"x" * (UDP_LIMIT + 1))
+        assert not select.select([sock], [], [], .2)[0], "truncated UDP echo"
+        for payload in (b"\xff" * UDP_LIMIT, b"", b"next"):
+            sock.send(payload)
+            assert sock.recv(UDP_LIMIT + 1) == payload
+
+
 def udp_closed_peer_burst(port: int) -> None:
     """让服务端向已经关闭的临时端口回显，覆盖 Windows ICMP reset。"""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
@@ -194,6 +208,7 @@ def write_config(path: Path, ports: dict[str, int], marker: int) -> None:
             "name": "udp-echo",
             "ip": "127.0.0.1",
             "port": ports["udp"],
+            "recv_limit": UDP_LIMIT,
             "reload_marker": marker,
             "devlang": "c",
             "devfile": "script/udp_main.c",
@@ -407,6 +422,7 @@ def main() -> int:
                 old_ws_admin = ws_open(ports["ws"], "admin.ws.example.com")
                 ws_send_expect(old_ws_admin, b"before", b"ws-admin-script")
                 udp_echo(ports["udp"], b"udp-before")
+                udp_echo_limits(ports["udp"])
                 udp_closed_peer_burst(ports["udp"])
                 time.sleep(0.25)
                 udp_echo(ports["udp"], b"udp-after-closed-peer")
@@ -496,6 +512,7 @@ def main() -> int:
                         bad_tls.sendall(b"not-a-tls-client")
                 assert http_get(ports["http"], "/configstat") == (200, "1")
                 udp_echo(ports["udp"], b"udp-after")
+                udp_echo_limits(ports["udp"])
             except BaseException as exc:
                 failure = exc
             finally:

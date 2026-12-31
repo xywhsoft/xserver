@@ -7,7 +7,7 @@
 void EventDgram(XS_HostInfo* pHost, xnetudp* pUdp, const xnetudpmessage* pMsg)
 {
 	(void)pHost;
-	if ( pMsg->Data != NULL && pMsg->Size > 0 ) {
-		(void)xrtNetUdpSendTo(pUdp, &pMsg->Remote, pMsg->Data, pMsg->Size);
-	}
+	/* 零长度是完整报文，截断的前缀不能作为原报文回显。 */
+	if ( pMsg->Flags & XNET_UDP_MESSAGE_TRUNCATED ) return;
+	(void)xrtNetUdpSendTo(pUdp, &pMsg->Remote, pMsg->Data, pMsg->Size);
 }
