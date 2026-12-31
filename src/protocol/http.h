@@ -267,7 +267,7 @@ static bool XS_HttpRespond(XS_HttpRecord* r, uint16 status, const char* type,
 {
 	unsigned char local[2048];
 	unsigned char* head = local;
-	xhttpfield fields[XS_HTTP_MAX_EXTRA_FIELDS + 3];
+	xhttpfield fields[XS_HTTP_MAX_EXTRA_FIELDS + 4];
 	size_t used = 0, size = sizeof(local);
 	char text[32];
 	size_t digits;
@@ -278,6 +278,9 @@ static bool XS_HttpRespond(XS_HttpRecord* r, uint16 status, const char* type,
 		memcpy(fields + used, extra, count * sizeof(*extra));
 		used += count;
 	}
+	/* 静态层的 405 必须声明支持的方法，保留自定义错误页已有的 Allow。 */
+	if ( status == 405 && !xrtHttpFieldGet(extra, count, XRT_STR_LITERAL("Allow")) )
+		fields[used++] = (xhttpfield){XRT_STR_LITERAL("Allow"), XRT_STR_LITERAL("GET, HEAD")};
 	xhttpversion version = r->tHead.Version == XHTTP_VERSION_1_0 ? XHTTP_VERSION_1_0 : XHTTP_VERSION_1_1;
 	if ( version == XHTTP_VERSION_1_0 && r->bKeepAlive )
 		fields[used++] = (xhttpfield){XRT_STR_LITERAL("Connection"), XRT_STR_LITERAL("keep-alive")};

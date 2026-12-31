@@ -142,7 +142,8 @@ def make_site(dir_: Path, dev_inc: str | None = None) -> None:
     hosts = [{"enabled": True, "name": f"h{i}", "host": f"h{i}.local",
               "path": "wwwroot", "devlang": "c", "devfile": "main.c"}
              for i in range(4)]
-    hosts[2]["static"] = {"headers": LARGE_HEADERS}
+    hosts[1]["static"] = {"headers": {"aLLoW": "HEAD, GET"}, "error_pages": {"405": "about.html"}}
+    hosts[2]["static"] = {"headers": LARGE_HEADERS, "error_pages": {"405": "about.html"}}
     hosts[3]["host"] += ";" + ";".join(f"alias{i:03d}.local" for i in reversed(range(128)))
     hosts[3]["static"] = {"headers": {"X-Site": "last"}, "error_pages": {"404": "about.html", "500": "about.html"}}
     hosts.insert(2, {"name": "off", "enabled": False, "host": "disabled.local"})
@@ -232,6 +233,14 @@ def main() -> int:
                       code == 200 and b"pack-index" in body)
             conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=5)
             try:
+                for host, allow in [("h0.local", "GET, HEAD"), ("h1.local", "HEAD, GET"),
+                                    ("h2.local", "GET, HEAD")]:
+                    conn.request("POST", "/index.html", b"body", {"Host": host})
+                    with conn.getresponse() as response:
+                        data = response.read()
+                        check(f"405 advertises static methods once on {host}",
+                              response.status == 405 and response.headers.get_all("Allow") == [allow]
+                              and (b"405" if host == "h0.local" else b"pack-about") in data)
                 index_body = (site / "wwwroot/index.html").read_bytes()
                 for method in ("HEAD", "GET"):
                     conn.request(method, "/index.html", headers={"Host": "h2.local"})
