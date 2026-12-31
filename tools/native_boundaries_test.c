@@ -1296,6 +1296,38 @@ static void check_write_drain(void)
 	puts("PASS write drain renews idle once and preserves a newer worker timestamp");
 }
 
+/* Model one worker publication between the activity snapshot and the decision. */
+static bool probeTakeover, probeExpired;
+static bool progress_during_probe(XS_ConnRecord* record, uint64 now, uint64* last)
+{
+	assert(*last < now);
+	registryNow = now;
+	if ( probeTakeover ) xrtAtomic32Store(&record->tApplicationIdle, 1, XMEMORY_RELEASE);
+	else XS_RegistryTouch(record);
+	return probeExpired;
+}
+
+static void check_sweep_progress(void)
+{
+	XS_ConnRegistry reg = { .iIdleMs = 40, .procExpired = progress_during_probe };
+	XS_ConnRecord conn = { .pRegistry = &reg };
+	xrtAtomic32Init(&conn.tApplicationIdle, 0);
+	xrtAtomic64Init(&conn.tLastActive, 100);
+	probeTakeover = probeExpired = false;
+	assert(XS_RegistryDue(&reg, &conn, 141) == XS_SWEEP_IDLE);
+	assert(XS_RegistryDue(&reg, &conn, 181 + XS_STREAM_DRAIN_MS) == XS_SWEEP_IDLE);
+	probeExpired = true; /* New input cannot extend a fixed protocol deadline. */
+	assert(XS_RegistryDue(&reg, &conn, 182 + XS_STREAM_DRAIN_MS) == XS_SWEEP_ABORT);
+	probeTakeover = true;
+	probeExpired = false;
+	assert(XS_RegistryDue(&reg, &conn, 223 + XS_STREAM_DRAIN_MS) == XS_SWEEP_IDLE);
+	xrtAtomic32Store(&conn.tApplicationIdle, 0, XMEMORY_RELEASE);
+	probeExpired = true;
+	reg.iIdleMs = 0;
+	assert(XS_RegistryDue(&reg, &conn, 224 + XS_STREAM_DRAIN_MS) == XS_SWEEP_IDLE);
+	puts("PASS worker progress and application takeover during timeout checks");
+}
+
 static void check_drain_deadlines(void)
 {
 	XS_ServerGeneration gen = {0};
@@ -1471,6 +1503,7 @@ int main(void)
 	check_proxy_returns();
 	check_proxy_sweep();
 	check_write_drain();
+	check_sweep_progress();
 	check_drain_deadlines();
 	check_closing_sweep();
 	check_retire_schedule(0);

@@ -216,14 +216,20 @@ static XS_SweepMode XS_RegistryDue(XS_ConnRegistry* p, XS_ConnRecord* r, uint64 
 	if ( xrtAtomic32Load(&r->tApplicationIdle, XMEMORY_ACQUIRE) ) return due;
 	/* 协议可用传输进度补充本轮的活动时间。队列排空时按快照更新，供下一轮使用。 */
 	uint64 last = p->iIdleMs ? xrtAtomic64Load(&r->tLastActive, XMEMORY_RELAXED) : 0;
-	if ( p->procExpired && p->procExpired(r, now, &last) ) return XS_SWEEP_ABORT;
-	if ( !p->iIdleMs ) return due;
-	if ( !last ) {
-		(void)xrtAtomic64CompareExchange(&r->tLastActive, &last, now, XMEMORY_RELAXED, XMEMORY_RELAXED);
-		return due;
+	bool expired = p->procExpired && p->procExpired(r, now, &last);
+	if ( !expired ) {
+		if ( !p->iIdleMs ) return due;
+		if ( !last ) {
+			(void)xrtAtomic64CompareExchange(&r->tLastActive, &last, now, XMEMORY_RELAXED, XMEMORY_RELAXED);
+			return due;
+		}
+		if ( now <= last || now - last <= p->iIdleMs ) return due;
+		/* 扫描期间 Worker 可能已续期。新活动只撤销空闲超时，保留退役决定。 */
+		if ( xrtAtomic64Load(&r->tLastActive, XMEMORY_RELAXED) > last ) return due;
 	}
-	if ( now <= last || now - last <= p->iIdleMs ) return due;
-	return now - last - p->iIdleMs >= XS_STREAM_DRAIN_MS ? XS_SWEEP_ABORT : XS_SWEEP_CLOSE;
+	/* 协议检查期间接管完成后，超时也已转交应用。 */
+	if ( xrtAtomic32Load(&r->tApplicationIdle, XMEMORY_ACQUIRE) ) return due;
+	return expired || now - last - p->iIdleMs >= XS_STREAM_DRAIN_MS ? XS_SWEEP_ABORT : XS_SWEEP_CLOSE;
 }
 
 /* 只由主线程扫描。每批最多检查 128 条、带出 32 个独立强引用。
