@@ -460,9 +460,15 @@ def retention(s):
     with s.running(ready=False):
         s.wait('probe ok service=http')
         assert not old.exists() and not large.exists() and other.is_file()
+        # Retained diagnostics can precede the current child's exit in directory order.
+        prior = s.diag / 'xs-incident-100-1-9.json'
+        prior.write_text(json.dumps({'reason': 'worker_stall', 'pid': 1, 'worker': 0}))
         fire(s.port, '/exit')
         assert s.proc.wait(timeout=6) == 1
-        assert len(s.pids()) == 1 and s.incidents()[0]['code'] == 23
+        pids = s.pids()
+        assert len(pids) == 1
+        exits = [row for row in s.incidents() if row['reason'] == 'unexpected_exit' and row['pid'] == pids[0]]
+        assert len(exits) == 1 and exits[0]['code'] == 23
 
 
 def chunked(s):
