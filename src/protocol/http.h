@@ -239,15 +239,17 @@ static bool XS_HttpPinHead(XS_HttpRecord* pRec, xnetspan span, xhttp1errorinfo* 
 	if ( span.Size >= iBytes ) {
 		const char* dst = (const char*)data;
 		memcpy(data, span.Data, iBytes);
-		memcpy(saved, h->Fields, count * sizeof(*saved));
+		const xhttpfield* fields = h->Fields;
 		h->Fields = saved;
 		h->FieldCapacity = count;
 		bool ok = XS_HttpPinView(&h->Method, span.Data, dst, iBytes) &&
 			XS_HttpPinView(&h->Target, span.Data, dst, iBytes) &&
 			XS_HttpPinView(&h->Reason, span.Data, dst, iBytes);
 		for ( size_t i = 0; ok && i < count; i++ ) {
-			ok = XS_HttpPinView(&saved[i].Name, span.Data, dst, iBytes) &&
-				XS_HttpPinView(&saved[i].Value, span.Data, dst, iBytes);
+			xhttpfield field = fields[i];
+			ok = XS_HttpPinView(&field.Name, span.Data, dst, iBytes) &&
+				XS_HttpPinView(&field.Value, span.Data, dst, iBytes);
+			saved[i] = field;
 		}
 		if ( ok ) return true;
 	} else if ( xrtNetBufPeek(XS_HttpBuffer(pRec), 0, data, iBytes) != iBytes ) return false;
