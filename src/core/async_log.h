@@ -20,7 +20,8 @@ typedef struct {
 	void (*output)(const char*,size_t);
 	uint64 dropped;
 	unsigned head, count;
-	bool stop;
+	bool stop, batch;
+	uint16 sizes[XS_LOG_SLOTS];
 	char lines[XS_LOG_SLOTS][XS_LOG_BYTES];
 } XS_LogQueue;
 
@@ -45,7 +46,7 @@ static void XS_LogWrite(bool err, const char* data, size_t len)
 static int32 XS_LogWriter(ptr data)
 {
 	XS_LogQueue* q=data;
-	char line[XS_LOG_BYTES];
+	char buffer[4*XS_LOG_BYTES];
 	for (;;) {
 		xrtMutexLock(q->lock);
 		while ( !q->count && !q->stop ) {
@@ -54,10 +55,16 @@ static int32 XS_LogWriter(ptr data)
 		if ( !q->count ) { xrtMutexUnlock(q->lock); break; }
 		uint64 dropped=q->dropped;
 		q->dropped=0;
-		size_t n=strlen(q->lines[q->head]);
-		memcpy(line,q->lines[q->head],n);
-		q->head=(q->head+1)%XS_LOG_SLOTS;
-		--q->count;
+		/* Copy only complete records already queued. Never wait to fill a batch. */
+		size_t n=0;
+		do {
+			size_t size=q->sizes[q->head];
+			if ( size>sizeof(buffer)-n ) break;
+			memcpy(buffer+n,q->lines[q->head],size);
+			n+=size;
+			q->head=(q->head+1)%XS_LOG_SLOTS;
+			--q->count;
+		} while ( q->batch && q->count );
 		xrtMutexUnlock(q->lock);
 		if ( dropped ) {
 			char warning[96];
@@ -65,7 +72,7 @@ static int32 XS_LogWriter(ptr data)
 				(unsigned long long)dropped);
 			if ( k>0 && (size_t)k<sizeof(warning) ) q->output(warning,(size_t)k);
 		}
-		q->output(line,n);
+		q->output(buffer,n);
 	}
 	return 0;
 }
@@ -90,10 +97,11 @@ static void XS_LogStop(XS_LogQueue* q)
 }
 
 /* Single writer during assembly/reload, before publishing any producers. */
-static bool XS_LogStart(XS_LogQueue* q, void (*output)(const char*,size_t))
+static bool XS_LogStart(XS_LogQueue* q, void (*output)(const char*,size_t), bool batch)
 {
 	if ( q->thread ) return true;
 	q->output=output;
+	q->batch=batch;
 	q->lock=xrtMutexCreate();
 	q->ready=xrtCondCreate();
 	if ( q->lock && q->ready ) q->thread=xrtThreadCreate(XS_LogWriter,q,0);
@@ -106,9 +114,9 @@ static void XS_LogPush(XS_LogQueue* q, const char* line, size_t n)
 	xrtMutexLock(q->lock);
 	if ( q->count>=XS_LOG_SLOTS || n>=XS_LOG_BYTES ) ++q->dropped;
 	else {
-		char* slot=q->lines[(q->head+q->count)%XS_LOG_SLOTS];
-		memcpy(slot,line,n);
-		slot[n]=0;
+		unsigned slot=(q->head+q->count)%XS_LOG_SLOTS;
+		memcpy(q->lines[slot],line,n);
+		q->sizes[slot]=(uint16)n;
 		if ( !q->count++ ) (void)xrtCondSignal(q->ready);
 	}
 	xrtMutexUnlock(q->lock);

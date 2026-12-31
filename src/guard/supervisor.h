@@ -393,8 +393,8 @@ static int XS_GRun(XS_App* app,int argc,char** argv)
 		fprintf(stderr,"[guard] diagnostics lock unavailable; use a private directory per instance\n");
 		goto done;
 	}
-	if ( !XS_LogStart(&g_GuardFileLog,XS_GFileLine) ||
-	     !XS_LogStart(&g_GuardConsoleLog,XS_GConsoleLine) ) {
+	if ( !XS_LogStart(&g_GuardFileLog,XS_GFileLine,false) ||
+	     !XS_LogStart(&g_GuardConsoleLog,XS_GConsoleLine,false) ) {
 		fprintf(stderr,"[guard] log initialization failed\n");
 		goto done;
 	}

@@ -457,9 +457,57 @@ const char* xsAppPath(void) {
 }
 bool g_XS_VfsDisabled = false;
 
+#include "src/core/async_log.h"
+
+static unsigned logLines, logWrites;
+
+static void check_log_output(const char* data, size_t n)
+{
+	static const char warning[] = "[xs] log backlog dropped=2\n";
+	if ( !logWrites++ ) {
+		assert(n == sizeof(warning)-1 && !memcmp(data, warning, n));
+		return;
+	}
+	assert(n && n <= 4*XS_LOG_BYTES);
+	while ( n ) {
+		size_t size = logLines % 2 ? XS_LOG_BYTES-1 : 23;
+		assert(n >= size && data[size-1] == '\n');
+		for ( size_t i=0; i<size-1; ++i ) assert(data[i] == 'a' + logLines%26);
+		data += size;
+		n -= size;
+		++logLines;
+	}
+}
+
+/* Preload a wrapped ring to exercise both output modes without timing assumptions. */
+static void check_log_queue(bool batch)
+{
+	static XS_LogQueue q;
+	char line[XS_LOG_BYTES];
+	logLines = logWrites = 0;
+	q.head = XS_LOG_SLOTS-1;
+	q.lock = xrtMutexCreate();
+	q.ready = xrtCondCreate();
+	assert(q.lock && q.ready);
+	q.output = check_log_output;
+	q.batch = batch;
+	q.stop = true;
+	for ( unsigned i=0; i<XS_LOG_SLOTS; ++i ) {
+		size_t n = i % 2 ? XS_LOG_BYTES-1 : 23;
+		memset(line, 'a' + i%26, n-1);
+		line[n-1] = '\n';
+		XS_LogPush(&q, line, n);
+	}
+	XS_LogPush(&q, line, 23);
+	XS_LogPush(&q, line, 23);
+	XS_LogWriter(&q);
+	assert(!q.count && !q.dropped && logLines == XS_LOG_SLOTS);
+	assert(batch ? logWrites < logLines : logWrites == logLines + 1);
+	XS_LogStop(&q);
+}
+
 /* Exercise the production guard with a synthetic mailbox and explicit times.
  * Capture incident reasons without writing dumps, starting a child or sleeping. */
-#include "src/core/async_log.h"
 #define XS_AppPath xsAppPath
 #include "src/guard/config.h"
 #undef XS_AppPath
@@ -1494,6 +1542,9 @@ int main(void)
 	assert(!XS_TextValid("a\0b", 3, 3));
 	assert(xrtMemDebugEnable(true));
 	check_generation_log();
+	check_log_queue(false);
+	check_log_queue(true);
+	puts("PASS log ring wrap, complete records, backlog counts and per-line guard output");
 	check_head_probe();
 	check_response_head();
 	check_chunked_probe();

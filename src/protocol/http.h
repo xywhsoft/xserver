@@ -1849,7 +1849,7 @@ static bool XS_HttpStartEx(
 	}
 	if ( !XS_PConfigBuild(&pRuntime->proxy,pServer,sErr,iErrCap) ) return false;
 	for ( unsigned j=0;j<pRuntime->proxy.count;++j ) {
-		if ( pRuntime->proxy.groups[j].log && !XS_LogStart(&g_ProxyLog,XS_POutputLog) ) {
+		if ( pRuntime->proxy.groups[j].log && !XS_LogStart(&g_ProxyLog,XS_POutputLog,true) ) {
 			snprintf(sErr,iErrCap,"proxy access log initialization failed");
 			return false;
 		}
