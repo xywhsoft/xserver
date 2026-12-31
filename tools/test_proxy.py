@@ -1268,6 +1268,32 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
             self.assertEqual(self.get('/large')[1], bytes(range(256))*8192)
             self.assertEqual(self.get('/eof')[1], b'bye')
 
+    def test_downstream_drain_reuse(self):
+        # Resume a large proxy response, then reuse the same stream for a
+        # different host and a second proxy request after the write queue drains.
+        shutil.copytree(Path(__file__).resolve().parents[1]/'release/tls', self.root/'tls')
+        secure = port()
+        while secure == self.front:
+            secure = port()
+        self.s.update(tls=True, ip_tls='127.0.0.1', port_tls=secure)
+        self.s['host_default'].update(tls_cert='tls/xtps_cert.pem', tls_key='tls/xtps_key.pem')
+        for packed in (False, True):
+            with self.subTest(packed=packed), self.running(packed=packed):
+                for c in (http.client.HTTPConnection('127.0.0.1', self.front, timeout=8),
+                          http.client.HTTPSConnection('127.0.0.1', secure, timeout=8,
+                                                      context=ssl._create_unverified_context())):
+                    with contextlib.closing(c):
+                        c.connect()
+                        stream = c.sock
+                        stream.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+                        c.request('GET', '/large', headers={'Host': 'api.test'})
+                        with c.getresponse() as response:
+                            self.assertEqual(response.status, 200)
+                            self.assertTrue(response.read() == bytes(range(256))*8192)
+                        self.assertEqual(self.get('/local.txt', c, 'www.test')[1], b'local')
+                        self.assertEqual(self.get('/chunks', c)[1], b'abcde')
+                        self.assertIs(c.sock, stream)
+
     def use_https_backend(self, *, defer_handshake=False):
         from test_guard import make_test_ca
         if not make_test_ca(self.root):

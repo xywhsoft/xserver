@@ -1233,13 +1233,15 @@ static void XS_PFinish(XS_PTx* t)
 	}
 }
 
-static void XS_PDrive(XS_PTx* t)
+/* A downstream write callback already pins both the record and its stream.
+ * Other callers may need to finish a transaction after the stream has closed. */
+static void XS_PDriveClient(XS_PTx* t, bool clientHeld)
 {
 	if ( t->driving ) { t->again=true; return; }
 	XS_HttpRecord* r=t->client;
-	if ( !XS_HttpRecordRetain(r) ) return;
+	if ( !clientHeld && !XS_HttpRecordRetain(r) ) return;
 	XS_PWire down=XS_PClient(r);
-	bool held=XS_PRef(down);
+	bool held=clientHeld || XS_PRef(down);
 	t->driving=true;
 	/* Either end can wake a tunnel. Check once per wake before new
 	 * input can refresh the idle clock, not between buffered fragments. */
@@ -1274,8 +1276,14 @@ static void XS_PDrive(XS_PTx* t)
 	} while ( rc!=2 && (rc==1 || t->again) );
 	if ( r->bClosed || !held || rc==2 ) XS_PFinish(t);
 	else t->driving=false;
+	if ( clientHeld ) return;
 	if ( held ) XS_PDrop(down);
 	XS_HttpRecordRelease(r);
+}
+
+static void XS_PDrive(XS_PTx* t)
+{
+	XS_PDriveClient(t,false);
 }
 
 static int XS_PStart(XS_HttpRecord* r, size_t bufferedBody)

@@ -1428,9 +1428,7 @@ static void XS_HttpDrive(XS_HttpRecord* r)
 /* 异步文件与自定义错误页的正文已处理，发送完成后再继续流水线。 */
 static void XS_HttpResumeFile(XS_HttpRecord* pRec)
 {
-	int iPump;
-	if ( pRec == NULL || pRec->iPhase != XS_HTTP_FILE ) return;
-	iPump = XS_HttpPumpFileData(pRec);
+	int iPump = XS_HttpPumpFileData(pRec);
 	if ( iPump == 0 ) return;
 	bool bClose = iPump < 0 || pRec->bSendClose;
 	if ( iPump > 0 ) XS_RegistryTouch(&pRec->tReg);
@@ -1461,26 +1459,30 @@ static void XS_HttpOnRead(xnetstream* pStream, xnetbuf* pBuffer, ptr pData)
 	XS_HttpRecordRelease(pRec);
 }
 
-static void XS_HttpOnLowWater(
-	xnetstream* pStream,
-	size_t iQueued,
-	ptr pData)
+/* 仅所属 Worker 访问请求状态。普通响应排空后无须续传。
+ * 文件和反代发送可能同步触发 Close，回调退出前同时保留记录和流。 */
+static inline void XS_HttpWritable(XS_HttpRecord* r, xnetstream* tcp, xtlsstream* tls)
 {
-	XS_HttpRecord* pRec = (XS_HttpRecord*)pData;
-
-	(void)iQueued;
-	if ( !XS_HttpRecordRetain(pRec) ) return;
-	if ( xrtNetStreamRef(pStream) != NULL ) {
-		if ( pRec->proxy ) XS_PDrive(pRec->proxy);
-		else XS_HttpResumeFile(pRec);
-		xrtNetStreamDestroy(pStream);
+	if ( !r || (!r->proxy && r->iPhase != XS_HTTP_FILE) ) return;
+	if ( !XS_HttpRecordRetain(r) ) return;
+	if ( tcp ? xrtNetStreamRef(tcp) != NULL : xrtTlsStreamRef(tls) != NULL ) {
+		if ( r->proxy ) XS_PDriveClient(r->proxy, true);
+		else XS_HttpResumeFile(r);
+		if ( tcp ) xrtNetStreamDestroy(tcp);
+		else xrtTlsStreamDestroy(tls);
 	}
-	XS_HttpRecordRelease(pRec);
+	XS_HttpRecordRelease(r);
 }
 
-static void XS_HttpOnDrain(xnetstream* pStream, ptr pData)
+static void XS_HttpOnDrain(xnetstream* stream, ptr data)
 {
-	XS_HttpOnLowWater(pStream, 0, pData);
+	XS_HttpWritable(data, stream, NULL);
+}
+
+static void XS_HttpOnLowWater(xnetstream* stream, size_t queued, ptr data)
+{
+	(void)queued;
+	XS_HttpOnDrain(stream, data);
 }
 
 static const xnetstreamevents g_XS_HttpStreamEvents = {
@@ -1538,27 +1540,14 @@ static void XS_HttpTlsOnRead(xtlsstream* pStream, const xnetbuf* pBuffer, ptr pD
 	XS_HttpRecordRelease(pRec);
 }
 
-static void XS_HttpTlsOnWritable(xtlsstream* pStream, ptr pData)
+static void XS_HttpTlsOnWritable(xtlsstream* stream, ptr data)
 {
-	XS_HttpRecord* pRec = (XS_HttpRecord*)pData;
-
-	if ( !XS_HttpRecordRetain(pRec) ) return;
-	if ( xrtTlsStreamRef(pStream) != NULL ) {
-		if ( pRec->proxy ) XS_PDrive(pRec->proxy);
-		else XS_HttpResumeFile(pRec);
-		xrtTlsStreamDestroy(pStream);
-	}
-	XS_HttpRecordRelease(pRec);
-}
-
-static void XS_HttpTlsOnDrain(xtlsstream* pStream, ptr pData)
-{
-	XS_HttpTlsOnWritable(pStream, pData);
+	XS_HttpWritable(data, NULL, stream);
 }
 
 static const xtlsstreamevents g_XS_HttpTlsStreamEvents = {
 	NULL, XS_HttpTlsOnRead, XS_HttpTlsOnEnd,
-	XS_HttpTlsOnWritable, XS_HttpTlsOnDrain, XS_HttpTlsOnClose, NULL
+	XS_HttpTlsOnWritable, XS_HttpTlsOnWritable, XS_HttpTlsOnClose, NULL
 };
 
 static bool XS_HttpTlsOnAccept(xtlslistener* pListener, xtlsstream* pStream, ptr pData)
