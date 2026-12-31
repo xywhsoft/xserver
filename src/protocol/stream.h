@@ -264,11 +264,6 @@ static void XS_StreamFree(XS_ConnRecord* r)
 
 /* 终态可能在发送 API 内同步重入。记录所有权由 Close 撤销，但脚本、
  * generation 与记录本身必须活到所有在途回调退出。 */
-static bool XS_TcpRecordRetain(XS_ConnRecord* pRecord)
-{
-	return pRecord != NULL && xrtRefRetain(&pRecord->iReferences) > 0;
-}
-
 static void XS_TcpRecordRelease(XS_ConnRecord* pRecord)
 {
 	if ( pRecord && xrtRefRelease(&pRecord->iReferences) == 0 ) XS_StreamFree(pRecord);
@@ -276,58 +271,50 @@ static void XS_TcpRecordRelease(XS_ConnRecord* pRecord)
 
 #include "../proxy/tcp.h"
 
-/* Open / Read 借用记录和流，回调内允许同步 Close。流引用在各自的
- * 入口持有，守卫仍能按入口名区分明文和 TLS。 */
-static inline void XS_TcpDispatch(XS_ConnRecord* r, bool open, xnetbuf* buffer, const char* callback)
+/* 保留原入口名供守卫诊断。脚本能修改栈上的视图，释放时只用原始流。 */
+static inline void XS_TcpDispatch(XS_ConnRecord* r, XS_PWire wire, bool open,
+	xnetbuf* buffer, const char* callback)
 {
+	if ( !r || xrtRefRetain(&r->iReferences) <= 0 ) return;
 	XS_ScriptRuntime* script = r->pScript;
 	XS_RegistryTouch(r);
-	if ( !script || (open ? !script->procEventOpen : !script->procEventData) ) return;
-
-	XS_ScriptRuntime* previous = XS_ScriptEnterAt(script, callback);
-	XS_StreamConn conn = { r->pTcp, r->pTls };
-	if ( open ) script->procEventOpen(r->pHost, &conn);
-	else script->procEventData(r->pHost, &conn, buffer);
-	XS_ScriptLeave(previous);
+	if ( script && (open ? script->procEventOpen != NULL : script->procEventData != NULL) &&
+	     XS_PRef(wire) ) {
+		XS_ScriptRuntime* previous = XS_ScriptEnterAt(script, callback);
+		XS_StreamConn conn = { wire.tcp, wire.tls };
+		if ( open ) script->procEventOpen(r->pHost, &conn);
+		else script->procEventData(r->pHost, &conn, buffer);
+		XS_ScriptLeave(previous);
+		XS_PDrop(wire);
+	}
+	XS_TcpRecordRelease(r);
 }
 
-static inline void XS_TcpClosed(XS_ConnRecord* r, xnetresult result,
+static inline void XS_TcpClosed(XS_ConnRecord* r, XS_PWire wire, xnetresult result,
 	const xerror* error, const char* callback)
 {
 	XS_ScriptRuntime* script = r->pScript;
 	if ( script && script->procEventClose ) {
 		XS_ScriptRuntime* previous = XS_ScriptEnterAt(script, callback);
-		XS_StreamConn conn = { r->pTcp, r->pTls };
+		XS_StreamConn conn = { wire.tcp, wire.tls };
 		script->procEventClose(r->pHost, &conn, result, error);
 		XS_ScriptLeave(previous);
 	}
 	XS_RegistryRemove(r->pRegistry, r);
+	XS_PDrop(wire);
+	XS_TcpRecordRelease(r);
 }
 
 /* —— 明文流事件 shim —— */
 
 static void XS_TcpOnOpen(xnetstream* pStream, ptr pData)
 {
-	if ( !XS_TcpRecordRetain(pData) ) return;
-	if ( !xrtNetStreamRef(pStream) ) {
-		XS_TcpRecordRelease(pData);
-		return;
-	}
-	XS_TcpDispatch(pData, true, NULL, __func__);
-	xrtNetStreamDestroy(pStream);
-	XS_TcpRecordRelease(pData);
+	XS_TcpDispatch(pData, (XS_PWire){ .tcp = pStream }, true, NULL, __func__);
 }
 
 static void XS_TcpOnRead(xnetstream* pStream, xnetbuf* pBuffer, ptr pData)
 {
-	if ( !XS_TcpRecordRetain(pData) ) return;
-	if ( !xrtNetStreamRef(pStream) ) {
-		XS_TcpRecordRelease(pData);
-		return;
-	}
-	XS_TcpDispatch(pData, false, pBuffer, __func__);
-	xrtNetStreamDestroy(pStream);
-	XS_TcpRecordRelease(pData);
+	XS_TcpDispatch(pData, (XS_PWire){ .tcp = pStream }, false, pBuffer, __func__);
 }
 
 static void XS_TcpOnEnd(xnetstream* pStream, ptr pData)
@@ -338,9 +325,7 @@ static void XS_TcpOnEnd(xnetstream* pStream, ptr pData)
 
 static void XS_TcpOnClose(xnetstream* pStream, xnetresult iResult, const xerror* pError, ptr pData)
 {
-	XS_TcpClosed(pData, iResult, pError, __func__);
-	xrtNetStreamDestroy(pStream);
-	XS_TcpRecordRelease(pData);
+	XS_TcpClosed(pData, (XS_PWire){ .tcp = pStream }, iResult, pError, __func__);
 }
 
 static const xnetstreamevents g_XS_TcpStreamEvents = {
@@ -398,26 +383,12 @@ static const xnetlistenerevents g_XS_TcpListenerEvents = {
 
 static void XS_TlsOnOpen(xtlsstream* pStream, ptr pData)
 {
-	if ( !XS_TcpRecordRetain(pData) ) return;
-	if ( !xrtTlsStreamRef(pStream) ) {
-		XS_TcpRecordRelease(pData);
-		return;
-	}
-	XS_TcpDispatch(pData, true, NULL, __func__);
-	xrtTlsStreamDestroy(pStream);
-	XS_TcpRecordRelease(pData);
+	XS_TcpDispatch(pData, (XS_PWire){ .tls = pStream }, true, NULL, __func__);
 }
 
 static void XS_TlsOnRead(xtlsstream* pStream, const xnetbuf* pBuffer, ptr pData)
 {
-	if ( !XS_TcpRecordRetain(pData) ) return;
-	if ( !xrtTlsStreamRef(pStream) ) {
-		XS_TcpRecordRelease(pData);
-		return;
-	}
-	XS_TcpDispatch(pData, false, (xnetbuf*)pBuffer, __func__);
-	xrtTlsStreamDestroy(pStream);
-	XS_TcpRecordRelease(pData);
+	XS_TcpDispatch(pData, (XS_PWire){ .tls = pStream }, false, (xnetbuf*)pBuffer, __func__);
 }
 
 static void XS_TlsOnEnd(xtlsstream* pStream, ptr pData)
@@ -428,9 +399,7 @@ static void XS_TlsOnEnd(xtlsstream* pStream, ptr pData)
 
 static void XS_TlsOnClose(xtlsstream* pStream, xnetresult iResult, const xerror* pError, ptr pData)
 {
-	XS_TcpClosed(pData, iResult, pError, __func__);
-	xrtTlsStreamDestroy(pStream);
-	XS_TcpRecordRelease(pData);
+	XS_TcpClosed(pData, (XS_PWire){ .tls = pStream }, iResult, pError, __func__);
 }
 
 static const xtlsstreamevents g_XS_TlsStreamEvents = {
