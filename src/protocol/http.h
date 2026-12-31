@@ -76,7 +76,6 @@ typedef struct XS_HttpHostHdrs {
 typedef struct XS_HttpRecord {
 	XS_ConnRecord		tReg;		/* 注册表链（首成员） */
 	XS_HttpRuntime*		pRuntime;
-	XS_HostInfo*		pHost;		/* 当前请求归属 */
 	uint32			iSite;
 	enum { XS_HTTP_HEAD, XS_HTTP_BODY, XS_HTTP_FILE, XS_HTTP_CLOSING, XS_HTTP_PROXY } iPhase;
 	xstrview		tPath;
@@ -566,7 +565,7 @@ static void XS_HttpServeFile(XS_HttpRecord* pRec, uint16 iStatus, const char* sN
 
 static int XS_HttpVfsEntry(XS_HttpRecord* pRec, const char* sRel)
 {
-	const char* sPath = pRec->pHost->Path;
+	const char* sPath = pRec->tReg.pHost->Path;
 	char aPack[XS_VFS_MAX_PATH_BYTES + 1];
 	if ( !XS_VfsActive() || !sPath || !*sPath || !*sRel || *sRel == '/' ) return -1;
 	const char* sApp = xsAppPath();
@@ -876,7 +875,6 @@ static void XS_HttpDiscardTlsInput(XS_HttpRecord* r)
 static void XS_HttpFinishRequestNow(XS_HttpRecord* pRec, bool bClose)
 {
 	xrtHttp1HeadInit(&pRec->tHead, NULL, 0);
-	pRec->pHost = NULL;
 	pRec->tReg.pHost = NULL;
 	pRec->iPhase = bClose ? XS_HTTP_CLOSING : XS_HTTP_HEAD;
 	pRec->bKeepAlive = false;
@@ -965,7 +963,7 @@ static bool XS_HttpDispatch(XS_HttpRecord* pRec, size_t wire)
 	bool bScript = pRuntime->arrHdrCache[pRec->iSite]->bScript;
 	/* 连接持有本代，发布后 host 的脚本直到 GenerationFinalize 才卸载。
 	 * 每次按当前请求的路由借用，只有接管才给记录单独留引用。 */
-	XS_ScriptRuntime* pScript = bScript ? pRec->pHost->Runtime : NULL;
+	XS_ScriptRuntime* pScript = bScript ? pRec->tReg.pHost->Runtime : NULL;
 	XS_HttpReq tReq;
 	XS_RequestResult eResult = XS_FALLBACK;
 	bool bClose;
@@ -974,7 +972,7 @@ static bool XS_HttpDispatch(XS_HttpRecord* pRec, size_t wire)
 	tReq.tls = pRec->tReg.pTls;
 	tReq.head = &pRec->tHead;
 	tReq.body = &pRec->tBody;
-	tReq.host = pRec->pHost;
+	tReq.host = pRec->tReg.pHost;
 	tReq.server = pRuntime->pServer;
 	if ( bScript && XS_ScriptIsRetired(pScript) ) {
 		XS_HttpErrorPage(pRec, 503);
@@ -1026,7 +1024,7 @@ static bool XS_HttpDispatch(XS_HttpRecord* pRec, size_t wire)
 	/* HTTP/1.0 只有显式协商后才能复用。XRT 已处理版本默认值与 close 优先级。 */
 	pRec->bKeepAlive = (pRec->tHead.Flags & XHTTP1_KEEP_ALIVE) != 0;
 	if ( eResult == XS_FALLBACK ) {
-		if ( pRuntime->proxy.sites && pRuntime->proxy.sites[pRec->iSite].count && !pRec->pHost->Path )
+		if ( pRuntime->proxy.sites && pRuntime->proxy.sites[pRec->iSite].count && !pRec->tReg.pHost->Path )
 			XS_HttpErrorPage(pRec,404);
 		else XS_HttpStatic(pRec);
 	}
@@ -1202,7 +1200,7 @@ static int XS_HttpBegin(XS_HttpRecord* r, const xnetbuf* buf, size_t avail)
 	xhttp1errorinfo err = {0};
 
 	r->iSite = 0;
-	r->tReg.pHost = r->pHost = rt->pDefaultHost;
+	r->tReg.pHost = rt->pDefaultHost;
 	xrtHttp1HeadInit(&r->tHead, fields, XS_HTTP_MAX_FIELDS);
 	xnetspan span;
 	xhttp1status status = XS_HttpParseHead(buf, r->tReg.pTls, avail,
@@ -1217,13 +1215,12 @@ static int XS_HttpBegin(XS_HttpRecord* r, const xnetbuf* buf, size_t avail)
 		return status == XHTTP1_FIELDS ? 431 : 500;
 	}
 	XS_VHostResult route = XS_VHostRouteHead(&rt->pGeneration->tVHosts, &r->tHead,
-		r->tHead.Version == XHTTP_VERSION_1_1, &r->pHost, &r->iSite, &r->tPath);
+		r->tHead.Version == XHTTP_VERSION_1_1, &r->tReg.pHost, &r->iSite, &r->tPath);
 	if ( route != XS_VHOST_FOUND ) {
-		r->pHost = rt->pDefaultHost;
+		r->tReg.pHost = rt->pDefaultHost;
 		r->iSite = 0;
 		return route == XS_VHOST_BAD_REQUEST ? 400 : 404;
 	}
-	r->tReg.pHost = r->pHost;
 	if ( !xrtHttp1RequestBodyPlan(&r->tHead, &r->tPlan) ) return 400;
 	int selected=XS_PSelect(r);
 	if ( selected ) return selected;
@@ -1411,7 +1408,7 @@ static bool XS_HttpAccept(XS_ListenerSlot* pSlot, xnetstream* pTcp, xtlsstream* 
 #if defined(_WIN32) && defined(SIO_TCP_INFO)
 	xrtAtomic32Init(&r->tSendProbe, XS_SEND_UNCHECKED);
 #endif
-	r->pHost = r->tReg.pHost = pRuntime->pDefaultHost;
+	r->tReg.pHost = pRuntime->pDefaultHost;
 	if ( !XS_StreamBind(&pRuntime->tRegistry, &r->tReg, &g_XS_HttpTlsStreamEvents) ) {
 		XS_HttpRecordRelease(r);
 		return false;
