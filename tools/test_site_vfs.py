@@ -142,7 +142,8 @@ def make_site(dir_: Path, dev_inc: str | None = None) -> None:
     hosts = [{"enabled": True, "name": f"h{i}", "host": f"h{i}.local",
               "path": "wwwroot", "devlang": "c", "devfile": "main.c"}
              for i in range(4)]
-    hosts[1]["static"] = {"headers": {"aLLoW": "HEAD, GET"}, "error_pages": {"405": "about.html"}}
+    hosts[1]["static"] = {"headers": {"aLLoW": "HEAD, GET"}, "error_pages": {"405": "about.html"},
+                          "index": ["about.html", "index.html"]}
     hosts[2]["static"] = {"headers": LARGE_HEADERS, "error_pages": {"405": "about.html"}}
     hosts[3]["host"] += ";" + ";".join(f"alias{i:03d}.local" for i in reversed(range(128)))
     hosts[3]["static"] = {"headers": {"X-Site": "last"}, "error_pages": {"404": "about.html", "500": "about.html"}}
@@ -305,6 +306,8 @@ def main() -> int:
             time.sleep(0.5)
             code, body = http_get("/index.html")
             check("disk override wins", code == 200 and b"disk-wins" in body)
+            check("first packed index precedes second disk candidate",
+                  b"pack-about" in http_get("/", host="h1.local")[1])
             for name in MIME_CASES:
                 (www / name).write_bytes(name.encode())
             check_mime("disk")
@@ -314,6 +317,8 @@ def main() -> int:
 
             check_live_override(www, (site / "wwwroot" / "big.js").read_bytes())
             (www / "about.html").write_bytes(b"disk-error")
+            check("disk wins for the same index candidate",
+                  http_get("/", host="h1.local") == (200, b"disk-error"))
             check("custom 404 disk override",
                   http_get("/missing.html", host="h3.local") == (404, b"disk-error"))
             (www / "about.html").unlink()
@@ -337,6 +342,8 @@ def main() -> int:
         try:
             check("valid entries still readable", wait_up(PORT) and http_get("/")[0] == 200)
             check("unreadable indexed file returns 500", http_get("/about.html")[0] == 500)
+            check("unreadable first index does not fall through to the second",
+                  http_get("/", host="h1.local")[0] == 500)
             for url, status in [("/missing", 404), ("/about.html", 500)]:
                 code, body = http_get(url, host="h3.local")
                 check(f"unreadable custom {status} falls back without recursion",
