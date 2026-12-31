@@ -687,7 +687,7 @@ static bool XS_HttpVfsServe(XS_HttpRecord* pRec, const char* sRel)
 
 static const char* XS_HttpMime(const char* sName)
 {
-	static const struct { const char* sExt; const char* sMime; } arrMime[] = {
+	static const struct { char sExt[8]; const char* sMime; } arrMime[] = {
 		{ ".html", "text/html; charset=utf-8" }, { ".htm", "text/html; charset=utf-8" },
 		{ ".css", "text/css; charset=utf-8" }, { ".js", "text/javascript; charset=utf-8" },
 		{ ".json", "application/json; charset=utf-8" }, { ".txt", "text/plain; charset=utf-8" },
@@ -697,29 +697,14 @@ static const char* XS_HttpMime(const char* sName)
 		{ ".woff", "font/woff" }, { ".woff2", "font/woff2" }, { ".mp4", "video/mp4" },
 		{ ".zip", "application/zip" },
 	};
-	size_t i;
-	size_t j;
-
-	for ( j = 0; sName[j] != '\0'; j++ ) {}
-	for ( ; j > 0 && sName[j] != '.'; j-- ) {}
-	if ( j == 0 ) {
-		return "application/octet-stream";
-	}
-	for ( i = 0; i < sizeof(arrMime) / sizeof(arrMime[0]); i++ ) {
-		const char* sLeft = sName + j;
-		const char* sRight = arrMime[i].sExt;
-		size_t k = 0;
-
-		for ( ; ; k++ ) {
-			unsigned char a = (unsigned char)sLeft[k];
-			unsigned char b = (unsigned char)sRight[k];
-
-			if ( a >= 'A' && a <= 'Z' ) a = (unsigned char)(a + ('a' - 'A'));
-			if ( b >= 'A' && b <= 'Z' ) b = (unsigned char)(b + ('a' - 'A'));
-			if ( a != b || a == 0 ) break;
-		}
-		if ( sLeft[k] == '\0' && sRight[k] == '\0' ) {
-			return arrMime[i].sMime;
+	/* 键包含点号，按表项宽度补零。只转换一次，过长的后缀不能截断匹配。 */
+	char key[sizeof(arrMime[0].sExt)] = {0};
+	size_t len = strlen(sName), n = 1;
+	while ( n < len && n < sizeof(key) && sName[len - n] != '.' ) ++n;
+	if ( n < len && n < sizeof(key) &&
+	     xrtStrLowerTo((xstrview){sName + len - n, n}, key, sizeof(key)) ) {
+		for ( size_t i = 0; i < sizeof(arrMime) / sizeof(arrMime[0]); ++i ) {
+			if ( !memcmp(key, arrMime[i].sExt, sizeof(key)) ) return arrMime[i].sMime;
 		}
 	}
 	return "application/octet-stream";

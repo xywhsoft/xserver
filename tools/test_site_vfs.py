@@ -27,6 +27,13 @@ ROOT = Path(__file__).resolve().parents[1]
 PORT = 0
 PASSED = 0
 FAILED = 0
+MIME_CASES = {
+    "bundle.min.Js": "text/javascript; charset=utf-8",
+    "face.WoFf2": "font/woff2",
+    "face.woff2extra": "application/octet-stream",
+    "image.png.bin": "application/octet-stream",
+    "readme": "application/octet-stream",
+}
 
 
 def check(name: str, cond: bool, detail: str = "") -> None:
@@ -37,6 +44,18 @@ def check(name: str, cond: bool, detail: str = "") -> None:
     else:
         FAILED += 1
         print(f"  FAIL: {name} {detail}")
+
+
+def check_mime(source: str) -> None:
+    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", PORT, timeout=5)) as conn:
+        for name, expected in MIME_CASES.items():
+            conn.request("GET", "/" + name)
+            with conn.getresponse() as response:
+                body = response.read()
+                actual = response.getheader("Content-Type")
+                check(f"{source} Content-Type for {name}",
+                      response.status == 200 and body == name.encode() and actual == expected,
+                      f"status={response.status} type={actual}")
 
 
 def run_xs(exe: Path, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
@@ -266,6 +285,9 @@ def main() -> int:
             time.sleep(0.5)
             code, body = http_get("/index.html")
             check("disk override wins", code == 200 and b"disk-wins" in body)
+            for name in MIME_CASES:
+                (www / name).write_bytes(name.encode())
+            check_mime("disk")
             code, body = http_get("/about.html")
             check("pack fallback for others",
                   code == 200 and b"pack-about" in body)
@@ -330,6 +352,8 @@ def main() -> int:
             "{ (void)req; return XS_FALLBACK; }\n", encoding="utf-8")
         large = bytes(range(256)) * 16384
         (www2 / "large.bin").write_bytes(large)
+        for name in MIME_CASES:
+            (www2 / name).write_bytes(name.encode())
         with socket.socket() as tls_sock:
             tls_sock.bind(("127.0.0.1", 0))
             tls_port = tls_sock.getsockname()[1]
@@ -360,6 +384,7 @@ def main() -> int:
                                 text=True, encoding="utf-8", errors="replace")
         try:
             check("server up without disk root", wait_up(PORT))
+            check_mime("packed")
             conn = http.client.HTTPSConnection("127.0.0.1", tls_port, timeout=8,
                                                 context=ssl._create_unverified_context())
             try:
