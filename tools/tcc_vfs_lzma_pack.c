@@ -99,28 +99,17 @@ static int write_all(const char *path, const unsigned char *data, size_t size)
     return 0;
 }
 
-int main(int argc, char **argv)
+static int pack(const char *input_path, const char *output_path, int level)
 {
-    const char *input_path;
-    const char *output_path;
     unsigned char *input;
     unsigned char *output;
     size_t input_size;
     SizeT props_size;
     SizeT packed_size;
     size_t output_capacity;
-    int level;
     CLzmaEncProps props;
     SRes result;
 
-    if (argc < 3 || argc > 4) {
-        fprintf(stderr, "usage: tcc_vfs_lzma_pack input output [level]\n");
-        return 2;
-    }
-
-    input_path = argv[1];
-    output_path = argv[2];
-    level = argc >= 4 ? atoi(argv[3]) : 9;
     if (level < 0)
         level = 0;
     if (level > 9)
@@ -177,4 +166,20 @@ int main(int argc, char **argv)
 
     free(output);
     return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc >= 4 && !strcmp(argv[1], "--batch")) {
+        if (argc % 2 != 0)
+            return 2;
+        for (int i = 2; i < argc; i += 2)
+            if (pack(argv[i], argv[i + 1], 9)) return 1;
+        return 0;
+    }
+    if (argc < 3 || argc > 4) {
+        fprintf(stderr, "usage: tcc_vfs_lzma_pack input output [level]\n");
+        return 2;
+    }
+    return pack(argv[1], argv[2], argc == 4 ? atoi(argv[3]) : 9);
 }

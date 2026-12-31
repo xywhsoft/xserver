@@ -61,6 +61,41 @@ class SiteVfsFormatTests(unittest.TestCase):
         self.assertNotIn("= xrtFileReadAll(sCertPath", tls)
 
 
+class ResourcePackingTests(unittest.TestCase):
+    def test_batch_preserves_order_and_store_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            large, tiny = folder / 'large', folder / 'tiny'
+            large.write_bytes(b'a' * 128)
+            tiny.write_bytes(b'b')
+            items = [('large', large)] * 256 + [('tiny', tiny), ('last', large)]
+
+            def pack(argv, cwd, check):
+                self.assertTrue(check)
+                self.assertEqual(argv[1], '--batch')
+                for src, dst in zip(argv[2::2], argv[3::2]):
+                    data = (cwd / src).read_bytes()
+                    (cwd / dst).write_bytes(b'z' if src == '0.in' else data + b'!')
+
+            with patch('gen_tcc_resources.subprocess.run', side_effect=pack) as run:
+                rows = list(vfs.resource_payloads(items, large, folder, False, True))
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(rows, [('large', 128, b'z')] + [('large', 128, b'a' * 128)] * 255
+                             + [('tiny', 1, b'b'), ('last', 128, b'a' * 128)])
+            self.assertEqual(set(folder.iterdir()), {large, tiny})
+
+    def test_failed_batch_preserves_previous_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / 'resources.c'
+            target.write_bytes(b'previous')
+            with patch.object(vfs, 'collect', return_value=[('test', Path(__file__))]), \
+                 patch('gen_tcc_resources.subprocess.run', side_effect=subprocess.CalledProcessError(1, 'pack')), \
+                 self.assertRaises(subprocess.CalledProcessError):
+                vfs.generate(output=target, pack_tool=Path(__file__), batch_pack=True)
+            self.assertEqual(target.read_bytes(), b'previous')
+            self.assertEqual(list(Path(tmp).iterdir()), [target])
+
+
 class ExtensionTests(unittest.TestCase):
     def test_selection(self):
         for names, expected in (

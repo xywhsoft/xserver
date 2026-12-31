@@ -56,7 +56,7 @@ GENERATOR_FORMAT = b"xs-tcc-vfs-resource-format-v3\0"
 
 
 def input_digest(items: list[tuple[str, Path]], force_store: bool) -> str:
-    """资源内容没变时跳过 268 次 LZMA 子进程和大型 C 文件重写。"""
+    """资源内容没变时跳过 LZMA 压缩和大型 C 文件重写。"""
     digest = hashlib.sha256(GENERATOR_FORMAT)
     digest.update(b"store\0" if force_store else b"lzma\0")
     digest.update(Path(__file__).read_bytes())
@@ -77,21 +77,6 @@ def input_digest(items: list[tuple[str, Path]], force_store: bool) -> str:
 def normalize_virtual_name(text: str) -> str:
     """与 tcc_vfs_normalize_key 对齐：小写、正斜杠、去首尾斜杠（资源名必须预规范化）"""
     return text.replace("\\", "/").strip("/").lower()
-
-
-def lzma_pack(data: bytes, pack_tool: Path, scratch: Path) -> bytes | None:
-    if not pack_tool.is_file():
-        raise RuntimeError(f"missing pack tool: {pack_tool}（先执行 build.bat/sh 的工具构建步骤）")
-    src = scratch / "input"
-    dst = scratch / "output"
-    src.write_bytes(data)
-    try:
-        subprocess.run([str(pack_tool), str(src), str(dst), "9"], check=True)
-        packed = dst.read_bytes()
-    finally:
-        src.unlink(missing_ok=True)
-        dst.unlink(missing_ok=True)
-    return packed if len(packed) < len(data) else None
 
 
 def collect(selected: dict | None = None,
@@ -164,9 +149,39 @@ def sdk_declarations(data: bytes) -> bytes:
             b"#define XRT_EXCLUDE_MEMORY_DEBUG 1\n#endif\n" + data.replace(marker, b""))
 
 
+def resource_payloads(items, pack_tool: Path, scratch: Path, force_store: bool, batch_pack: bool):
+    # 短相对文件名限制 Windows 命令行长度。自定义工具默认保持单文件调用。
+    width = 256 if batch_pack and not force_store else 1
+    for start in range(0, len(items), width):
+        entries, paths = [], []
+        for i, (virtual, source) in enumerate(items[start:start + width]):
+            data = source.read_bytes()
+            if virtual == "xs/xrt_decl.h":
+                data = sdk_declarations(data)
+            dst = None
+            if not force_store and len(data) > MIN_COMPRESS_SIZE:
+                src, dst = scratch / f"{i}.in", scratch / f"{i}.out"
+                src.write_bytes(data)
+                paths.extend((src, dst))
+            entries.append((virtual, data, dst))
+        if paths:
+            if not pack_tool.is_file():
+                raise RuntimeError(f"missing pack tool: {pack_tool}（先执行 build.bat/sh 的工具构建步骤）")
+            if batch_pack:
+                subprocess.run([str(pack_tool.resolve()), "--batch", *(p.name for p in paths)],
+                               cwd=scratch, check=True)
+            else:
+                subprocess.run([str(pack_tool), *map(str, paths), "9"], check=True)
+        for virtual, data, dst in entries:
+            packed = dst.read_bytes() if dst else data
+            yield virtual, len(data), packed if len(packed) < len(data) else data
+        for path in paths:
+            path.unlink(missing_ok=True)
+
+
 def generate(selected: dict | None = None, *, output: Path = OUTPUT,
              pack_tool: Path = PACK_TOOL, force_store: bool = False,
-             sysroot: Path | None = None) -> int:
+             sysroot: Path | None = None, batch_pack: bool = False) -> int:
     items = collect(selected, sysroot)
     source_hash = input_digest(items, force_store)
     marker = f"input-sha256: {source_hash}"
@@ -185,21 +200,13 @@ def generate(selected: dict | None = None, *, output: Path = OUTPUT,
     output.parent.mkdir(parents=True, exist_ok=True)
     # Each invocation owns its scratch files, including concurrent variants.
     with tempfile.TemporaryDirectory(prefix="xs-vfs-", dir=output.parent) as temp:
-        for index, (virtual, source) in enumerate(items):
-            data = source.read_bytes()
-            if virtual == "xs/xrt_decl.h":
-                data = sdk_declarations(data)
-            packed: bytes | None = None
-            method = "TCC_BUILTIN_RESOURCE_STORE"
-            if not force_store and len(data) > MIN_COMPRESS_SIZE:
-                packed = lzma_pack(data, pack_tool, Path(temp))
-                if packed is not None:
-                    method = "TCC_BUILTIN_RESOURCE_LZMA"
-            payload = packed if packed is not None else data
+        resources = resource_payloads(items, pack_tool, Path(temp), force_store, batch_pack)
+        for index, (virtual, raw, payload) in enumerate(resources):
+            method = "TCC_BUILTIN_RESOURCE_LZMA" if len(payload) < raw else "TCC_BUILTIN_RESOURCE_STORE"
             parts.append(f"static const unsigned char xs_resource_{index}[] = {{\n\t{c_bytes(payload)}\n}};")
             parts.append("")
-            rows.append((virtual, len(data), len(payload), method))
-            total_raw += len(data)
+            rows.append((virtual, raw, len(payload), method))
+            total_raw += raw
             total_packed += len(payload)
     parts.append("const TCCBuiltinResource tcc_builtin_resources[] = {")
     for index, (virtual, raw, packed_len, method) in enumerate(rows):
@@ -234,6 +241,7 @@ def main() -> int:
     parser.add_argument("--store", action="store_true", help="disable compression")
     parser.add_argument("--output", type=Path, default=OUTPUT)
     parser.add_argument("--pack-tool", type=Path, default=PACK_TOOL)
+    parser.add_argument("--batch-pack", action="store_true", help="use the bundled packer's --batch mode")
     parser.add_argument("--sysroot", type=Path, default=None,
                         help="toolchain target dir with include/ + lib/libc.a "
                              "(e.g. musl x86_64-linux-musl); embedded at virtual /xsroot")
@@ -241,7 +249,7 @@ def main() -> int:
     try:
         selected = select_extensions(args.extensions)
         return generate(selected, output=args.output.resolve(),
-                        pack_tool=args.pack_tool.resolve(), force_store=args.store,
+                        pack_tool=args.pack_tool.resolve(), force_store=args.store, batch_pack=args.batch_pack,
                         sysroot=args.sysroot.resolve() if args.sysroot else None)
     except (ValueError, OSError, RuntimeError, subprocess.CalledProcessError) as error:
         print(f"[vfs] failed: {error}", file=sys.stderr)

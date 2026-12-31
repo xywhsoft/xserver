@@ -130,12 +130,12 @@ def build(args: argparse.Namespace, selected: dict) -> Path:
         args.dry_run)
     if args.dry_run:
         gen_cmd = [sys.executable, "tools/gen_tcc_resources.py", *selected,
-             "--output", str(resources), "--pack-tool", str(packer)]
+             "--output", str(resources), "--pack-tool", str(packer), "--batch-pack"]
         if args.sysroot is not None:
             gen_cmd += ["--sysroot", str(args.sysroot)]
         run(gen_cmd, True)
     else:
-        vfs.generate(selected, output=resources, pack_tool=packer,
+        vfs.generate(selected, output=resources, pack_tool=packer, batch_pack=True,
                      sysroot=args.sysroot.resolve() if args.sysroot else None)
 
     flags = ["-I", str(ROOT / "lib"), "-I", str(ROOT / "tcc"),
