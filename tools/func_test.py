@@ -85,6 +85,9 @@ def config_matrix():
         ('dup-vhost-alias', '{"services":[{"class":"http","name":"x","port":1,"hosts":['
                             '{"name":"a","host":"same.example"},'
                             '{"name":"b","host":"SAME.EXAMPLE"}]}]}', 'duplicate virtual host alias'),
+        ('empty-vhost-alias', '{"services":[{"class":"http","name":"x","port":1,"hosts":['
+                              '{"name":"a","host":"a.example; \\t ;b.example"}]}]}',
+         'contains empty domain alias'),
     ]
     for name, text, expect in cases:
         with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False, encoding='utf-8') as fp:
@@ -499,6 +502,7 @@ XS_RequestResult RequestProc(XS_HttpReq* pReq)
             for host in s.get('hosts', []):
                 if host.get('name') == 'admin':
                     host['devfile'] = str(fixture_admin)
+                    host['host'] += ' \t; \tpanel.test\t '
         elif s.get('name') == 'ws-echo':
             # MaxHead 大于 ReadLimit，专门验证缓冲填满时不会永久 MORE。
             s['recv_limit'] = 4096
@@ -547,6 +551,9 @@ XS_RequestResult RequestProc(XS_HttpReq* pReq)
         # B1 虚拟主机路由：Host 同时选择静态根和脚本。
         s1, admin_static = local_http('/', host_header='admin.example.com')
         s_script, admin_script = local_http('/vhost', host_header='admin.example.com')
+        s_alias, alias_script = local_http('/vhost', host_header='PANEL.test:80')
+        if s_alias != 200 or b'admin script ok' not in alias_script:
+            fail('behavior/vhost-alias', f'{s_alias}/{alias_script[:40]!r}')
         s_absolute, absolute_static = local_http(
             'http://admin.example.com/', host_header='default.example.com')
         s2, default_static = local_http('/')

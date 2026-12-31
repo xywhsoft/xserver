@@ -108,20 +108,11 @@ static bool XS_VHostAddHost(
 	for ( ; ; ) {
 		const char* pEnd = strchr(pSeg, ';');
 		size_t iLen = pEnd != NULL ? (size_t)(pEnd - pSeg) : strlen(pSeg);
-		xstrview tAlias;
-
-		while ( iLen > 0 && (*pSeg == ' ' || *pSeg == '\t') ) {
-			pSeg++;
-			iLen--;
-		}
-		while ( iLen > 0 && (pSeg[iLen - 1] == ' ' || pSeg[iLen - 1] == '\t') ) {
-			iLen--;
-		}
-		if ( iLen == 0 ) {
+		xstrview tAlias = xrtHttpOwsTrim(xrtStrViewN(pSeg, iLen));
+		if ( tAlias.Size == 0 ) {
 			snprintf(sErr, iErrCap, "virtual host '%s' contains empty domain alias", pHost->Name);
 			return false;
 		}
-		tAlias = xrtStrViewN(pSeg, iLen);
 		if ( !XS_VHostAliasAdd(pTable, iSite, tAlias, sErr, iErrCap) ) return false;
 		if ( pEnd == NULL ) break;
 		pSeg = pEnd + 1;
@@ -170,8 +161,10 @@ static uint32 XS_VHostFind(const XS_VHostTable* pTable, xstrview tName)
 {
 	uint32 lo = 0, hi = pTable->iAliasCount;
 	if ( hi <= 32 ) {
-		for ( uint32 i = 0; i < hi; i++ )
-			if ( xrtHttpHostEqual(pTable->pAliases[i].tName, tName) ) return pTable->pAliases[i].iSite;
+		for ( uint32 i = 0; i < hi; i++ ) {
+			const XS_VHostAlias* p = &pTable->pAliases[i];
+			if ( p->tName.Size == tName.Size && xrtHttpHostEqual(p->tName, tName) ) return p->iSite;
+		}
 		return 0;
 	}
 	while ( lo < hi ) {
