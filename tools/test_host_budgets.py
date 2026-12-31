@@ -180,6 +180,34 @@ def rejected_fragment(exe, packed):
             assert receive_frame(second) == (2, b'c'*4096)
 
 
+def abort_in_callback(exe, packed):
+    # A script may still read its borrowed payload after aborting its stream.
+    source = r'''
+#include <xsbase.h>
+static bool intact;
+void WsBinary(XS_HostInfo* host, xwsstream* ws, xbytesview data) {
+    (void)host;
+    if (data.Size && data.Data[0] == '!') {
+        intact = false;
+        (void)xrtWsStreamAbort(ws);
+        for (size_t i = 0; i < data.Size; ++i) if (data.Data[i] != '!') return;
+        intact = true;
+    } else if (intact) (void)xrtWsStreamSend(ws, XWS_OPCODE_BINARY, data);
+}
+'''
+    with ws_site(exe, packed, process=4096, service=4096, message=4096, workers=1, source=source) as port:
+        with connect_ws(port) as probe:
+            for size in (128, 4096):
+                with connect_ws(port) as peer:
+                    peer.sendall(encoded_frame(2, b'!' * 64, False) + encoded_frame(0, b'!' * (size-64)))
+                    try:
+                        assert peer.recv(1) == b''
+                    except ConnectionResetError:
+                        pass
+                send_frame(probe, 2, b'x' * 4096)
+                assert receive_frame(probe) == (2, b'x' * 4096)
+
+
 def bounded_growth(exe, packed):
     # A power-of-two allocation would exceed the remaining process budget.
     for limit in (513, 6000):
@@ -542,6 +570,9 @@ def main():
     for packed in (False, True):
         rejected_fragment(exe, packed)
     print('PASS rejected WS fragments release memory before close acknowledgement')
+    for packed in (False, True):
+        abort_in_callback(exe, packed)
+    print('PASS WS callbacks retain their payload through abort and return the full budget')
     for packed in (False, True):
         bounded_growth(exe, packed)
     print('PASS WS growth respects actual payload and both memory ceilings')

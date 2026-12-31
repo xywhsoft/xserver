@@ -573,11 +573,13 @@ static const xtlsstreamevents g_XS_WsTlsTransportEvents = {
  * WS 流事件（消息整条投递）
  * ============================================================ */
 
+/* XRT 在所属 Worker 串行派发并持有流。Begin/Data 只累积数据，
+ * 可能同步重入 Close 的拒收和脚本调用才额外持有连接与流。 */
 static void XS_WsOnMessageBegin(xwsstream* pStream, const xwsmessageinfo* pInfo, ptr pData)
 {
 	XS_WsConn* pConn = (XS_WsConn*)pData;
 
-	if ( !XS_WsStreamCallbackEnter(pConn, pStream) ) return;
+	(void)pStream;
 	XS_RegistryTouch(&pConn->tReg);
 	pConn->iMsgSize = 0;
 	pConn->iMsgOpcode = pInfo->Opcode;
@@ -597,7 +599,6 @@ static void XS_WsOnMessageBegin(xwsstream* pStream, const xwsmessageinfo* pInfo,
 	pConn->bSkipMessage = !script ||
 		!((pInfo->Opcode == XWS_OPCODE_TEXT && script->procWsText) ||
 		  (pInfo->Opcode == XWS_OPCODE_BINARY && script->procWsBinary));
-	XS_WsStreamCallbackLeave(pConn, pStream);
 }
 
 /* 消息已无法投递，先归还累积缓冲。对端可能迟迟不确认关闭。 */
@@ -605,7 +606,9 @@ static void XS_WsRejectMessage(XS_WsConn* pConn, xwsstream* pStream, uint16 code
 {
 	pConn->bSkipMessage = true;
 	XS_WsMessageFree(pConn);
+	if ( !XS_WsStreamCallbackEnter(pConn, pStream) ) return;
 	(void)xrtWsStreamClose(pStream, code, reason);
+	XS_WsStreamCallbackLeave(pConn, pStream);
 }
 
 /* 只在新数据超出当前容量时调用。短消息按已接收字节计费，
@@ -682,20 +685,17 @@ static void XS_WsOnMessageData(xwsstream* pStream, xbytesview Data, ptr pData)
 {
 	XS_WsConn* pConn = (XS_WsConn*)pData;
 
-	if ( !XS_WsStreamCallbackEnter(pConn, pStream) ) return;
 	XS_RegistryTouch(&pConn->tReg);
-	if ( pConn->bSkipMessage || !Data.Size ) goto Done;
+	if ( pConn->bSkipMessage || !Data.Size ) return;
 	size_t limit = pConn->message.limit;
 	if ( pConn->iMsgSize > limit || Data.Size > limit - pConn->iMsgSize ) {
 		XS_WsRejectMessage(pConn, pStream, 1009, XRT_STR_LITERAL("message too big"));
-		goto Done;
+		return;
 	}
 	size_t needed = pConn->iMsgSize + Data.Size;
-	if ( needed > pConn->iMsgCap && !XS_WsGrowMessage(pConn, pStream, needed) ) goto Done;
+	if ( needed > pConn->iMsgCap && !XS_WsGrowMessage(pConn, pStream, needed) ) return;
 	memcpy(pConn->pMsg + pConn->iMsgSize, Data.Data, Data.Size);
 	pConn->iMsgSize = needed;
-Done:
-	XS_WsStreamCallbackLeave(pConn, pStream);
 }
 
 static void XS_WsOnMessageEnd(xwsstream* pStream, ptr pData)
