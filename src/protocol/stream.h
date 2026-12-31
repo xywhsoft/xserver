@@ -34,18 +34,20 @@ typedef struct XS_TcpRuntime {
 
 /* Custom 旋钮只读（不弹出，键仍留给应用读取）。
  * 文档化的资源上限一律为非负整数；类型错误不能静默退回默认值。 */
-static bool XS_CustomReadUInt(
+static bool XS_CustomReadUIntDefault(
 	xvalue* pCustom,
 	const char* sKey,
 	uint64* pOut,
+	uint64 iDefault,
 	char* sErr,
 	size_t iErrCap)
 {
 	xvalue* pVal = (pCustom != NULL) ? xrtValueObjectGet(pCustom, xrtStrViewN(sKey, strlen(sKey))) : NULL;
 	int64 iValue = 0;
 
-	*pOut = 0;
-	if ( pVal == NULL ) return true;
+	/* 只有缺失时才取默认值，显式 0 仍可关闭超时。 */
+	*pOut = pVal ? 0 : iDefault;
+	if ( !pVal ) return true;
 	if ( !xrtValueGetInt(pVal, &iValue) ) {
 		snprintf(sErr, iErrCap, "custom field '%s' expect int", sKey);
 		return false;
@@ -61,23 +63,14 @@ static bool XS_CustomReadUInt(
 /* idle_timeout 缺省值（毫秒）：未配置即保护，显式 0 才是关闭。 */
 #define XS_IDLE_TIMEOUT_DEFAULT_MS	UINT64_C(120000)
 
-/* 键缺失取缺省；显式 0 保留原语义（关闭），不回退缺省。 */
-static bool XS_CustomReadUIntDefault(
+static bool XS_CustomReadUInt(
 	xvalue* pCustom,
 	const char* sKey,
 	uint64* pOut,
-	uint64 iDefault,
 	char* sErr,
 	size_t iErrCap)
 {
-	xvalue* pVal = (pCustom != NULL) ? xrtValueObjectGet(pCustom,
-		xrtStrViewN(sKey, strlen(sKey))) : NULL;
-
-	if ( pVal == NULL ) {
-		*pOut = iDefault;
-		return true;
-	}
-	return XS_CustomReadUInt(pCustom, sKey, pOut, sErr, iErrCap);
+	return XS_CustomReadUIntDefault(pCustom, sKey, pOut, 0, sErr, iErrCap);
 }
 
 /* recv_limit 是缓冲硬上限；当它小于 xrt 默认单次读取块时，同步缩小
@@ -87,12 +80,6 @@ static void XS_StreamApplyReceiveLimit(xnetstreamconfig* pConfig, size_t iLimit)
 	if ( pConfig == NULL || iLimit == 0 ) return;
 	pConfig->ReadLimit = iLimit;
 	if ( pConfig->ReadSize > iLimit ) pConfig->ReadSize = iLimit;
-}
-
-static void XS_TcpConnView(XS_ConnRecord* pRecord, XS_StreamConn* pConn)
-{
-	pConn->tcp = pRecord->pTcp;
-	pConn->tls = pRecord->pTls;
 }
 
 /* 先做连接准入，再分配协议记录。tReg 是 HTTP/WS 的首成员。 */
@@ -149,56 +136,58 @@ static void XS_TcpRecordRelease(XS_ConnRecord* pRecord)
 
 #include "../proxy/tcp.h"
 
+/* Open / Read 借用记录和流，回调内允许同步 Close。流引用在各自的
+ * 入口持有，守卫仍能按入口名区分明文和 TLS。 */
+static inline void XS_TcpDispatch(XS_ConnRecord* r, bool open, xnetbuf* buffer, const char* callback)
+{
+	XS_ScriptRuntime* script = r->pScript;
+	XS_RegistryTouch(r);
+	if ( !script || (open ? !script->procEventOpen : !script->procEventData) ) return;
+
+	XS_ScriptRuntime* previous = XS_ScriptEnterAt(script, callback);
+	XS_StreamConn conn = { r->pTcp, r->pTls };
+	if ( open ) script->procEventOpen(r->pHost, &conn);
+	else script->procEventData(r->pHost, &conn, buffer);
+	XS_ScriptLeave(previous);
+}
+
+static inline void XS_TcpClosed(XS_ConnRecord* r, xnetresult result,
+	const xerror* error, const char* callback)
+{
+	XS_ScriptRuntime* script = r->pScript;
+	if ( script && script->procEventClose ) {
+		XS_ScriptRuntime* previous = XS_ScriptEnterAt(script, callback);
+		XS_StreamConn conn = { r->pTcp, r->pTls };
+		script->procEventClose(r->pHost, &conn, result, error);
+		XS_ScriptLeave(previous);
+	}
+	XS_RegistryRemove(r->pRegistry, r);
+}
+
 /* —— 明文流事件 shim —— */
 
 static void XS_TcpOnOpen(xnetstream* pStream, ptr pData)
 {
-	XS_ConnRecord* pRecord = (XS_ConnRecord*)pData;
-	XS_StreamConn tConn;
-	XS_ScriptRuntime* pScript;
-
-	if ( !XS_TcpRecordRetain(pRecord) ) return;
-	if ( xrtNetStreamRef(pStream) == NULL ) {
-		XS_TcpRecordRelease(pRecord);
+	if ( !XS_TcpRecordRetain(pData) ) return;
+	if ( !xrtNetStreamRef(pStream) ) {
+		XS_TcpRecordRelease(pData);
 		return;
 	}
-	pScript = pRecord->pScript;
-
-	XS_RegistryTouch(pRecord);
-	if ( pScript != NULL && pScript->procEventOpen != NULL ) {
-		XS_ScriptRuntime* pPrevious = XS_ScriptEnter(pScript);
-
-		XS_TcpConnView(pRecord, &tConn);
-		pScript->procEventOpen(pRecord->pHost, &tConn);
-		XS_ScriptLeave(pPrevious);
-	}
+	XS_TcpDispatch(pData, true, NULL, __func__);
 	xrtNetStreamDestroy(pStream);
-	XS_TcpRecordRelease(pRecord);
+	XS_TcpRecordRelease(pData);
 }
 
 static void XS_TcpOnRead(xnetstream* pStream, xnetbuf* pBuffer, ptr pData)
 {
-	XS_ConnRecord* pRecord = (XS_ConnRecord*)pData;
-	XS_StreamConn tConn;
-	XS_ScriptRuntime* pScript;
-
-	if ( !XS_TcpRecordRetain(pRecord) ) return;
-	if ( xrtNetStreamRef(pStream) == NULL ) {
-		XS_TcpRecordRelease(pRecord);
+	if ( !XS_TcpRecordRetain(pData) ) return;
+	if ( !xrtNetStreamRef(pStream) ) {
+		XS_TcpRecordRelease(pData);
 		return;
 	}
-	pScript = pRecord->pScript;
-
-	XS_RegistryTouch(pRecord);
-	if ( pScript != NULL && pScript->procEventData != NULL ) {
-		XS_ScriptRuntime* pPrevious = XS_ScriptEnter(pScript);
-
-		XS_TcpConnView(pRecord, &tConn);
-		pScript->procEventData(pRecord->pHost, &tConn, pBuffer);
-		XS_ScriptLeave(pPrevious);
-	}
+	XS_TcpDispatch(pData, false, pBuffer, __func__);
 	xrtNetStreamDestroy(pStream);
-	XS_TcpRecordRelease(pRecord);
+	XS_TcpRecordRelease(pData);
 }
 
 static void XS_TcpOnEnd(xnetstream* pStream, ptr pData)
@@ -209,20 +198,9 @@ static void XS_TcpOnEnd(xnetstream* pStream, ptr pData)
 
 static void XS_TcpOnClose(xnetstream* pStream, xnetresult iResult, const xerror* pError, ptr pData)
 {
-	XS_ConnRecord* pRecord = (XS_ConnRecord*)pData;
-	XS_StreamConn tConn;
-	XS_ScriptRuntime* pScript = pRecord->pScript;
-
-	if ( pScript != NULL && pScript->procEventClose != NULL ) {
-		XS_ScriptRuntime* pPrevious = XS_ScriptEnter(pScript);
-
-		XS_TcpConnView(pRecord, &tConn);
-		pScript->procEventClose(pRecord->pHost, &tConn, iResult, pError);
-		XS_ScriptLeave(pPrevious);
-	}
-	XS_RegistryRemove(pRecord->pRegistry, pRecord);
+	XS_TcpClosed(pData, iResult, pError, __func__);
 	xrtNetStreamDestroy(pStream);
-	XS_TcpRecordRelease(pRecord);
+	XS_TcpRecordRelease(pData);
 }
 
 static const xnetstreamevents g_XS_TcpStreamEvents = {
@@ -280,52 +258,26 @@ static const xnetlistenerevents g_XS_TcpListenerEvents = {
 
 static void XS_TlsOnOpen(xtlsstream* pStream, ptr pData)
 {
-	XS_ConnRecord* pRecord = (XS_ConnRecord*)pData;
-	XS_StreamConn tConn;
-	XS_ScriptRuntime* pScript;
-
-	if ( !XS_TcpRecordRetain(pRecord) ) return;
-	if ( xrtTlsStreamRef(pStream) == NULL ) {
-		XS_TcpRecordRelease(pRecord);
+	if ( !XS_TcpRecordRetain(pData) ) return;
+	if ( !xrtTlsStreamRef(pStream) ) {
+		XS_TcpRecordRelease(pData);
 		return;
 	}
-	pScript = pRecord->pScript;
-
-	XS_RegistryTouch(pRecord);
-	if ( pScript != NULL && pScript->procEventOpen != NULL ) {
-		XS_ScriptRuntime* pPrevious = XS_ScriptEnter(pScript);
-
-		XS_TcpConnView(pRecord, &tConn);
-		pScript->procEventOpen(pRecord->pHost, &tConn);
-		XS_ScriptLeave(pPrevious);
-	}
+	XS_TcpDispatch(pData, true, NULL, __func__);
 	xrtTlsStreamDestroy(pStream);
-	XS_TcpRecordRelease(pRecord);
+	XS_TcpRecordRelease(pData);
 }
 
 static void XS_TlsOnRead(xtlsstream* pStream, const xnetbuf* pBuffer, ptr pData)
 {
-	XS_ConnRecord* pRecord = (XS_ConnRecord*)pData;
-	XS_StreamConn tConn;
-	XS_ScriptRuntime* pScript;
-
-	if ( !XS_TcpRecordRetain(pRecord) ) return;
-	if ( xrtTlsStreamRef(pStream) == NULL ) {
-		XS_TcpRecordRelease(pRecord);
+	if ( !XS_TcpRecordRetain(pData) ) return;
+	if ( !xrtTlsStreamRef(pStream) ) {
+		XS_TcpRecordRelease(pData);
 		return;
 	}
-	pScript = pRecord->pScript;
-
-	XS_RegistryTouch(pRecord);
-	if ( pScript != NULL && pScript->procEventData != NULL ) {
-		XS_ScriptRuntime* pPrevious = XS_ScriptEnter(pScript);
-
-		XS_TcpConnView(pRecord, &tConn);
-		pScript->procEventData(pRecord->pHost, &tConn, (xnetbuf*)pBuffer);	/* 仅 Peek；tcps 消费走 xrtTlsStreamConsume */
-		XS_ScriptLeave(pPrevious);
-	}
+	XS_TcpDispatch(pData, false, (xnetbuf*)pBuffer, __func__);
 	xrtTlsStreamDestroy(pStream);
-	XS_TcpRecordRelease(pRecord);
+	XS_TcpRecordRelease(pData);
 }
 
 static void XS_TlsOnEnd(xtlsstream* pStream, ptr pData)
@@ -336,20 +288,9 @@ static void XS_TlsOnEnd(xtlsstream* pStream, ptr pData)
 
 static void XS_TlsOnClose(xtlsstream* pStream, xnetresult iResult, const xerror* pError, ptr pData)
 {
-	XS_ConnRecord* pRecord = (XS_ConnRecord*)pData;
-	XS_StreamConn tConn;
-	XS_ScriptRuntime* pScript = pRecord->pScript;
-
-	if ( pScript != NULL && pScript->procEventClose != NULL ) {
-		XS_ScriptRuntime* pPrevious = XS_ScriptEnter(pScript);
-
-		XS_TcpConnView(pRecord, &tConn);
-		pScript->procEventClose(pRecord->pHost, &tConn, iResult, pError);
-		XS_ScriptLeave(pPrevious);
-	}
-	XS_RegistryRemove(pRecord->pRegistry, pRecord);
+	XS_TcpClosed(pData, iResult, pError, __func__);
 	xrtTlsStreamDestroy(pStream);
-	XS_TcpRecordRelease(pRecord);
+	XS_TcpRecordRelease(pData);
 }
 
 static const xtlsstreamevents g_XS_TlsStreamEvents = {
