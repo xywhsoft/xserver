@@ -290,6 +290,25 @@ static void check_paths(void)
 	assert(!XS_VfsArchivePathValid(long_path, sizeof(long_path)));
 }
 
+static void check_lookup(void)
+{
+	XS_VfsEntry entries[] = { { .sPath = ".hidden" }, { .sPath = "a/b" }, { .sPath = "b" } };
+	char padded[XS_VFS_MAX_PATH_BYTES + 2];
+	assert(XS_VfsLookup("a/b") == -1);
+	g_XS_Vfs.pEntries = entries;
+	g_XS_Vfs.Header.EntryCount = 3;
+	g_XS_Vfs.bActive = true;
+	assert(XS_VfsLookup("/.hidden") == 0 && XS_VfsLookup("b") == 2);
+	assert(XS_VfsLookup("///a//b/") == 1);
+	assert(XS_VfsLookup(NULL) == -1 && XS_VfsLookup("///") == -1);
+	assert(XS_VfsLookup("a\\b") == -1 && XS_VfsLookup("a/./b") == -1);
+	assert(XS_VfsLookup("a/../b") == -1 && XS_VfsLookup("A/b") == -1);
+	memset(padded, '/', sizeof(padded));
+	memcpy(padded + sizeof(padded) - 4, "a/b", 4);
+	assert(XS_VfsLookup(padded) == -1 && XS_VfsLookup(padded + 1) == 1);
+	memset(&g_XS_Vfs, 0, sizeof(g_XS_Vfs));
+}
+
 static void check_compressed_entry_read(void)
 {
 	static const uint8_t compressed[] = {
@@ -342,6 +361,7 @@ int main(void)
 	check_walk();
 	check_read();
 	check_paths();
+	check_lookup();
 	check_compressed_entry_read();
 	puts("PASS native pack I/O, canonical paths and single-read VFS compressed input");
 	return 0;

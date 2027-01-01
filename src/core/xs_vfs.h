@@ -179,7 +179,7 @@ static bool XS_VfsReadAt(uint64_t uOffset, void* pBuffer, size_t iSize)
 }
 
 /* ------------------------------------------------------------------ */
-/* 路径规范：拒绝绝对/反斜杠/.. 段；压缩重复斜杠；返回 malloc 副本或 NULL */
+/* 归档路径校验                                                        */
 /* ------------------------------------------------------------------ */
 
 /* Archive entries must already be canonical. Validate a bounded byte span
@@ -201,20 +201,6 @@ static bool XS_VfsArchivePathValid(const char* sPath, size_t iLength)
 		}
 	}
 	return true;
-}
-
-static bool XS_VfsNormalizePath(const char* sPath, char* sOut)
-{
-	size_t j = 0;
-	if ( !sPath ) return false;
-	for ( size_t i = 0; sPath[i]; i++ ) {
-		if ( i >= XS_VFS_MAX_PATH_BYTES ) return false;
-		if ( sPath[i] == '/' && (!j || sOut[j - 1] == '/') ) continue;
-		sOut[j++] = sPath[i];
-	}
-	if ( j && sOut[j - 1] == '/' ) j--;
-	sOut[j] = 0;
-	return XS_VfsArchivePathValid(sOut, j);
 }
 
 /* ------------------------------------------------------------------ */
@@ -400,9 +386,20 @@ uint64_t XS_VfsEntrySize(int iEntry)
 int XS_VfsLookup(const char* sRelPath)
 {
 	char sNorm[XS_VFS_MAX_PATH_BYTES + 1];
+	size_t n = 0;
 	int iLow, iHigh;
 
-	if ( !g_XS_Vfs.bActive || !XS_VfsNormalizePath(sRelPath, sNorm) ) return -1;
+	if ( !g_XS_Vfs.bActive || !sRelPath ) return -1;
+	/* 装载时已校验所有索引键，精确匹配不会命中含反斜杠或 .、.. 段的路径。
+	 * 查询时只需限制原始长度并合并分隔符，保留前后斜杠的兼容语义。 */
+	for ( size_t i = 0; sRelPath[i]; ++i ) {
+		if ( i >= XS_VFS_MAX_PATH_BYTES ) return -1;
+		if ( sRelPath[i] == '/' && (!n || sNorm[n - 1] == '/') ) continue;
+		sNorm[n++] = sRelPath[i];
+	}
+	if ( !n ) return -1;
+	if ( sNorm[n - 1] == '/' ) --n;
+	sNorm[n] = 0;
 	iLow = 0;
 	iHigh = (int)g_XS_Vfs.Header.EntryCount - 1;
 	while ( iLow <= iHigh ) {
