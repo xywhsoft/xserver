@@ -243,9 +243,13 @@ def tls_static_large_matrix():
         return
     with tempfile.TemporaryDirectory(prefix='xs-tls-static-') as temp_dir:
         temp_root = Path(temp_dir)
-        expected = b't' * (4 * 1024 * 1024)
-        (temp_root / 'large.bin').write_bytes(expected)
-        (temp_root / 'next.txt').write_bytes(b'next-response')
+        data = bytes(i % 251 for i in range(4 * 1024 * 1024))
+        block = 64 * 1024
+        files = {'large.bin': data, 'next.txt': b'next-response', 'empty.bin': b'',
+                 'short.bin': data[:block - 1], 'exact.bin': data[:block],
+                 'over.bin': data[:block + 1], 'tiny.bin': data[:1]}
+        for name, payload in files.items():
+            (temp_root / name).write_bytes(payload)
         config_path = temp_root / 'xs.json'
         config_path.write_text(json.dumps({'services': [{
             'class': 'http', 'name': 'tls-static',
@@ -267,19 +271,18 @@ def tls_static_large_matrix():
             context = ssl._create_unverified_context()
             conn = http.client.HTTPSConnection(
                 '127.0.0.1', tls_port, timeout=20, context=context)
-            conn.request('GET', '/large.bin')
-            response = conn.getresponse()
-            body = response.read()
-            conn.request('GET', '/next.txt')
-            next_response = conn.getresponse()
-            next_body = next_response.read()
-            conn.close()
-            if response.status != 200 or body != expected:
-                fail('tls/static-large-complete',
-                     f'status={response.status} bytes={len(body)}')
-            if next_response.status != 200 or next_body != b'next-response':
-                fail('tls/static-large-keepalive',
-                     f'status={next_response.status} body={next_body!r}')
+            conn.connect()
+            original = conn.sock
+            try:
+                for name, expected in files.items():
+                    conn.request('GET', '/' + name)
+                    response = conn.getresponse()
+                    body = response.read()
+                    if response.status != 200 or body != expected or conn.sock is not original:
+                        fail('tls/static-keepalive', f'{name} status={response.status} '
+                             f'bytes={len(body)} reused={conn.sock is original}')
+            finally:
+                conn.close()
         except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
             fail('tls/static-large', str(exc))
         finally:
