@@ -905,10 +905,6 @@ static void XS_WsUnit(void* data)
 			XS_WsClearCache(pRuntime, &pRuntime->pCaches[i].slots[j]);
 	xrtFree(pRuntime->pCaches);
 	XS_TlsTableUnit(&pRuntime->tTls);
-	if ( pRuntime->pListenerSlot != NULL ) {
-		XS_ListenerSlotDestroyEmpty(pRuntime->pListenerSlot);
-		pRuntime->pListenerSlot = NULL;
-	}
 	XS_RegistryUnit(&pRuntime->tRegistry);
 	xrtFree(pRuntime);
 }

@@ -284,7 +284,6 @@ static void XS_RudpUnit(void* data)
 	if ( runtime == NULL ) return;
 	XS_ScriptRelease(runtime->Script);
 	XS_RudpTransportRelease(runtime->Transport);
-	if ( runtime->Slot != NULL ) XS_ListenerSlotDestroyEmpty(runtime->Slot);
 	xrtFree(runtime);
 }
 

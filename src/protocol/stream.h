@@ -519,10 +519,6 @@ static void XS_TcpUnit(void* data)
 	XS_PUnshare(pRuntime->proxy.quota);
 	XS_RegistryUnit(&pRuntime->tRegistry);
 	XS_TlsTableUnit(&pRuntime->tTls);
-	if ( pRuntime->pListenerSlot != NULL ) {
-		XS_ListenerSlotDestroyEmpty(pRuntime->pListenerSlot);
-		pRuntime->pListenerSlot = NULL;
-	}
 	xrtFree(pRuntime);
 }
 

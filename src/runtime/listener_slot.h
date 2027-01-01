@@ -139,25 +139,6 @@ static void XS_ListenerSlotResourceCancel(
 	XS_GenerationRelease(pGeneration);
 }
 
-/* 只用于尚未创建任何监听资源的候选/失败路径。 */
-static void XS_ListenerSlotDestroyEmpty(XS_ListenerSlot* pSlot)
-{
-	bool bFree = false;
-
-	if ( pSlot == NULL ) return;
-	xrtMutexLock(pSlot->pLock);
-	if ( pSlot->bOwner && pSlot->iResources == 0 ) {
-		pSlot->bOwner = false;
-		pSlot->bClosing = true;
-		pSlot->bAccepting = false;
-		pSlot->pRuntime = NULL;
-		pSlot->pTlsContext = NULL;
-		bFree = true;
-	}
-	xrtMutexUnlock(pSlot->pLock);
-	if ( bFree ) XS_ListenerSlotFree(pSlot);
-}
-
 /* Accept 先进 topology 读侧再进槽位：reload-all 在 topology 写锁内
  * 切换所有槽位与公开数组，因此任一 Accept 只会看到完整旧版或完整新版。
  * 返回时连接已经精确持有选中 generation。 */
@@ -288,7 +269,8 @@ static bool XS_ListenerSlotHandoff(
 }
 
 /* Stop 先撤销 runtime owner 并封槽，再在锁外关闭返回的 native handles。
- * slot 由尚未终态的 resource refs 保持；异常 Close 已经清掉的 handle 不会二次关闭。 */
+ * 启动失败也会经过 Stop。空槽在这里释放，有资源的槽位留到最后一个 Close。
+ * 异常 Close 已经清掉的 handle 不会二次关闭。 */
 static bool XS_ListenerSlotBeginClose(
 	XS_ListenerSlot* pSlot,
 	void* pExpectedRuntime,

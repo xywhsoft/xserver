@@ -1876,10 +1876,6 @@ static void XS_HttpUnit(void* data)
 	XS_HttpHdrCacheUnit(pRuntime);
 	XS_PConfigFree(&pRuntime->proxy);
 	XS_TlsTableUnit(&pRuntime->tTls);
-	if ( pRuntime->pListenerSlot != NULL ) {
-		XS_ListenerSlotDestroyEmpty(pRuntime->pListenerSlot);
-		pRuntime->pListenerSlot = NULL;
-	}
 	xrtFree(pRuntime);
 }
 

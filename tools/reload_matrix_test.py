@@ -513,6 +513,27 @@ def main() -> int:
                 assert http_get(ports["http"], "/configstat") == (200, "1")
                 udp_echo(ports["udp"], b"udp-after")
                 udp_echo_limits(ports["udp"])
+
+                # A late UDP bind failure must roll back both new TCP listeners.
+                changed = dict(ports, tcp=free_port(socket.SOCK_STREAM, used_ports),
+                               tcps=free_port(socket.SOCK_STREAM, used_ports))
+                with socket.socket(type=socket.SOCK_DGRAM) as held:
+                    if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                        held.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                    held.bind(("127.0.0.1", 0))
+                    changed["udp"] = held.getsockname()[1]
+                    write_config(app / "xs.json", changed, 2)
+                    result = wait_reload(ports["http"], submit_reload(ports["http"], "/reload-all"))
+                    assert result["status"] == "failed" and "'udp-echo' bind failed" in result["message"], result
+                    assert http_get(ports["http"], "/configstat") == (200, "1")
+                    udp_echo(ports["udp"], b"rollback")
+                result = wait_reload(ports["http"], submit_reload(ports["http"], "/reload-all"))
+                assert result["status"] == "succeeded", result
+                udp_echo(changed["udp"], b"retry")
+                for name in ("tcp", "tcps"):
+                    with stream_open(changed[name], tls=name == "tcps") as stream:
+                        assert stream.recv(256).startswith(b"[xs3-tcp]")
+                        tcp_echo(stream, b"retry")
             except BaseException as exc:
                 failure = exc
             finally:
@@ -540,8 +561,9 @@ def main() -> int:
 
         output = log_path.read_text(encoding="utf-8", errors="replace")
         assert process.returncode == 0, output[-4000:]
-        for name in ("main", "tcp-echo", "udp-echo", "ws-echo"):
-            assert output.count(f"generation finalized: server '{name}'") >= 2, output[-5000:]
+        # Three live generations plus the failed candidate up to and including UDP.
+        for name, count in (("main", 4), ("tcp-echo", 4), ("udp-echo", 4), ("ws-echo", 3)):
+            assert output.count(f"generation finalized: server '{name}' (connections=0)") == count, output[-5000:]
         assert "[xs] bye" in output and "force-free" not in output
         print("RELOAD MATRIX PASS")
 

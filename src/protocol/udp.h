@@ -153,7 +153,6 @@ static void XS_UdpUnit(void* data)
 	xrtFree(pRuntime->proxy.group.lanes);
 	xrtFree(pRuntime->proxy.buckets);
 	XS_ScriptRelease(pRuntime->pScript);
-	XS_ListenerSlotDestroyEmpty(pRuntime->pListenerSlot);
 	xrtFree(pRuntime);
 }
 
