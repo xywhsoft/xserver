@@ -675,13 +675,12 @@ static void XS_HttpStatic(XS_HttpRecord* pRec)
 {
 	XS_HttpRuntime* pRuntime = pRec->pRuntime;
 	const XS_HttpHostHdrs* pSite;
-	xstrview tTarget = pRec->tPath;
+	xstrview path = pRec->tPath;
 	char arrPath[512];
 	char* sDecoded = NULL;
 	char* sRel = NULL;
 	char* sIndexPath = NULL;
-	size_t iEncoded;
-	size_t iDecoded = 0;
+	size_t iDecoded = path.Size;
 	size_t iStart;
 	size_t i;
 	char arrIndex[512];
@@ -691,20 +690,19 @@ static void XS_HttpStatic(XS_HttpRecord* pRec)
 		XS_HttpErrorPage(pRec, 405);
 		return;
 	}
-	for ( iEncoded = 0;
-	      iEncoded < tTarget.Size && tTarget.Data[iEncoded] != '?';
-	      iEncoded++ ) {}
-	if ( iEncoded == 0 || iEncoded == SIZE_MAX ) {
+	if ( !path.Size || path.Size == SIZE_MAX ) {
 		XS_HttpErrorPage(pRec, 400);
 		return;
 	}
-	sDecoded = iEncoded < sizeof(arrPath) ? arrPath : (char*)xrtMalloc(iEncoded + 1u);
+	sDecoded = path.Size < sizeof(arrPath) ? arrPath : (char*)xrtMalloc(path.Size + 1u);
 	if ( sDecoded == NULL ) {
 		XS_HttpErrorPage(pRec, 500);
-		goto cleanup;
+		return;
 	}
-	if ( !xrtPercentDecode(xrtStrViewN(tTarget.Data, iEncoded),
-		sDecoded, iEncoded, &iDecoded) ) {
+	/* 路由已分离查询串。仅对含转义的路径解码，两条路径共用后续校验。 */
+	if ( !memchr(path.Data, '%', path.Size) ) {
+		memcpy(sDecoded, path.Data, path.Size);
+	} else if ( !xrtPercentDecode(path, sDecoded, path.Size, &iDecoded) ) {
 		XS_HttpErrorPage(pRec, 400);
 		goto cleanup;
 	}

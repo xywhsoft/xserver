@@ -127,6 +127,7 @@ def make_site(dir_: Path, dev_inc: str | None = None) -> None:
         "<html><body>pack-about</body></html>", encoding="utf-8")
     (www / "big.js").write_text("var x = 1;\n" * 5000, encoding="utf-8")
     (www / "empty.txt").write_bytes(b"")
+    (www / "a+b.txt").write_bytes(b"literal plus")
     # Keep a compressed entry above 64 KiB to cover whole-entry reads of larger assets.
     (www / "compressed.bin").write_bytes(random.Random(0x9173).randbytes(80 << 10) * 4)
     # 子目录索引页：磁盘根存在但子目录不在时，尾斜杠请求应从包内兑底
@@ -186,11 +187,11 @@ def main() -> int:
         # ---- 2. --list ----
         r = run_xs(exe, "pack", "--list", str(packed))
         check("list exits 0", r.returncode == 0, r.stderr)
-        check("list shows 8 entries including shared script and empty file",
-              "8 entries" in r.stdout and "main.c" in r.stdout
-              and "wwwroot/index.html" in r.stdout
-              and "wwwroot/docs/index.html" in r.stdout,
-              r.stdout)
+        expected = sorted(p.relative_to(site).as_posix() for p in site.rglob("*") if p.is_file())
+        listed = [line.split(maxsplit=4)[-1] for line in r.stdout.splitlines()
+                  if line.startswith(("lzma ", "store "))]
+        check("list matches all site files in order",
+              listed == expected and f"-- {len(expected)} entries " in r.stdout, r.stdout)
         compressed_line = next(line for line in r.stdout.splitlines() if line.endswith('wwwroot/compressed.bin'))
         check('large compressed fixture exceeds 64 KiB',
               compressed_line.split()[0] == 'lzma' and int(compressed_line.split()[3]) > (64 << 10),
@@ -261,6 +262,8 @@ def main() -> int:
                 conn.close()
             code, body = http_get("/about.html")
             check("GET /about.html 200", code == 200 and b"pack-about" in body)
+            for url in ("/a+b.txt?v=1?2", "/a%2Bb.txt?x=%20", "http://localhost/a+b.txt?x=2"):
+                check(f"static path and query {url}", http_get(url) == (200, b"literal plus"))
             check("a packed file is not a directory", http_get("/about.html/")[0] == 404)
             code, body = http_get("/big.js")
             check("GET /big.js 200 (large asset)",
