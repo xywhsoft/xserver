@@ -251,7 +251,9 @@ class Proxy(unittest.TestCase):
         with self.running():
             c = self.client()
             r, b = self.get('/hello?a=b%2Fc', c, **{'X-Forwarded-For': 'fake', 'X-Real-IP': 'fake',
-                                                  'Connection': 'Hide', 'Hide': 'secret'})
+                                                  'Connection': 'hIdE', 'Hide': 'secret',
+                                                  'FoRwArDeD': 'fake', 'Forwarder': 'same length',
+                                                  'Forwarded-By': 'longer'})
             self.assertEqual(r.status, 200)
             path, peer, h, _ = json.loads(b)
             self.assertEqual(path, '/hello?a=b%2Fc')
@@ -259,6 +261,9 @@ class Proxy(unittest.TestCase):
             self.assertEqual(h['X-Forwarded-For'], '127.0.0.1')
             self.assertEqual(h['X-Forwarded-Proto'], 'http')
             self.assertNotIn('Hide', h)
+            self.assertNotIn('forwarded', {name.lower() for name in h})
+            self.assertEqual(h['Forwarder'], 'same length')
+            self.assertEqual(h['Forwarded-By'], 'longer')
             self.assertNotIn('X-Real-IP', h)
             self.assertNotIn('X-Private', r.headers)
             self.assertEqual(r.headers.get_all('Set-Cookie'), ['a=1', 'b=2'])

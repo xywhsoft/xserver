@@ -3,9 +3,9 @@
 
 #include "http_body.h"
 
-static bool XS_PEqual(xstrview a, const char* b)
+static inline bool XS_PEqual(xstrview a, const char* literal)
 {
-	return xrtHttpTokenEqual(a,xrtStrView(b));
+	return a.Size==strlen(literal) && xrtHttpTokenEqual(a,xrtStrViewN(literal,a.Size));
 }
 
 static const xhttpfield* XS_PField(const xhttp1head* h, const char* name)
