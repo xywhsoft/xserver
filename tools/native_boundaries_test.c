@@ -149,6 +149,56 @@ static size_t headPullup, headFindFrom;
 #undef xrtNetBufFind
 #undef xrtNetBufPullup
 
+#include "src/protocol/http_static.h"
+
+/* Both a retired host and a rejected candidate must release the entire config. */
+static void check_static_options(void)
+{
+	char pages[4096] = "{\"error_pages\":{";
+	size_t used = strlen(pages);
+	for ( int code = 400; code < 599; ++code )
+		used += snprintf(pages + used, sizeof(pages) - used, "\"%d\":\"a\",", code);
+	char invalid[sizeof(pages)];
+	memcpy(invalid, pages, used);
+	strcpy(pages + used, "\"599\":\"b\"}}");
+	strcpy(invalid + used, "\"600\":\"b\"}}");
+	const struct { const char* json; const char* error; unsigned fields; } cases[] = {
+		{"{\"headers\":{\"X-One\":\"a\",\"X-Two\":\"\"},\"error_pages\":{\"404\":\"a.html\"}}", NULL, 2},
+		{"{\"headers\":{},\"error_pages\":{}}", NULL, 0},
+		{"{\"error_pages\":{\"404\":\"a\",\"600\":\"b\"}}", "static.error_pages", 0},
+		{"{\"error_pages\":{\"404\":\"a\"},\"headers\":{\"X-One\":\"a\",\"Connection\":\"b\"}}", "static.headers", 0},
+		{"{\"headers\":{\"X-One\":42}}", "static.headers", 0},
+		{pages, NULL, 0},
+		{invalid, "static.error_pages", 0},
+	};
+	for ( size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i ) {
+		xmemdebugsnapshot before, after;
+		char err[256] = {0};
+		xrtClearError();
+		xrtMemDebugSnapshot(&before);
+		xvalue* config = xrtJsonParse(xrtStrView(cases[i].json));
+		XS_HttpHostHdrs* site = xrtCalloc(1, sizeof(*site));
+		assert(config && site);
+		bool ok = XS_HttpStaticOptions(site, "test", config, err, sizeof(err));
+		assert(ok == (cases[i].error == NULL));
+		assert(site->iCount == cases[i].fields);
+		if ( !ok ) assert(strstr(err, cases[i].error));
+		if ( site->iCount ) {
+			assert(xrtStrEqual(site->arrFields[0].Name, XRT_STR_LITERAL("X-One")));
+			assert(xrtStrEqual(site->arrFields[0].Value, XRT_STR_LITERAL("a")));
+			assert(xrtStrEqual(site->arrFields[1].Name, XRT_STR_LITERAL("X-Two")));
+			assert(!site->arrFields[1].Value.Size);
+		}
+		XS_HttpHdrCacheDiscard(site);
+		xrtValueRelease(config);
+		xrtClearError();
+		xrtMemDebugSnapshot(&after);
+		assert(after.LiveCount == before.LiveCount && after.LiveBytes == before.LiveBytes);
+		assert(!after.InvalidFreeCount && !after.DoubleFreeCount);
+	}
+	puts("PASS static header and error page lifetime on success and rollback");
+}
+
 /* Force separate blocks independent of TCP coalescing. Every split must
  * produce the same borrowed head, leaving the following request intact. */
 static void check_head_probe(void)
@@ -1546,6 +1596,7 @@ int main(void)
 	check_log_queue(true);
 	puts("PASS log ring wrap, complete records, backlog counts and per-line guard output");
 	check_head_probe();
+	check_static_options();
 	check_response_head();
 	check_chunked_probe();
 	check_trailer_progress();

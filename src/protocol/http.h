@@ -29,12 +29,12 @@
 #include "../script/script.h"
 #include "stream.h"
 #include "http_head.h"
+#include "http_static.h"
 #include "http_chunked.h"
 #include "../proxy/io.h"
 
 #define XS_HTTP_MAX_FIELDS	48
 #define XS_HTTP_MAX_TRAILERS	8
-#define XS_HTTP_MAX_EXTRA_FIELDS	8
 #define XS_HTTP_SENDFILE_CHUNK		(512 * 1024)
 #define XS_HTTP_FILE_BUFFER		(64 * 1024)
 #define XS_HTTP_HEAD_RETAIN_LIMIT	(8 * 1024)
@@ -52,25 +52,12 @@ typedef struct XS_HttpRuntime {
 	xhttp1bodylimits	tBodyLimits;
 	size_t			iReceiveLimit;	/* 完整请求回调模型的线路硬边界 */
 	uint64			iPathLimit;	/* 0 = 默认 2048 */
-	/* static.headers 装配期预渲染缓存（每 host 一条；请求路径零字符串处理） */
-	struct XS_HttpHostHdrs**	arrHdrCache;	/* 指针数组（每 host 一条） */
+	XS_HttpHostHdrs**	arrHdrCache;	/* 每个 host 的静态配置 */
 	uint32			iHdrCacheCount;
 #ifdef _WIN32
 	bool			bBufferedFile;
 #endif
 } XS_HttpRuntime;
-
-/* host 的自定义响应头缓存：blob 内 "name\0value\0" 依次排布，字段为借用视图 */
-typedef struct XS_HttpHostHdrs {
-	bool			bDenyDot;
-	bool			bScript;
-	xroot			pRoot;		/* 锚定 host 根，所有静态文件操作都在根内解析 */
-	const xvalue*		pIndex;		/* 借用本代已校验的 static.index，空数组保留原义 */
-	xvalue*			pErrorPages;	/* 借用本代已校验的 static.error_pages */
-	char*			sBlob;		/* 持久分配，随 runtime 释放 */
-	xhttpfield		arrFields[XS_HTTP_MAX_EXTRA_FIELDS];
-	uint32			iCount;
-} XS_HttpHostHdrs;
 
 typedef struct XS_HttpRecord {
 	XS_ConnRecord		tReg;		/* 注册表链（首成员） */
@@ -301,47 +288,6 @@ static bool XS_HttpRespond(XS_HttpRecord* r, uint16 status, const char* type,
 
 static const char* XS_HttpMime(const char* sName);
 
-static bool XS_HttpStaticHeaderReserved(xstrview tName)
-{
-	static const xstrview arrReserved[] = {
-		XRT_STR_LITERAL("Content-Length"),
-		XRT_STR_LITERAL("Content-Type"),
-		XRT_STR_LITERAL("Transfer-Encoding"),
-		XRT_STR_LITERAL("Connection"),
-		XRT_STR_LITERAL("Keep-Alive"),
-		XRT_STR_LITERAL("Upgrade"),
-		XRT_STR_LITERAL("Trailer"),
-		XRT_STR_LITERAL("Proxy-Connection")
-	};
-	size_t i;
-
-	for ( i = 0; i < sizeof(arrReserved) / sizeof(arrReserved[0]); i++ ) {
-		if ( xrtStrCaseEqual(tName, arrReserved[i]) ) return true;
-	}
-	return false;
-}
-
-static bool XS_HttpErrorPageKeyValid(xstrview tKey)
-{
-	return tKey.Size == 3 && tKey.Data != NULL &&
-	       tKey.Data[0] >= '4' && tKey.Data[0] <= '5' &&
-	       tKey.Data[1] >= '0' && tKey.Data[1] <= '9' &&
-	       tKey.Data[2] >= '0' && tKey.Data[2] <= '9';
-}
-
-static bool XS_HttpSafeRelative(xstrview tPath)
-{
-	size_t i;
-
-	if ( tPath.Size == 0 || tPath.Data == NULL ) return false;
-	for ( i = 0; i < tPath.Size; i++ ) {
-		unsigned char c = (unsigned char)tPath.Data[i];
-
-		if ( c == 0 || c < 0x20u || c == 0x7fu || c == '\\' ) return false;
-	}
-	return xrtPathIsLocal(tPath, XPATH_NATIVE);
-}
-
 static xfile XS_HttpRootOpenFile(xroot pRoot, const char* sRel, xfileinfo* pInfo)
 {
 	xfileoptions tOpt;
@@ -536,14 +482,6 @@ static bool XS_HttpSendFileData(XS_HttpRecord* pRec, xfile hFile, const unsigned
 		pRec->iPhase = iPreviousPhase;
 	} else XS_HttpPause(pRec);
 	return iPump >= 0;
-}
-
-static xvalue* XS_HttpStaticCfg(XS_HostInfo* pHost)
-{
-	if ( pHost == NULL || pHost->Custom == NULL ) {
-		return NULL;
-	}
-	return xrtValueObjectGet(pHost->Custom, XRT_STR_LITERAL("static"));
 }
 
 /* 磁盘和包使用相同的响应头及完成语义。非空 hFile 在这里移交或关闭。 */
@@ -1448,30 +1386,14 @@ static const xtlslistenerevents g_XS_HttpTlsListenerEvents = {
  * idle 扫描 / 启动 / 停止
  * ============================================================ */
 
-/* 装配期渲染一个 host 的 static.headers：JSON 遍历与字符串拷贝只发生在这里。
- * 报文形态 "name\0value\0" 依次排布进 blob，字段视图直接指入 —— 请求路径零处理 */
-static void XS_HttpHdrCacheDiscard(XS_HttpHostHdrs* pHdrs)
-{
-	if ( pHdrs == NULL ) return;
-	if ( pHdrs->pRoot != NULL ) xrtRootClose(pHdrs->pRoot);
-	xrtFree(pHdrs->sBlob);
-	xrtFree(pHdrs);
-}
-
 static XS_HttpHostHdrs* XS_HttpHdrCacheBuild(
 	XS_HostInfo* pHost,
 	char* sErr,
 	size_t iErrCap)
 {
-	xvalue* pStatic = XS_HttpStaticCfg(pHost);
-	xvalue* pHeaders;
-	xvalue* pOption;
+	const char* name = pHost->Name ? pHost->Name : "?";
+	const xvalue* pStatic = pHost->Custom ? xrtValueObjectGet(pHost->Custom, XRT_STR_LITERAL("static")) : NULL;
 	XS_HttpHostHdrs* pHdrs;
-	xvaluekey tKey;
-	xvalueiter tIter;
-	size_t iUsed = 0;
-	size_t iCount = 0;
-	str sBlob = NULL;
 	str sRoot;
 
 	pHdrs = (XS_HttpHostHdrs*)xrtCalloc(1, sizeof(XS_HttpHostHdrs));
@@ -1481,7 +1403,7 @@ static XS_HttpHostHdrs* XS_HttpHdrCacheBuild(
 	sRoot = XS_HttpHostRoot(pHost);
 	if ( sRoot == NULL ) {
 		snprintf(sErr, iErrCap, "http host '%s' static root path allocation failed",
-			pHost->Name != NULL ? pHost->Name : "?");
+			name);
 		goto failed;
 	}
 	pHdrs->pRoot = xrtRootOpen(sRoot);
@@ -1493,155 +1415,17 @@ static XS_HttpHostHdrs* XS_HttpHdrCacheBuild(
 			const char* sMessage = pError != NULL ? xrtErrorMessage(pError) : NULL;
 
 			snprintf(sErr, iErrCap, "http host '%s' cannot open static root '%s'%s%s",
-				pHost->Name != NULL ? pHost->Name : "?", sRoot,
+				name, sRoot,
 				sMessage != NULL ? ": " : "", sMessage != NULL ? sMessage : "");
 			xrtFree(sRoot);
 			goto failed;
 		}
 		printf("[xs] http host '%s' static root '%s' on disk missing, serving from app pack\n",
-			pHost->Name != NULL ? pHost->Name : "?", sRoot);
+			name, sRoot);
 	}
 	xrtFree(sRoot);
-	if ( pStatic == NULL ) return pHdrs;
-	if ( xrtValueType(pStatic) != XVALUE_OBJECT ) {
-		snprintf(sErr, iErrCap, "http host '%s' custom field 'static' expect object",
-			pHost->Name != NULL ? pHost->Name : "?");
+	if ( !XS_HttpStaticOptions(pHdrs, name, pStatic, sErr, iErrCap) )
 		goto failed;
-	}
-	pOption = xrtValueObjectGet(pStatic, XRT_STR_LITERAL("deny_dotfiles"));
-	if ( pOption != NULL ) {
-		if ( !xrtValueGetBool(pOption, &pHdrs->bDenyDot) ) {
-			snprintf(sErr, iErrCap,
-				"http host '%s' static.deny_dotfiles expect bool",
-				pHost->Name != NULL ? pHost->Name : "?");
-			goto failed;
-		}
-	}
-	pOption = xrtValueObjectGet(pStatic, XRT_STR_LITERAL("index"));
-	if ( pOption != NULL ) {
-		size_t i;
-
-		if ( xrtValueType(pOption) != XVALUE_ARRAY ) {
-			snprintf(sErr, iErrCap, "http host '%s' static.index expect array",
-				pHost->Name != NULL ? pHost->Name : "?");
-			goto failed;
-		}
-		for ( i = 0; i < xrtValueCount(pOption); i++ ) {
-			xvalue* pItem = xrtValueArrayGet(pOption, i);
-			xstrview tName;
-
-			if ( pItem == NULL || !xrtValueGetString(pItem, &tName) ||
-			     !XS_HttpSafeRelative(tName) || tName.Data[0] == '.' ) {
-				snprintf(sErr, iErrCap,
-					"http host '%s' static.index[%llu] expect safe relative string",
-					pHost->Name != NULL ? pHost->Name : "?",
-					(unsigned long long)i);
-				goto failed;
-			}
-		}
-	}
-	pHdrs->pIndex = pOption;
-	pOption = xrtValueObjectGet(pStatic, XRT_STR_LITERAL("error_pages"));
-	if ( pOption != NULL ) {
-		if ( xrtValueType(pOption) != XVALUE_OBJECT ) {
-			snprintf(sErr, iErrCap, "http host '%s' static.error_pages expect object",
-				pHost->Name != NULL ? pHost->Name : "?");
-			goto failed;
-		}
-		if ( xrtValueIterBegin(pOption, &tIter) ) {
-			for ( ;; ) {
-				xvalue* pVal = xrtValueIterNext(&tIter, &tKey);
-				xstrview tPath;
-
-				if ( pVal == NULL ) break;
-				if ( tKey.Type != XVALUE_KEY_STRING ||
-				     !XS_HttpErrorPageKeyValid(tKey.String) ||
-				     !xrtValueGetString(pVal, &tPath) ||
-				     !XS_HttpSafeRelative(tPath) ) {
-					snprintf(sErr, iErrCap,
-						"http host '%s' static.error_pages expects 400..599 keys and safe relative values",
-						pHost->Name != NULL ? pHost->Name : "?");
-					goto failed;
-				}
-			}
-		}
-	}
-	pHdrs->pErrorPages = pOption;
-	pHeaders = xrtValueObjectGet(pStatic, XRT_STR_LITERAL("headers"));
-	if ( pHeaders == NULL ) {
-		return pHdrs;
-	}
-	if ( xrtValueType(pHeaders) != XVALUE_OBJECT ) {
-		snprintf(sErr, iErrCap, "http host '%s' static.headers expect object",
-			pHost->Name != NULL ? pHost->Name : "?");
-		goto failed;
-	}
-	if ( xrtValueCount(pHeaders) > XS_HTTP_MAX_EXTRA_FIELDS ) {
-		snprintf(sErr, iErrCap, "http host '%s' static.headers exceeds %u fields",
-			pHost->Name != NULL ? pHost->Name : "?", XS_HTTP_MAX_EXTRA_FIELDS);
-		goto failed;
-	}
-	if ( xrtValueCount(pHeaders) == 0 ) return pHdrs;
-	if ( xrtValueIterBegin(pHeaders, &tIter) ) {
-		for ( ;; ) {
-			xvalue* pVal = xrtValueIterNext(&tIter, &tKey);
-			xstrview tValView;
-
-			if ( pVal == NULL ) break;
-			if ( tKey.Type != XVALUE_KEY_STRING ||
-			     !xrtValueGetString(pVal, &tValView) ||
-			     !xrtHttpTokenValid(tKey.String) ||
-			     !xrtHttpFieldValueValid(tValView) ||
-			     XS_HttpStaticHeaderReserved(tKey.String) ) {
-				snprintf(sErr, iErrCap,
-					"http host '%s' static.headers contains invalid HTTP field or reserved response field",
-					pHost->Name != NULL ? pHost->Name : "?");
-				goto failed;
-			}
-			if ( tValView.Size > SIZE_MAX - 2u ||
-			     tKey.String.Size > SIZE_MAX - tValView.Size - 2u ||
-			     iUsed > SIZE_MAX - (tKey.String.Size + tValView.Size + 2u) ) {
-				snprintf(sErr, iErrCap, "http host '%s' static.headers is too large",
-					pHost->Name != NULL ? pHost->Name : "?");
-				goto failed;
-			}
-			iUsed += tKey.String.Size + tValView.Size + 2u;
-			iCount++;
-		}
-	}
-	sBlob = (str)xrtMalloc(iUsed);
-	if ( sBlob == NULL ) {
-		snprintf(sErr, iErrCap, "out of memory building static.headers");
-		goto failed;
-	}
-	iUsed = 0;
-	iCount = 0;
-	if ( xrtValueIterBegin(pHeaders, &tIter) ) {
-		for ( ;; ) {
-			xvalue* pVal = xrtValueIterNext(&tIter, &tKey);
-			xstrview tValView;
-
-			if ( pVal == NULL ) break;
-			(void)xrtValueGetString(pVal, &tValView);
-			memcpy(sBlob + iUsed, tKey.String.Data, tKey.String.Size);
-			sBlob[iUsed + tKey.String.Size] = 0;
-			pHdrs->arrFields[iCount].Name.Data = sBlob + iUsed;
-			pHdrs->arrFields[iCount].Name.Size = tKey.String.Size;
-			iUsed += tKey.String.Size + 1;
-			memcpy(sBlob + iUsed, tValView.Data, tValView.Size);
-			sBlob[iUsed + tValView.Size] = 0;
-			pHdrs->arrFields[iCount].Value.Data = sBlob + iUsed;
-			pHdrs->arrFields[iCount].Value.Size = tValView.Size;
-			iUsed += tValView.Size + 1;
-			iCount++;
-		}
-	}
-	if ( iCount == 0 ) {
-		xrtFree(sBlob);
-		return pHdrs;
-	}
-	pHdrs->sBlob = sBlob;
-	pHdrs->iCount = (uint32)iCount;
 	return pHdrs;
 
 failed:

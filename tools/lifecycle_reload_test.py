@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import http.client
 import json
 import os
@@ -104,6 +105,10 @@ def write_config(
                     "devlang": "c",
                     "devfile": "script/http_main.c",
                     "init_delay_ms": init_delay_ms,
+                    "static": {
+                        "headers": {"X-Generation": str(marker)},
+                        "error_pages": {"404": "err404.html"},
+                    },
                 },
             }
         ],
@@ -270,6 +275,13 @@ def main() -> int:
                 assert not hammer_errors, hammer_errors
                 same.request("GET", "/configstat")
                 assert same.getresponse().read() == b"0"
+                # Static fields and error page paths belong to the connection's generation.
+                with closing(http.client.HTTPConnection("127.0.0.1", port_a, timeout=5)) as fresh:
+                    for connection, marker in ((same, "0"), (fresh, "1")):
+                        connection.request("GET", "/missing.html")
+                        response = connection.getresponse()
+                        assert response.status == 404 and response.getheader("X-Generation") == marker
+                        assert response.read() == (app / "wwwroot" / "err404.html").read_bytes()
                 same.close()
 
                 # listener 固化字段改变时明确拒绝，旧配置与 Root 都保持一致。
