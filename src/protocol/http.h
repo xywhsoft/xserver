@@ -612,25 +612,13 @@ static void XS_HttpErrorPage(XS_HttpRecord* pRec, uint16 iStatus)
 	int iLen;
 
 	if ( site && site->pErrorPages ) {
-		char arrKey[8];
-		xvalue* pPath;
-
-		snprintf(arrKey, sizeof(arrKey), "%u", (unsigned)iStatus);
-		pPath = xrtValueObjectGet(site->pErrorPages, xrtStrView(arrKey));
-		if ( pPath != NULL ) {
-			xstrview tRel;
-			if ( xrtValueGetString(pPath, &tRel) && XS_HttpSafeRelative(tRel) ) {
-				char local[512];
-				char* path = local;
-				if ( tRel.Size < sizeof(local) ) {
-					memcpy(local, tRel.Data, tRel.Size);
-					local[tRel.Size] = '\0';
-				} else path = xrtStrDupN(tRel.Data, tRel.Size);
-				bool served = path && XS_HttpTryFile(pRec, iStatus, site->pRoot, path);
-				if ( path != local ) xrtFree(path);
-				if ( served ) return;
-			}
-		}
+		char key[8];
+		xstrview path;
+		snprintf(key, sizeof(key), "%u", (unsigned)iStatus);
+		const xvalue* value = xrtValueObjectGet(site->pErrorPages, xrtStrView(key));
+		/* 配置字符串自带末尾零，装配时已拒绝内嵌零并校验路径，连接持有本代。 */
+		if ( value && xrtValueGetString(value, &path) &&
+		     XS_HttpTryFile(pRec, iStatus, site->pRoot, path.Data) ) return;
 	}
 	iLen = snprintf(arrBody, sizeof(arrBody),
 		"<!DOCTYPE html><html><head><title>%u</title></head><body><h1>%u</h1><hr>xs</body></html>",

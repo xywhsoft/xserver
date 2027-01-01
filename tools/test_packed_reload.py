@@ -124,14 +124,15 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
 '''
 
 
+def request(conn: http.client.HTTPConnection, path: str, host: str = "h0.local") -> tuple[int, str]:
+    conn.request("GET", path, headers={"Host": host})
+    response = conn.getresponse()
+    return response.status, response.read().decode("utf-8")
+
+
 def get(port: int, path: str, host: str = "h0.local") -> tuple[int, str]:
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-    try:
-        conn.request("GET", path, headers={"Host": host})
-        response = conn.getresponse()
-        return response.status, response.read().decode("utf-8")
-    finally:
-        conn.close()
+    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
+        return request(conn, path, host)
 
 
 def reload_site(port: int, kind: str, expected: str = "succeeded") -> int:
@@ -207,7 +208,8 @@ def check(exe: Path) -> None:
                   "path": "wwwroot", "devlang": "c", "devfile": (directory / "main.c").as_posix(),
                   "dev_inc": f"{missing};  ; \t{include.as_posix()}  ", "dev_lib": missing}
                  for i in range(4)]
-        hosts[0]["static"] = {"index": ["missing.html", "index.txt"]}
+        hosts[0]["static"] = {"index": ["missing.html", "index.txt"],
+                              "error_pages": {"404": "index.txt"}}
         config = {"services": [{"enabled": True, "class": "http", "name": "t",
                                 "ip": "127.0.0.1", "port": port,
                                 "host_default": hosts[0], "hosts": hosts[1:]}]}
@@ -230,6 +232,7 @@ def check(exe: Path) -> None:
         config["services"][0]["override"] = True
         packed_index = hosts[0]["static"]["index"]
         hosts[0]["static"]["index"] = []
+        hosts[0]["static"]["error_pages"]["404"] = "index.html"
         disk_config.write_text(json.dumps(config), encoding="utf-8")
         with subprocess.Popen([str(packed)], cwd=site, stdout=subprocess.DEVNULL,
                               stderr=subprocess.STDOUT) as cold:
@@ -244,17 +247,24 @@ def check(exe: Path) -> None:
                         time.sleep(0.05)
                 reload_site(port, "all")
                 assert get(port, "/config") == (200, "disk")
-                assert get(port, "/")[0] == 404
+                assert get(port, "/") == (404, "default index")
                 assert get(port, "/", "h1.local") == (200, "default index")
                 hosts[0]["static"]["index"] = ["index.html", 123]
                 disk_config.write_text(json.dumps(config), encoding="utf-8")
                 reload_site(port, "all", "failed")
-                assert get(port, "/")[0] == 404
+                assert get(port, "/") == (404, "default index")
                 hosts[0]["static"]["index"] = packed_index
-                disk_config.unlink()
-                reload_site(port, "all")
-                assert get(port, "/config") == (200, "pack")
-                assert get(port, "/") == (200, "packed static")
+                hosts[0]["static"]["error_pages"]["404"] = "index.txt"
+                with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as old:
+                    assert request(old, "/missing") == (404, "default index")
+                    original = old.sock
+                    disk_config.unlink()
+                    reload_site(port, "all")
+                    assert get(port, "/config") == (200, "pack")
+                    assert get(port, "/") == (200, "packed static")
+                    assert get(port, "/missing") == (404, "packed static")
+                    assert request(old, "/missing") == (404, "default index")
+                    assert original is not None and old.sock is original
             finally:
                 if cold.poll() is None:
                     cold.kill()
