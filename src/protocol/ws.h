@@ -260,15 +260,9 @@ static void XS_WsStreamCallbackLeave(XS_WsConn* pConn, xwsstream* pStream)
  * 握手：HTTP 请求 → 101 → Attach
  * ============================================================ */
 
-static bool XS_WsSendRaw(XS_WsConn* pConn, const void* pData, size_t iSize)
+static XS_PWire XS_WsTransport(XS_WsConn* pConn)
 {
-	size_t iWritten = 0;
-
-	if ( pConn->tReg.pTls != NULL ) {
-		return xrtTlsStreamSend(pConn->tReg.pTls, pData, iSize, &iWritten) == XTLS_OK &&
-		       iWritten == iSize;
-	}
-	return xrtNetStreamSend(pConn->tReg.pTcp, pData, iSize) == XNET_RESULT_OK;
+	return (XS_PWire){pConn->tReg.pTcp, pConn->tReg.pTls};
 }
 
 static void XS_WsReject(XS_WsConn* pConn, uint16 iStatus)
@@ -283,22 +277,9 @@ static void XS_WsReject(XS_WsConn* pConn, uint16 iStatus)
 	arrFields[0].Value = XRT_STR_LITERAL("0");
 	if ( xrtHttp1ResponseWrite(eVersion, iStatus, xrtHttpStatusText(iStatus),
 		arrFields, 1, arrHead, sizeof(arrHead), &iSize) ) {
-		(void)XS_WsSendRaw(pConn, arrHead, iSize);
+		(void)XS_HttpSend(&pConn->tReg, arrHead, iSize);
 	}
-	if ( pConn->tReg.pTls != NULL ) {
-		(void)xrtTlsStreamClose(pConn->tReg.pTls);
-	} else {
-		(void)xrtNetStreamClose(pConn->tReg.pTcp);
-	}
-}
-
-static bool XS_WsConsumeHandshake(XS_WsConn* pConn)
-{
-	if ( pConn->tReg.pTls != NULL ) {
-		return xrtTlsStreamConsume(pConn->tReg.pTls, pConn->handshake.head.Bytes);
-	}
-	return xrtNetStreamConsume(pConn->tReg.pTcp, pConn->handshake.head.Bytes) ==
-		pConn->handshake.head.Bytes;
+	XS_PClose(XS_WsTransport(pConn));
 }
 
 static const xwsstreamevents g_XS_WsStreamEvents;	/* 前向声明（定义在事件段） */
@@ -391,7 +372,7 @@ static void XS_WsAttach(XS_WsConn* pConn, const xwsupgrade* pUpgrade, const char
 	}
 	/* 先消费 HTTP 前缀，再以 prefix=0 移交。这使 Attach 失败不会留下
 	 * 已换事件却无 Close 回调的半接管传输。 */
-	if ( !XS_WsConsumeHandshake(pConn) ) {
+	if ( !XS_PConsume(XS_WsTransport(pConn), pConn->handshake.head.Bytes) ) {
 		XS_WsReject(pConn, 500);
 		return;
 	}
@@ -419,7 +400,7 @@ static void XS_WsAttach(XS_WsConn* pConn, const xwsupgrade* pUpgrade, const char
 		if ( i < pRuntime->iCacheCount ) pConn->pCache = &pRuntime->pCaches[i];
 	}
 	/* Attach 已成功后只能走 WS 终态；101 发送失败时不再发第二个 HTTP 响应。 */
-	if ( !XS_WsSendRaw(pConn, pHead, iSize) ) {
+	if ( XS_HttpSend(&pConn->tReg, pHead, iSize) != XNET_RESULT_OK ) {
 		(void)xrtWsStreamAbort(pWsGuard);
 		xrtWsStreamDestroy(pWsGuard);
 		return;
@@ -471,73 +452,53 @@ static void XS_WsHandshakeRead(XS_WsConn* pConn, const xnetbuf* pBuffer)
 	XS_WsUpgrade(pConn);
 }
 
-static void XS_WsOnRead(xnetstream* pStream, xnetbuf* pBuffer, ptr pData)
+/* 握手可能同步关闭或移交传输，退出前保留回调传入的原始流。 */
+static inline void XS_WsRead(XS_WsConn* pConn, XS_PWire wire, const xnetbuf* pBuffer)
 {
-	XS_WsConn* pConn = (XS_WsConn*)pData;
-
 	if ( !XS_WsConnRetain(pConn) ) return;
-	if ( xrtNetStreamRef(pStream) ) {
+	if ( XS_PRef(wire) ) {
 		XS_WsHandshakeRead(pConn, pBuffer);
-		xrtNetStreamDestroy(pStream);
+		XS_PDrop(wire);
 	}
 	XS_WsConnRelease(pConn);
 }
 
-static void XS_WsOnEnd(xnetstream* pStream, ptr pData)
+static inline void XS_WsHandshakeClosed(XS_WsConn* pConn, XS_PWire wire)
 {
-	(void)pData;
-	(void)xrtNetStreamClose(pStream);
+	if ( pConn->pWs ) return;	/* 已移交，由 WS 层 Close 统一回收。 */
+	XS_RegistryRemove(pConn->tReg.pRegistry, &pConn->tReg);
+	XS_PDrop(wire);
+	XS_WsConnRelease(pConn);
+}
+
+static void XS_WsOnRead(xnetstream* pStream, xnetbuf* pBuffer, ptr pData)
+{
+	XS_WsRead(pData, (XS_PWire){ .tcp = pStream }, pBuffer);
 }
 
 static void XS_WsOnClose(xnetstream* pStream, xnetresult iResult, const xerror* pError, ptr pData)
 {
-	XS_WsConn* pConn = (XS_WsConn*)pData;
-
 	(void)iResult; (void)pError;
-	if ( !pConn->pWs ) {
-		XS_RegistryRemove(pConn->tReg.pRegistry, &pConn->tReg);
-		xrtNetStreamDestroy(pStream);
-		XS_WsConnRelease(pConn);
-	}
-	/* 已握手：由 WS 层 Close 事件统一回收 */
+	XS_WsHandshakeClosed(pData, (XS_PWire){ .tcp = pStream });
 }
 
 static const xnetstreamevents g_XS_WsTransportEvents = {
-	NULL, XS_WsOnRead, XS_WsOnEnd, NULL, NULL, NULL, XS_WsOnClose
+	NULL, XS_WsOnRead, XS_TcpOnEnd, NULL, NULL, NULL, XS_WsOnClose
 };
 
 static void XS_WsTlsOnRead(xtlsstream* pStream, const xnetbuf* pBuffer, ptr pData)
 {
-	XS_WsConn* pConn = (XS_WsConn*)pData;
-
-	if ( !XS_WsConnRetain(pConn) ) return;
-	if ( xrtTlsStreamRef(pStream) ) {
-		XS_WsHandshakeRead(pConn, pBuffer);
-		xrtTlsStreamDestroy(pStream);
-	}
-	XS_WsConnRelease(pConn);
-}
-
-static void XS_WsTlsOnEnd(xtlsstream* pStream, ptr pData)
-{
-	(void)pData;
-	(void)xrtTlsStreamClose(pStream);
+	XS_WsRead(pData, (XS_PWire){ .tls = pStream }, pBuffer);
 }
 
 static void XS_WsTlsOnClose(xtlsstream* pStream, xnetresult iResult, const xerror* pError, ptr pData)
 {
-	XS_WsConn* pConn = (XS_WsConn*)pData;
-
 	(void)iResult; (void)pError;
-	if ( !pConn->pWs ) {
-		XS_RegistryRemove(pConn->tReg.pRegistry, &pConn->tReg);
-		xrtTlsStreamDestroy(pStream);
-		XS_WsConnRelease(pConn);
-	}
+	XS_WsHandshakeClosed(pData, (XS_PWire){ .tls = pStream });
 }
 
 static const xtlsstreamevents g_XS_WsTlsTransportEvents = {
-	NULL, XS_WsTlsOnRead, XS_WsTlsOnEnd, NULL, NULL, XS_WsTlsOnClose, NULL
+	NULL, XS_WsTlsOnRead, XS_TlsOnEnd, NULL, NULL, XS_WsTlsOnClose, NULL
 };
 
 /* ============================================================
