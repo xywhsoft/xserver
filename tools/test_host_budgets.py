@@ -302,6 +302,30 @@ void WsText(XS_HostInfo* host, xwsstream* ws, xstrview text) {
                 assert code == 8 and int.from_bytes(data[:2], 'big') == 1009
 
 
+def control_callbacks(exe, packed):
+    source = WS_SOURCE + r'''
+void WsPing(XS_HostInfo* host, xwsstream* ws, xbytesview data) {
+    (void)host; (void)xrtWsStreamSend(ws, XWS_OPCODE_BINARY, data);
+}
+void WsPong(XS_HostInfo* host, xwsstream* ws, xbytesview data) {
+    (void)host; (void)xrtWsStreamSend(ws, XWS_OPCODE_TEXT, data);
+}
+'''
+    with ws_site(exe, packed, process=0, service=4096, message=4096, source=source) as port:
+        with connect_ws(port) as sock:
+            # Control callbacks must not disturb an ignored or a buffered message.
+            for opcode in (1, 2):
+                sock.sendall(encoded_frame(opcode, b'begin', False) + encoded_frame(9, b'p\x00')
+                             + encoded_frame(10, b'reply') + encoded_frame(0, b'end')
+                             + encoded_frame(2, b'next'))
+                assert receive_frame(sock) == (10, b'p\x00')  # XRT AutoPong
+                assert receive_frame(sock) == (2, b'p\x00')
+                assert receive_frame(sock) == (1, b'reply')
+                if opcode == 2:
+                    assert receive_frame(sock) == (2, b'beginend')
+                assert receive_frame(sock) == (2, b'next')
+
+
 def cache_pressure(exe, packed):
     # One worker keeps all reservations and the idle block on the same owner.
     with ws_site(exe, packed, process=0, service=2048, message=1024, workers=1) as port:
@@ -573,6 +597,9 @@ def main():
     for packed in (False, True):
         unhandled_messages(exe, packed)
     print('PASS WS skips unhandled payloads without bypassing message size limits')
+    for packed in (False, True):
+        control_callbacks(exe, packed)
+    print('PASS WS control callbacks interleaved with ignored and buffered messages')
     for packed in (False, True):
         rejected_fragment(exe, packed)
     print('PASS rejected WS fragments release memory before close acknowledgement')

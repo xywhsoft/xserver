@@ -632,63 +632,46 @@ static void XS_WsOnMessageData(xwsstream* pStream, xbytesview Data, ptr pData)
 
 static void XS_WsOnMessageEnd(xwsstream* pStream, ptr pData)
 {
-	XS_WsConn* pConn = (XS_WsConn*)pData;
-	XS_ScriptRuntime* pScript;
-
-	if ( !XS_WsStreamCallbackEnter(pConn, pStream) ) return;
-	pScript = pConn->tReg.pScript;
+	XS_WsConn* pConn = pData;
 	XS_RegistryTouch(&pConn->tReg);
-	if ( !pConn->bSkipMessage ) {
-		XS_ScriptRuntime* pPrevious = XS_ScriptEnter(pScript);
-
-		if ( pConn->iMsgOpcode == XWS_OPCODE_TEXT ) {
-			pScript->procWsText(pConn->tReg.pHost, pStream,
-				xrtStrViewN((cstr)pConn->pMsg, pConn->iMsgSize));
-		} else {
-			xbytesview tData;
-
-			tData.Data = pConn->pMsg;
-			tData.Size = pConn->iMsgSize;
-			pScript->procWsBinary(pConn->tReg.pHost, pStream, tData);
-		}
-		XS_ScriptLeave(pPrevious);
+	/* 忽略的消息未分配缓冲，拒收的消息已在 XS_WsRejectMessage 归还。 */
+	if ( pConn->bSkipMessage || !XS_WsStreamCallbackEnter(pConn, pStream) ) return;
+	XS_ScriptRuntime* pScript = pConn->tReg.pScript;
+	XS_ScriptRuntime* pPrevious = XS_ScriptEnter(pScript);
+	if ( pConn->iMsgOpcode == XWS_OPCODE_TEXT ) {
+		pScript->procWsText(pConn->tReg.pHost, pStream,
+			xrtStrViewN((cstr)pConn->pMsg, pConn->iMsgSize));
+	} else {
+		xbytesview tData = {pConn->pMsg, pConn->iMsgSize};
+		pScript->procWsBinary(pConn->tReg.pHost, pStream, tData);
 	}
+	XS_ScriptLeave(pPrevious);
 	XS_WsReturnMessage(pConn);
 	XS_WsStreamCallbackLeave(pConn, pStream);
 }
 
+static inline void XS_WsControl(XS_WsConn* c, xwsstream* stream, xbytesview payload,
+	bool ping, const char* callback)
+{
+	XS_ScriptRuntime* script = c->tReg.pScript;
+	XS_RegistryTouch(&c->tReg);
+	if ( !script ) return;
+	XS_WsPingProc proc = ping ? script->procWsPing : script->procWsPong;
+	if ( !proc || !XS_WsStreamCallbackEnter(c, stream) ) return;
+	XS_ScriptRuntime* previous = XS_ScriptEnterAt(script, callback);
+	proc(c->tReg.pHost, stream, payload);
+	XS_ScriptLeave(previous);
+	XS_WsStreamCallbackLeave(c, stream);
+}
+
 static void XS_WsOnPing(xwsstream* pStream, xbytesview Payload, ptr pData)
 {
-	XS_WsConn* pConn = (XS_WsConn*)pData;
-	XS_ScriptRuntime* pScript;
-
-	if ( !XS_WsStreamCallbackEnter(pConn, pStream) ) return;
-	pScript = pConn->tReg.pScript;
-	XS_RegistryTouch(&pConn->tReg);
-	if ( pScript != NULL && pScript->procWsPing != NULL ) {
-		XS_ScriptRuntime* pPrevious = XS_ScriptEnter(pScript);
-
-		pScript->procWsPing(pConn->tReg.pHost, pStream, Payload);
-		XS_ScriptLeave(pPrevious);
-	}
-	XS_WsStreamCallbackLeave(pConn, pStream);
+	XS_WsControl(pData, pStream, Payload, true, __func__);
 }
 
 static void XS_WsOnPong(xwsstream* pStream, xbytesview Payload, ptr pData)
 {
-	XS_WsConn* pConn = (XS_WsConn*)pData;
-	XS_ScriptRuntime* pScript;
-
-	if ( !XS_WsStreamCallbackEnter(pConn, pStream) ) return;
-	pScript = pConn->tReg.pScript;
-	XS_RegistryTouch(&pConn->tReg);
-	if ( pScript != NULL && pScript->procWsPong != NULL ) {
-		XS_ScriptRuntime* pPrevious = XS_ScriptEnter(pScript);
-
-		pScript->procWsPong(pConn->tReg.pHost, pStream, Payload);
-		XS_ScriptLeave(pPrevious);
-	}
-	XS_WsStreamCallbackLeave(pConn, pStream);
+	XS_WsControl(pData, pStream, Payload, false, __func__);
 }
 
 static void XS_WsOnWsClose(xwsstream* pStream, const xwsstreamclose* pClose, ptr pData)
