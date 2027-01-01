@@ -150,6 +150,13 @@ class Site:
 
 
 def config_checks(s):
+    for value in ('', 'Restart', 'restart_if', 'log\x00extra', 1):
+        s.guard['workers']['single_stall'] = value
+        s.reject('guard.single_stall')
+    del s.guard['workers']['single_stall']
+    s.guard['workers']['warn'] = 400
+    s.reject('guard.workers')
+    del s.guard['workers']['warn']
     s.guard['workers']['interval'] = -1
     s.reject('guard.interval')
     s.guard['workers']['interval'] = 100

@@ -42,7 +42,7 @@ static bool XS_PMapInit(XS_PMap* m,XS_ServerInfo* s,xvalue* options,bool wildcar
 	m->wildcard=wildcard;
 	m->lane.group=&m->group;
 	uint32 max=s->RecvLimit && s->RecvLimit<65507 ? (uint32)s->RecvLimit : 65507;
-	return XS_PKeys(options,"endpoint max_connections max_per_ip max_datagram packets_per_second idle_timeout") &&
+	return XS_ConfigKeys(options,"endpoint max_connections max_per_ip max_datagram packets_per_second idle_timeout") &&
 		XS_PTarget(&m->group,s,options,true) &&
 		XS_PNumber(options,"max_per_ip",&m->perIp,32,1,65535) &&
 		XS_PNumber(options,"max_datagram",&m->maxPacket,max,1,max) &&

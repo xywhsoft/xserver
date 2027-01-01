@@ -121,23 +121,6 @@ static xvalue* XS_PGet(xvalue* o, const char* k)
 	return o ? xrtValueObjectGet(o,xrtStrView(k)) : NULL;
 }
 
-static bool XS_PKeys(xvalue* o, const char* allowed)
-{
-	if ( !o || xrtValueType(o)!=XVALUE_OBJECT ) return false;
-	for ( size_t i=0; i<xrtValueCount(o); ++i ) {
-		xstrview key;
-		if ( !xrtValueObjectAt(o,i,&key) || !key.Size ) return false;
-		const char* p=allowed;
-		for (;;) {
-			size_t n=strcspn(p," ");
-			if ( n==key.Size && !memcmp(p,key.Data,n) ) break;
-			if ( !p[n] ) return false;
-			p+=n+1;
-		}
-	}
-	return true;
-}
-
 static bool XS_PText(xvalue* v, xstrview* text, size_t limit)
 {
 	return v && xrtValueGetString(v,text) && text->Size && XS_TextValid(text->Data,text->Size,limit);
@@ -310,7 +293,7 @@ static bool XS_PSiteBuild(XS_PConfig* cfg, XS_PSite* site, xvalue* routes)
 	for ( unsigned i=0;i<site->count;i++ ) {
 		XS_PRoute* r=&site->routes[i];
 		xvalue* v=xrtValueArrayGet(routes,i);
-		if ( !XS_PKeys(v,"upstream prefix exact websocket stream_request body_limit strip_prefix rewrite_location cookie_path cookie_domain") ||
+		if ( !XS_ConfigKeys(v,"upstream prefix exact websocket stream_request body_limit strip_prefix rewrite_location cookie_path cookie_domain") ||
 		     !XS_PBool(v,"websocket",&r->websocket) ||
 		     !XS_PBool(v,"stream_request",&r->stream) ||
 		     (XS_PGet(v,"body_limit") && (!r->stream || !XS_PNumber(v,"body_limit",&r->bodyLimit,0,1,INT_MAX))) ) return false;
@@ -379,7 +362,7 @@ static bool XS_PConfigBuild(XS_PConfig* cfg, XS_ServerInfo* s, char* err, size_t
 		XS_PGroup* g=&cfg->groups[i];
 		xstrview name;
 		xvalue* v=xrtValueObjectAt(upstreams,i,&name);
-		if ( !XS_PKeys(v,"endpoints max_connections max_idle_per_worker max_waiting queue_timeout "
+		if ( !XS_ConfigKeys(v,"endpoints max_connections max_idle_per_worker max_waiting queue_timeout "
 		     "connect_timeout response_header_timeout read_idle_timeout write_idle_timeout "
 		     "keepalive_timeout tls_name ca failure_timeout retry_connect access_log dns_refresh dns_stale") ||
 		     !name.Size || name.Size>=sizeof(g->name) || !xrtHttpTokenValid(name) || !XS_POptions(g,v) ) goto invalid;

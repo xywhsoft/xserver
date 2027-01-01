@@ -41,20 +41,7 @@ static xvalue* XS_GField(xvalue* obj, const char* key)
 
 static bool XS_GKeys(xvalue* obj, const char* keys)
 {
-	if ( !obj ) return true;
-	if ( xrtValueType(obj) != XVALUE_OBJECT || xrtValueCount(obj) > 24 ) return false;
-	for ( size_t i = 0; i < xrtValueCount(obj); ++i ) {
-		xstrview key;
-		if ( !xrtValueObjectAt(obj, i, &key) || !key.Size ) return false;
-		const char* p = keys;
-		for (;;) {
-			size_t n = strcspn(p, " ");
-			if ( n == key.Size && !memcmp(p, key.Data, n) ) break;
-			if ( !p[n] ) return false;
-			p += n + 1;
-		}
-	}
-	return true;
+	return !obj || (xrtValueCount(obj) <= 24 && XS_ConfigKeys(obj, keys));
 }
 
 static bool XS_GString(xvalue* obj, const char* key, const char* def, char* out, size_t cap)
@@ -70,15 +57,10 @@ static bool XS_GString(xvalue* obj, const char* key, const char* def, char* out,
 
 static int XS_GChoice(xvalue* obj, const char* key, const char* options, int def)
 {
-	char s[48];
-	if ( !XS_GField(obj, key) ) return def;
-	if ( !XS_GString(obj, key, "", s, sizeof(s)) ) return -1;
-	for ( int i = 0; ; i++ ) {
-		size_t n = strcspn(options, " ");
-		if ( n == strlen(s) && !memcmp(options, s, n) ) return i;
-		if ( !options[n] ) return -1;
-		options += n + 1;
-	}
+	xvalue* v = XS_GField(obj, key);
+	xstrview value;
+	if ( !v ) return def;
+	return xrtValueGetString(v, &value) ? XS_ConfigOption(value, options) : -1;
 }
 
 static bool XS_GTargetMatches(const XS_GuardTarget* t, XS_ServerInfo* s)

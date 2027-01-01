@@ -451,7 +451,7 @@ static bool XS_TcpStartEx(
 
 	xvalue* proxy=XS_PGet(pServer->Custom,"proxy");
 	if ( proxy ) {
-		if ( pScript || !XS_PKeys(proxy,"endpoint max_connections connect_timeout") ||
+		if ( pScript || !XS_ConfigKeys(proxy,"endpoint max_connections connect_timeout") ||
 		     !XS_PTarget(&pRuntime->proxy,pServer,proxy,false) ) {
 			snprintf(sErr,iErrCap,"tcp server '%s' invalid proxy",pServer->Name);
 			return false;

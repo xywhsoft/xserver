@@ -163,6 +163,29 @@ static xstrview XS_ConfigKey(const char* sKey)
 	return xrtStrViewN(sKey, strlen(sKey));
 }
 
+/* Match a complete, case-sensitive name in a space-separated option list. */
+static int XS_ConfigOption(xstrview value, const char* options)
+{
+	if ( !value.Size ) return -1;
+	for ( int i = 0; ; ++i ) {
+		size_t n = strcspn(options, " ");
+		if ( n == value.Size && !memcmp(options, value.Data, n) ) return i;
+		if ( !options[n] ) return -1;
+		options += n + 1;
+	}
+}
+
+static bool XS_ConfigKeys(xvalue* obj, const char* allowed)
+{
+	if ( !obj || xrtValueType(obj) != XVALUE_OBJECT ) return false;
+	size_t count = xrtValueCount(obj);
+	for ( size_t i = 0; i < count; ++i ) {
+		xstrview key;
+		if ( !xrtValueObjectAt(obj, i, &key) || XS_ConfigOption(key, allowed) < 0 ) return false;
+	}
+	return true;
+}
+
 /* Keep private upstream CAs relative to the same file as site certificates. */
 static bool XS_ConfigResolveUpstreams(XS_ServerInfo* s,cstr base)
 {
