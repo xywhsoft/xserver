@@ -1,9 +1,10 @@
-"""Deterministic short reads and disconnects in the loopback load driver."""
+"""Deterministic short reads and disconnects in loopback load and reload tests."""
 import io
 import unittest
 from unittest.mock import MagicMock, patch
 
 import pressure_test as pressure
+import reload_matrix_test as matrix
 
 
 UPGRADE = b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n'
@@ -51,3 +52,26 @@ class PressureTests(unittest.TestCase):
             factory.return_value.__enter__.return_value.recvfrom.return_value = (b'other', None)
             clock.monotonic.side_effect = [0, 1]
             self.assertEqual(pressure.udp_worker(1, 0), (0, 1))
+
+
+class ReloadReads(unittest.TestCase):
+    def test_upgrade_eof_closes_socket(self):
+        stream = MagicMock()
+        stream.recv.side_effect = [b'', AssertionError('read after EOF')]
+        with patch.object(matrix, 'stream_open', return_value=stream), self.assertRaises(EOFError):
+            matrix.ws_open(1)
+        stream.close.assert_called_once()
+
+    def test_split_replies(self):
+        stream = MagicMock()
+        stream.recv.side_effect = [bytes([b]) for b in UPGRADE + WELCOME + ECHO + b'tcp']
+        with patch.object(matrix, 'stream_open', return_value=stream):
+            matrix.ws_echo(matrix.ws_open(1), b'pressure')
+        matrix.tcp_echo(stream, b'tcp')
+
+    def test_wrong_frame_cannot_pass_on_substring(self):
+        for reply in (b'\x82\x08pressure', b'\x81\x09xpressure'):
+            stream = MagicMock()
+            stream.recv.side_effect = io.BytesIO(reply).read
+            with self.subTest(reply=reply), self.assertRaises(AssertionError):
+                matrix.ws_echo(stream, b'pressure')

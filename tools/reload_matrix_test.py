@@ -18,6 +18,8 @@ import subprocess
 import tempfile
 import time
 
+from test_host_budgets import exact, expect_upgrade
+
 
 ROOT = Path(__file__).resolve().parent.parent
 UDP_LIMIT = 1024
@@ -90,9 +92,15 @@ def wait_http(port: int, path: str, expected: str, timeout: float = 10.0) -> Non
     raise AssertionError(f"{path} did not become {expected!r}")
 
 
+def tcp_greeting(sock: socket.socket) -> None:
+    with sock.makefile("rb") as reader:
+        line = reader.readline(512)
+        assert line.startswith(b"[xs3-tcp] host=") and line.endswith(b" ok\n"), line
+
+
 def tcp_echo(sock: socket.socket, payload: bytes) -> None:
     sock.sendall(payload)
-    data = sock.recv(4096)
+    data = exact(sock, len(payload))
     assert data == payload, data
 
 
@@ -105,18 +113,30 @@ def stream_open(port: int, *, tls: bool = False) -> socket.socket:
     return sock
 
 
+def ws_expect_text(sock: socket.socket, expected: bytes) -> None:
+    # The sample emits one unmasked, final short text frame per reply.
+    assert len(expected) < 126
+    head = exact(sock, 2)
+    assert head == bytes((0x81, len(expected))), head
+    data = exact(sock, len(expected))
+    assert data == expected, data
+
+
 def ws_open(port: int, host: str = "x", *, tls: bool = False) -> socket.socket:
     sock = stream_open(port, tls=tls)
-    key = base64.b64encode(os.urandom(16)).decode()
-    sock.sendall(
-        f"GET / HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-        f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode()
-    )
-    response = b""
-    while b"\r\n\r\n" not in response:
-        response += sock.recv(4096)
-    assert b" 101 " in response.split(b"\r\n", 1)[0], response[:100]
-    return sock
+    try:
+        key = base64.b64encode(os.urandom(16)).decode()
+        sock.sendall(
+            f"GET / HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode()
+        )
+        expect_upgrade(sock)
+        ws_expect_text(sock, b"[xs3-ws-admin] connected" if host == "admin.ws.example.com"
+                       else b"[xs3-ws] connected")
+        return sock
+    except BaseException:
+        sock.close()
+        raise
 
 
 def ws_send_expect(sock: socket.socket, payload: bytes, expected: bytes) -> None:
@@ -125,11 +145,7 @@ def ws_send_expect(sock: socket.socket, payload: bytes, expected: bytes) -> None
     frame = bytes([0x81, 0x80 | len(payload)]) + mask
     frame += bytes(value ^ mask[index % 4] for index, value in enumerate(payload))
     sock.sendall(frame)
-    data = b""
-    deadline = time.time() + 3
-    while expected not in data and time.time() < deadline:
-        data += sock.recv(4096)
-    assert expected in data, data
+    ws_expect_text(sock, expected)
 
 
 def ws_echo(sock: socket.socket, payload: bytes) -> None:
@@ -409,10 +425,10 @@ def main() -> int:
                 assert old_https.getresponse().read() == b"0"
 
                 old_tcp = stream_open(ports["tcp"])
-                assert old_tcp.recv(256).startswith(b"[xs3-tcp]")
+                tcp_greeting(old_tcp)
                 tcp_echo(old_tcp, b"old-tcp-before")
                 old_tcps = stream_open(ports["tcps"], tls=True)
-                assert old_tcps.recv(256).startswith(b"[xs3-tcp]")
+                tcp_greeting(old_tcps)
                 tcp_echo(old_tcps, b"old-tcps-before")
 
                 old_ws = ws_open(ports["ws"])
@@ -484,10 +500,10 @@ def main() -> int:
 
                 with socket.create_connection(("127.0.0.1", ports["tcp"]), timeout=3) as new_tcp:
                     new_tcp.settimeout(3)
-                    assert new_tcp.recv(256).startswith(b"[xs3-tcp]")
+                    tcp_greeting(new_tcp)
                     tcp_echo(new_tcp, b"new-tcp")
                 with stream_open(ports["tcps"], tls=True) as new_tcps:
-                    assert new_tcps.recv(256).startswith(b"[xs3-tcp]")
+                    tcp_greeting(new_tcps)
                     tcp_echo(new_tcps, b"new-tcps")
                 new_ws = ws_open(ports["ws"])
                 try:
@@ -532,7 +548,7 @@ def main() -> int:
                 udp_echo(changed["udp"], b"retry")
                 for name in ("tcp", "tcps"):
                     with stream_open(changed[name], tls=name == "tcps") as stream:
-                        assert stream.recv(256).startswith(b"[xs3-tcp]")
+                        tcp_greeting(stream)
                         tcp_echo(stream, b"retry")
             except BaseException as exc:
                 failure = exc

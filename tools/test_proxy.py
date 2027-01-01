@@ -2503,7 +2503,7 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
 
     def test_retire_timeout(self):
         from test_guard import SCRIPT, ROOT
-        from reload_matrix_test import ws_open, ws_echo, tcp_echo
+        from reload_matrix_test import ws_open, ws_echo, tcp_echo, tcp_greeting
         self.s['host_default'].update(devfile='app.c', devlang='c')
         (self.root/'app.c').write_text(SCRIPT, encoding='utf8')
         endpoints = {}
@@ -2515,7 +2515,7 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
                                          'name': kind, 'devfile': filename, 'idle_timeout': 0,
                                          'retire_timeout': 400})
         with self.running(), connect(endpoints['tcp']) as tcp, ws_open(endpoints['ws']) as ws:
-            self.assertTrue(tcp.recv(256).startswith(b'[xs3-tcp]'))
+            tcp_greeting(tcp)
             time.sleep(.5)
             tcp_echo(tcp, b'before')
             ws_echo(ws, b'before')
@@ -2530,7 +2530,7 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
                 except ConnectionResetError:
                     pass  # WS retirement uses the registry's abort path.
             with connect(endpoints['tcp']) as new, ws_open(endpoints['ws']) as new_ws:
-                self.assertTrue(new.recv(256).startswith(b'[xs3-tcp]'))
+                tcp_greeting(new)
                 tcp_echo(new, b'after')
                 ws_echo(new_ws, b'after')
 
