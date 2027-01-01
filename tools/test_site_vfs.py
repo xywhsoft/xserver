@@ -261,6 +261,7 @@ def main() -> int:
                 conn.close()
             code, body = http_get("/about.html")
             check("GET /about.html 200", code == 200 and b"pack-about" in body)
+            check("a packed file is not a directory", http_get("/about.html/")[0] == 404)
             code, body = http_get("/big.js")
             check("GET /big.js 200 (large asset)",
                   code == 200 and len(body) >= 54000)
@@ -306,6 +307,8 @@ def main() -> int:
             time.sleep(0.5)
             code, body = http_get("/index.html")
             check("disk override wins", code == 200 and b"disk-wins" in body)
+            check("directory request does not serve the overridden packed file",
+                  http_get("/index.html/?v=1")[0] == 404)
             check("first packed index precedes second disk candidate",
                   b"pack-about" in http_get("/", host="h1.local")[1])
             for name in MIME_CASES:
@@ -432,6 +435,8 @@ def main() -> int:
             code, body = http_get("/")
             check("GET / honors static.index candidates",
                   code == 200 and b"pack-home-index" in body, f"status={code}")
+            check("trailing slash requires a directory without a disk root",
+                  http_get("/home.html/")[0] == 404)
             code, _ = http_get("/index.html")
             check("second candidate not present as file", code == 404,
                   f"status={code}")

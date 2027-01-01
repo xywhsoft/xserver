@@ -680,12 +680,10 @@ static void XS_HttpStatic(XS_HttpRecord* pRec)
 	char* sDecoded = NULL;
 	char* sRel = NULL;
 	char* sIndexPath = NULL;
-	xfileinfo tInfo;
 	size_t iEncoded;
 	size_t iDecoded = 0;
 	size_t iStart;
 	size_t i;
-	bool bDirectory = false;
 	char arrIndex[512];
 
 	if ( (pRec->tHead.MethodCode != XHTTP_METHOD_GET) &&
@@ -763,25 +761,21 @@ static void XS_HttpStatic(XS_HttpRecord* pRec)
 		}
 	}
 
-	/* 根目录、磁盘目录和包目录共用一份索引遍历，每个候选仍先查磁盘。 */
-	if ( !*sRel ) {
-		bDirectory = true;
-	} else if ( !pSite->pRoot || !xrtRootStat(pSite->pRoot, sRel, true, &tInfo) ) {
-		if ( XS_HttpTryFile(pRec, 200, NULL, sRel) ) goto cleanup;
-		if ( !XS_VfsActive() || sDecoded[iDecoded - 1] != '/' ) {
-			XS_HttpErrorPage(pRec, 404);
-			goto cleanup;
-		}
-		bDirectory = true;
-	} else if ( tInfo.Type == XFILE_TYPE_DIRECTORY ) {
-		bDirectory = true;
-	} else if ( tInfo.Type != XFILE_TYPE_FILE ) {
-		XS_HttpErrorPage(pRec, 404);
-		goto cleanup;
+	/* 尾斜杠只查目录索引。直接查包会被 VFS 去掉斜杠，误中同名普通文件。 */
+	bool bDirectory = sDecoded[iDecoded - 1] == '/';
+	xroot root = pSite->pRoot;
+	const xvalue* pIndex = pSite->pIndex;
+	/* 纯磁盘站点有多个索引时先确认目录存在，避免对缺失目录逐个尝试。 */
+	if ( root && *sRel && (!bDirectory || (pIndex && !XS_VfsActive() && xrtValueCount(pIndex) > 1)) ) {
+		xfileinfo info;
+		if ( !xrtRootStat(root, sRel, true, &info) ) {
+			if ( !XS_VfsActive() ) goto not_found;
+			root = NULL;
+		} else if ( info.Type == XFILE_TYPE_DIRECTORY ) bDirectory = true;
+		else if ( info.Type != XFILE_TYPE_FILE ) goto not_found;
 	}
 
 	if ( bDirectory ) {
-		const xvalue* pIndex = pSite->pIndex;
 		size_t iCount = pIndex ? xrtValueCount(pIndex) : 1u;
 		size_t iBase = iDecoded - 1;
 		bool bSlash = iBase && sRel[iBase - 1] != '/';
@@ -805,7 +799,8 @@ static void XS_HttpStatic(XS_HttpRecord* pRec)
 			if ( sIndexPath != arrIndex ) xrtFree(sIndexPath);
 			sIndexPath = NULL;
 		}
-	} else if ( XS_HttpTryFile(pRec, 200, pSite->pRoot, sRel) ) goto cleanup;
+	} else if ( XS_HttpTryFile(pRec, 200, root, sRel) ) goto cleanup;
+not_found:
 	XS_HttpErrorPage(pRec, 404);
 
 cleanup:
