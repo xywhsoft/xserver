@@ -94,6 +94,79 @@ def expect_upgrade(sock):
     return head
 
 
+def stream_generation(exe, packed):
+    # A single reload replaces all three scripts. Each old connection must keep
+    # its own script alive until its terminal callback, even after a new accept.
+    source = r'''
+#include <xsbase.h>
+#include <stdio.h>
+#define TAG "old"
+void EventData(XS_HostInfo* h, XS_StreamConn* c, xnetbuf* b) {
+    xrtNetBufConsume(b, 1);
+    xrtNetStreamSend(c->tcp, TAG, 3);
+}
+void WsBinary(XS_HostInfo* h, xwsstream* ws, xbytesview data) {
+    xrtWsStreamText(ws, XRT_STR_LITERAL(TAG));
+}
+XS_RequestResult RequestProc(XS_HttpReq* r) {
+    static const char reply[] = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n" TAG;
+    xrtNetStreamSend(r->tcp, reply, sizeof(reply)-1);
+    return XS_TAKEOVER;
+}
+void ServiceUnit(XS_HostInfo* h) { printf("unit-" TAG "-%s\n", h->Server->Name); }
+'''
+    with tempfile.TemporaryDirectory(prefix='xs-stream-generation-') as raw:
+        site = Site(exe, Path(raw))
+        (site.site/'app.c').write_bytes((ROOT/'release/script/http_main.c').read_bytes())
+        (site.site/'stream.c').write_text(source, encoding='utf8')
+        del site.data['guard']
+        ports = {}
+        for name, kind in [('tcp', 'tcp'), ('ws', 'ws'), ('taken', 'http')]:
+            port = free_port()
+            while port == site.port or port in ports.values():
+                port = free_port()
+            ports[name] = port
+            site.data['services'].append({'class': kind, 'name': name, 'ip': '127.0.0.1',
+                                          'port': port, 'devfile': 'stream.c'})
+
+        def connections(stack, tag):
+            tcp, ws, taken = [stack.enter_context(socket.create_connection(('127.0.0.1', port), timeout=5))
+                              for port in ports.values()]
+            upgrade_ws(ws)
+            taken.sendall(b'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n')
+            reply = b'HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n' + tag
+            assert exact(taken, len(reply)) == reply
+            tcp.sendall(b'?')
+            assert exact(tcp, 3) == tag
+            send_frame(ws, 2, b'?')
+            assert receive_frame(ws) == (1, tag)
+            return tcp, ws
+
+        with site.running(packed=packed, ready=False):
+            site.wait('[xs] running')
+            with contextlib.ExitStack() as stack:
+                tcp, ws = connections(stack, b'old')
+                send_frame(ws, 2, b'fragment', final=False)
+                send_frame(ws, 9, b'barrier')
+                assert receive_frame(ws) == (10, b'barrier')
+                override = (site.site.parent if packed else site.site)/'stream.c'
+                override.write_text(source.replace('"old"', '"new"'), encoding='utf8')
+                result = reload_all(site.port)
+                assert result['status'] == 'succeeded', result
+                connections(stack, b'new')
+                tcp.sendall(b'?')
+                assert exact(tcp, 3) == b'old'
+                send_frame(ws, 0, b'end')
+                assert receive_frame(ws) == (1, b'old')
+                assert 'unit-old-' not in site.log()
+            for name in ports:
+                site.wait('unit-old-' + name)
+        assert site.proc.returncode == 0, site.log()
+        for tag in ('old', 'new'):
+            for name in ports:
+                assert site.log().count(f'unit-{tag}-{name}') == 1, site.log()
+
+
 def handshake_limit(exe, packed):
     # Reach the parser's 64 KiB limit before the default receive buffer fills.
     # Keep individual lines below 8 KiB and the field count below 16.
@@ -569,6 +642,9 @@ def main():
     parser.add_argument('--exe', type=Path, required=True)
     args = parser.parse_args()
     exe = args.exe.resolve()
+    for packed in (False, True):
+        stream_generation(exe, packed)
+    print('PASS TCP, WS and HTTP takeover keep their original scripts through reload')
     for packed in (False, True):
         handshake_limit(exe, packed)
     print('PASS WS/WSS handshake head boundary and pipelined first frame')

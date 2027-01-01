@@ -950,8 +950,7 @@ static bool XS_HttpDispatch(XS_HttpRecord* pRec, size_t wire)
 {
 	XS_HttpRuntime* pRuntime = pRec->pRuntime;
 	bool bScript = pRuntime->arrHdrCache[pRec->iSite]->bScript;
-	/* 连接持有本代，发布后 host 的脚本直到 GenerationFinalize 才卸载。
-	 * 每次按当前请求的路由借用，只有接管才给记录单独留引用。 */
+	/* 每次按当前路由借用本代脚本，应用接管后也由连接持有本代。 */
 	XS_ScriptRuntime* pScript = bScript ? pRec->tReg.pHost->Runtime : NULL;
 	XS_HttpReq tReq;
 	XS_RequestResult eResult = XS_FALLBACK;
@@ -976,8 +975,7 @@ static bool XS_HttpDispatch(XS_HttpRecord* pRec, size_t wire)
 	}
 	/* 边界已验证，不再复制、解码脚本未读的余量。接管时把未读字节留给应用。 */
 	size_t used = eResult == XS_TAKEOVER ? (size_t)pRec->tBody.WireBytes : wire;
-	if ( pRec->tBody.WireBytes > wire || (used && !XS_HttpConsume(pRec, used)) ||
-	     (eResult == XS_TAKEOVER && !XS_ScriptRetain(pScript)) ) {
+	if ( pRec->tBody.WireBytes > wire || (used && !XS_HttpConsume(pRec, used)) ) {
 		XS_HttpFinishRequest(pRec, true);
 		return false;
 	}
@@ -985,7 +983,7 @@ static bool XS_HttpDispatch(XS_HttpRecord* pRec, size_t wire)
 	if ( eResult == XS_TAKEOVER ) {
 		bool bInstalled;
 
-		/* 应用接管仍属于本 generation；终态 Close 才出表并释放引用。 */
+		/* 先标记接管，阻止同步重入的 HTTP 驱动再次处理输入。 */
 		pRec->tReg.pScript = pScript;
 		if ( pRec->tReg.pTls != NULL ) {
 			bInstalled = xrtTlsStreamSetEvents(
@@ -996,7 +994,6 @@ static bool XS_HttpDispatch(XS_HttpRecord* pRec, size_t wire)
 		}
 		if ( !bInstalled ) {
 			pRec->tReg.pScript = NULL;
-			XS_ScriptRelease(pScript);
 			XS_HttpFinishRequest(pRec, true);
 			return false;
 		}

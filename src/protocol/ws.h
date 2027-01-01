@@ -312,10 +312,9 @@ static void XS_WsUpgrade(XS_WsConn* pConn)
 		XS_WsReject(pConn, eRoute == XS_VHOST_BAD_REQUEST ? 400 : 404);
 		return;
 	}
-	pScript = XS_ScriptAcquireHost(pHost);
-	if ( pScript == NULL ||
+	pScript = pHost->Runtime;
+	if ( XS_ScriptIsRetired(pScript) ||
 	     (pScript->procWsText == NULL && pScript->procWsBinary == NULL) ) {
-		XS_ScriptRelease(pScript);
 		XS_WsReject(pConn, 503);
 		return;
 	}

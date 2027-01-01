@@ -18,7 +18,7 @@ typedef struct XS_ConnRecord {
 	XS_HostInfo*		pHost;
 	struct XS_ConnRegistry*	pRegistry;
 	XS_ServerGeneration*	pGeneration;
-	XS_ScriptRuntime*	pScript;
+	XS_ScriptRuntime*	pScript;	/* 借用本代脚本，连接引用归还后才允许卸载 */
 	xnetstream*		pTcp;		/* 与 pTls 二选一 */
 	xtlsstream*		pTls;
 	xatomic64		tLastActive;	/* 单调毫秒，跨 worker 原子快照 */

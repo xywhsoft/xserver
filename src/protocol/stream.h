@@ -254,11 +254,9 @@ static bool XS_StreamBind(XS_ConnRegistry* pRegistry, XS_ConnRecord* r, const xt
 
 static void XS_StreamFree(XS_ConnRecord* r)
 {
-	XS_ScriptRuntime* pScript = r->pScript;
 	XS_ServerGeneration* pGeneration = r->pGeneration;
 	xrtFree(r);
 	XS_StreamRefund(pGeneration->iStreamBytes, false);
-	XS_ScriptRelease(pScript);
 	XS_GenerationConnectionRelease(pGeneration);
 }
 
@@ -350,8 +348,8 @@ static bool XS_TcpAccept(XS_ListenerSlot* pSlot, xnetstream* pTcp, xtlsstream* p
 		XS_TcpRecordRelease(r);
 		return false;
 	}
-	r->pScript = XS_ScriptAcquireHost(r->pHost);
-	if ( !r->pScript || !XS_StreamBind(&pRuntime->tRegistry, r, &g_XS_TlsStreamEvents) ) {
+	r->pScript = r->pHost->Runtime;
+	if ( XS_ScriptIsRetired(r->pScript) || !XS_StreamBind(&pRuntime->tRegistry, r, &g_XS_TlsStreamEvents) ) {
 		XS_TcpRecordRelease(r);
 		return false;
 	}
