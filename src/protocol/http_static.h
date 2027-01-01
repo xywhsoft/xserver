@@ -10,6 +10,8 @@
 typedef struct XS_HttpHostHdrs {
 	bool			bDenyDot;
 	bool			bScript;
+	uint32			iPackLen;
+	str			sPackRoot;	/* 装配时生成的包内目录，随本代释放 */
 	xroot			pRoot;		/* 锚定 host 根，所有静态文件操作都在根内解析 */
 	const xvalue*		pIndex;		/* 借用本代已校验的 static.index，空数组保留原义 */
 	const xvalue*		pErrorPages;	/* 借用本代已校验的 static.error_pages */
@@ -21,6 +23,7 @@ static void XS_HttpHdrCacheDiscard(XS_HttpHostHdrs* pHdrs)
 {
 	if ( pHdrs == NULL ) return;
 	if ( pHdrs->pRoot != NULL ) xrtRootClose(pHdrs->pRoot);
+	xrtFree(pHdrs->sPackRoot);
 	xrtFree(pHdrs);
 }
 

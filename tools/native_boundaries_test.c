@@ -179,6 +179,8 @@ static void check_static_options(void)
 		xvalue* config = xrtJsonParse(xrtStrView(cases[i].json));
 		XS_HttpHostHdrs* site = xrtCalloc(1, sizeof(*site));
 		assert(config && site);
+		site->sPackRoot = xrtStrDup("wwwroot/docs");
+		assert(site->sPackRoot);
 		bool ok = XS_HttpStaticOptions(site, "test", config, err, sizeof(err));
 		assert(ok == (cases[i].error == NULL));
 		assert(site->iCount == cases[i].fields);

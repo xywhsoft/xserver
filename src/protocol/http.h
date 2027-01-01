@@ -514,16 +514,13 @@ static void XS_HttpServeFile(XS_HttpRecord* r, uint16 status, const char* name,
 
 static int XS_HttpVfsEntry(XS_HttpRecord* pRec, const char* sRel)
 {
-	const char* sPath = pRec->tReg.pHost->Path;
+	const XS_HttpHostHdrs* site = pRec->pRuntime->arrHdrCache[pRec->iSite];
 	char aPack[XS_VFS_MAX_PATH_BYTES + 1];
-	if ( !XS_VfsActive() || !sPath || !*sPath || !*sRel || *sRel == '/' ) return -1;
-	const char* sApp = xsAppPath();
-	size_t nApp = sApp ? strlen(sApp) : 0;
-	if ( nApp && strncmp(sPath, sApp, nApp) == 0 &&
-	     (sPath[nApp] == '/' || sPath[nApp] == '\\') ) sPath += nApp + 1;
-	size_t n = strlen(sPath), m = strlen(sRel);
-	if ( !n || n >= XS_VFS_MAX_PATH_BYTES || m > XS_VFS_MAX_PATH_BYTES - n - 1 ) return -1;
-	for ( size_t i = 0; i < n; i++ ) aPack[i] = sPath[i] == '\\' ? '/' : sPath[i];
+	size_t n = site->iPackLen;
+	if ( !n || n >= XS_VFS_MAX_PATH_BYTES || !*sRel || *sRel == '/' ) return -1;
+	size_t m = strlen(sRel);
+	if ( m > XS_VFS_MAX_PATH_BYTES - n - 1 ) return -1;
+	memcpy(aPack, site->sPackRoot, n);
 	aPack[n] = '/';
 	memcpy(aPack + n + 1, sRel, m + 1);
 	return XS_VfsLookup(aPack);
@@ -607,17 +604,6 @@ static const char* XS_HttpMime(const char* sName)
 		}
 	}
 	return "application/octet-stream";
-}
-
-static str XS_HttpHostRoot(XS_HostInfo* pHost)
-{
-	if ( pHost->Path == NULL ) {
-		return xrtStrDup(XS_AppPath());
-	}
-	if ( xrtPathIsAbs(pHost->Path) ) {
-		return xrtStrDup(pHost->Path);
-	}
-	return xrtPathJoin(XS_AppPath(), pHost->Path);
 }
 
 static void XS_HttpStatic(XS_HttpRecord* pRec)
@@ -1405,17 +1391,23 @@ static XS_HttpHostHdrs* XS_HttpHdrCacheBuild(
 	const char* name = pHost->Name ? pHost->Name : "?";
 	const xvalue* pStatic = pHost->Custom ? xrtValueObjectGet(pHost->Custom, XRT_STR_LITERAL("static")) : NULL;
 	XS_HttpHostHdrs* pHdrs;
-	str sRoot;
+	/* 非空 path 已按配置目录解析为绝对路径。未配置时只使用磁盘应用目录。 */
+	const char* sRoot = pHost->Path && *pHost->Path ? pHost->Path : XS_AppPath();
 
 	pHdrs = (XS_HttpHostHdrs*)xrtCalloc(1, sizeof(XS_HttpHostHdrs));
 	if ( pHdrs == NULL ) return NULL;
 	pHdrs->bDenyDot = true;
 	pHdrs->bScript = XS_HostHasScript(pHost);
-	sRoot = XS_HttpHostRoot(pHost);
-	if ( sRoot == NULL ) {
-		snprintf(sErr, iErrCap, "http host '%s' static root path allocation failed",
-			name);
-		goto failed;
+	if ( XS_VfsActive() && pHost->Path && *pHost->Path ) {
+		xrtClearError();
+		pHdrs->sPackRoot = XS_AppSitePath(sRoot);
+		if ( pHdrs->sPackRoot ) {
+			if ( strcmp(pHdrs->sPackRoot, ".") )
+				pHdrs->iPackLen = (uint32)strlen(pHdrs->sPackRoot);
+		} else if ( xrtErrorKind(xrtGetError()) == XERR_MEMORY ) {
+			snprintf(sErr, iErrCap, "http host '%s' static root path allocation failed", name);
+			goto failed;
+		}
 	}
 	pHdrs->pRoot = xrtRootOpen(sRoot);
 	if ( pHdrs->pRoot == NULL ) {
@@ -1428,13 +1420,11 @@ static XS_HttpHostHdrs* XS_HttpHdrCacheBuild(
 			snprintf(sErr, iErrCap, "http host '%s' cannot open static root '%s'%s%s",
 				name, sRoot,
 				sMessage != NULL ? ": " : "", sMessage != NULL ? sMessage : "");
-			xrtFree(sRoot);
 			goto failed;
 		}
 		printf("[xs] http host '%s' static root '%s' on disk missing, serving from app pack\n",
 			name, sRoot);
 	}
-	xrtFree(sRoot);
 	if ( !XS_HttpStaticOptions(pHdrs, name, pStatic, sErr, iErrCap) )
 		goto failed;
 	return pHdrs;

@@ -166,6 +166,8 @@ def check(exe: Path) -> None:
         (run / "wwwroot").mkdir(parents=True)
         (site / "wwwroot/index.txt").write_text("packed static", encoding="utf-8")
         (site / "wwwroot/index.html").write_text("default index", encoding="utf-8")
+        (site / "alternate").mkdir()
+        (site / "alternate/index.html").write_text("alternate index", encoding="utf-8")
         # Nested source lookup uses TCC's ASCII-insensitive keys. Unused
         # headers must stay outside the shared archive data cache.
         headers = site / "Headers"
@@ -230,6 +232,7 @@ def check(exe: Path) -> None:
         invalid = subprocess.run([str(packed)], cwd=site, capture_output=True, timeout=10)
         assert invalid.returncode == 1 and b"config load failed" in invalid.stdout
         config["services"][0]["override"] = True
+        hosts[0]["path"] = "alternate"
         packed_index = hosts[0]["static"]["index"]
         hosts[0]["static"]["index"] = []
         hosts[0]["static"]["error_pages"]["404"] = "index.html"
@@ -247,23 +250,25 @@ def check(exe: Path) -> None:
                         time.sleep(0.05)
                 reload_site(port, "all")
                 assert get(port, "/config") == (200, "disk")
-                assert get(port, "/") == (404, "default index")
+                assert get(port, "/") == (404, "alternate index")
                 assert get(port, "/", "h1.local") == (200, "default index")
                 hosts[0]["static"]["index"] = ["index.html", 123]
                 disk_config.write_text(json.dumps(config), encoding="utf-8")
                 reload_site(port, "all", "failed")
-                assert get(port, "/") == (404, "default index")
+                assert get(port, "/") == (404, "alternate index")
+                hosts[0]["path"] = "wwwroot"
                 hosts[0]["static"]["index"] = packed_index
                 hosts[0]["static"]["error_pages"]["404"] = "index.txt"
                 with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as old:
-                    assert request(old, "/missing") == (404, "default index")
+                    assert request(old, "/missing") == (404, "alternate index")
                     original = old.sock
                     disk_config.unlink()
                     reload_site(port, "all")
                     assert get(port, "/config") == (200, "pack")
                     assert get(port, "/") == (200, "packed static")
                     assert get(port, "/missing") == (404, "packed static")
-                    assert request(old, "/missing") == (404, "default index")
+                    assert request(old, "/missing") == (404, "alternate index")
+                    assert request(old, "/index.html") == (200, "alternate index")
                     assert original is not None and old.sock is original
             finally:
                 if cold.poll() is None:

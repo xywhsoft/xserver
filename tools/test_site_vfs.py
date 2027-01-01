@@ -170,6 +170,21 @@ def make_site(dir_: Path, dev_inc: str | None = None) -> None:
     hosts[3]["host"] += ";" + ";".join(f"alias{i:03d}.local" for i in reversed(range(128)))
     hosts[3]["static"] = {"headers": {"X-Site": "last"}, "error_pages": {"404": "about.html", "500": "about.html"}}
     hosts.insert(2, {"name": "off", "enabled": False, "host": "disabled.local"})
+    # 绝对路径保持用户写法。嵌套站点的磁盘根和包内根应指向同一目录。
+    run = dir_.parent / "run"
+    external = dir_.parent / "wwwroot"
+    if external.anchor == "/":
+        # POSIX 绝对路径不能因 VFS 折叠开头的斜杠而命中包内同名条目。
+        mirror = dir_ / external.relative_to(external.anchor)
+        mirror.mkdir(parents=True)
+        (mirror / "about.html").write_bytes(b"unrelated")
+    hosts.extend([
+        {"name": "nested", "host": "nested.local", "path": run.as_posix() + "/./wwwroot/docs/",
+         "static": {"error_pages": {"404": "index.html"}}},
+        {"name": "external", "host": "external.local", "path": str(external)},
+        {"name": "empty", "host": "empty.local", "path": ""},
+        {"name": "app", "host": "app.local", "path": "."},
+    ])
     if dev_inc is not None:
         # 回归：超长 dev_inc 段（512~1007）曾写穿 512 栈缓冲
         for h in hosts:
@@ -238,6 +253,8 @@ def main() -> int:
         rundir = tmp_path / "run"
         rundir.mkdir()
         (rundir / "wwwroot").mkdir()          # 空目录：pRoot 成功打开，
+        (tmp_path / "wwwroot").mkdir()
+        (tmp_path / "wwwroot" / "index.html").write_bytes(b"external")
         runexe = rundir / "app.exe"            # 运行期投递文件可被磁盘层看到
         shutil.copy2(packed, runexe)
         # pack 写出的是字节文件；POSIX 夹具须继承宿主的可执行权限。
@@ -250,6 +267,14 @@ def main() -> int:
             code, body = http_get("/index.html")
             check("GET /index.html 200", code == 200)
             check("content from pack", b"pack-index" in body)
+            nested = (site / "wwwroot/docs/index.html").read_bytes()
+            check("absolute nested root serves packed index", http_get("/", host="nested.local") == (200, nested))
+            check("absolute nested root serves packed error page",
+                  http_get("/missing", host="nested.local") == (404, nested))
+            check("external root serves disk only", http_get("/", host="external.local") == (200, b"external")
+                  and http_get("/about.html", host="external.local")[0] == 404)
+            for host in ("empty.local", "app.local"):
+                check(f"{host} has no package fallback", http_get("/wwwroot/index.html", host=host)[0] == 404)
             for i in range(1, 4):
                 code, body = http_get("/index.html", host=f"h{i}.local")
                 check(f"shared packed script host h{i}",
