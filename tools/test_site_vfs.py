@@ -27,6 +27,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PORT = 0
 PASSED = 0
 FAILED = 0
+# Names and values total 1792 bytes, leaving 256 bytes for framing and built-ins.
+STACK_HEADERS = {"aLLoW": "HEAD, GET", **{f"X-Part-{i}": str(i) * 246 for i in range(7)}}
 LARGE_HEADERS = {f"X-Part-{i}": str(i) * 300 for i in range(8)}
 MIME_CASES = {
     "bundle.min.Js": "text/javascript; charset=utf-8",
@@ -143,7 +145,7 @@ def make_site(dir_: Path, dev_inc: str | None = None) -> None:
     hosts = [{"enabled": True, "name": f"h{i}", "host": f"h{i}.local",
               "path": "wwwroot", "devlang": "c", "devfile": "main.c"}
              for i in range(4)]
-    hosts[1]["static"] = {"headers": {"aLLoW": "HEAD, GET"}, "error_pages": {"405": "about.html"},
+    hosts[1]["static"] = {"headers": STACK_HEADERS, "error_pages": {"405": "about.html"},
                           "index": ["about.html", "index.html"]}
     hosts[2]["static"] = {"headers": LARGE_HEADERS, "error_pages": {"405": "about.html"}}
     hosts[3]["host"] += ";" + ";".join(f"alias{i:03d}.local" for i in reversed(range(128)))
@@ -244,14 +246,15 @@ def main() -> int:
                               response.status == 405 and response.headers.get_all("Allow") == [allow]
                               and (b"405" if host == "h0.local" else b"pack-about") in data)
                 index_body = (site / "wwwroot/index.html").read_bytes()
-                for method in ("HEAD", "GET"):
-                    conn.request(method, "/index.html", headers={"Host": "h2.local"})
-                    with conn.getresponse() as response:
-                        data = response.read()
-                        check(f"{method} with eight headers exceeding 2 KiB",
-                              response.status == 200 and data == (index_body if method == "GET" else b"")
-                              and response.getheader("Content-Length") == str(len(index_body))
-                              and all(response.getheader(k) == v for k, v in LARGE_HEADERS.items()))
+                for host, fields in [("h1.local", STACK_HEADERS), ("h2.local", LARGE_HEADERS)]:
+                    for method in ("HEAD", "GET"):
+                        conn.request(method, "/index.html", headers={"Host": host})
+                        with conn.getresponse() as response:
+                            data = response.read()
+                            check(f"{method} with eight custom headers on {host}",
+                                  response.status == 200 and data == (index_body if method == "GET" else b"")
+                                  and response.getheader("Content-Length") == str(len(index_body))
+                                  and all(response.getheader(k) == v for k, v in fields.items()))
                 for key, site_header in [("Alias000.LOCAL:80", "last"), ("alias064.local", "last"),
                                          ("alias127.local", "last"), ("missing.local", None)]:
                     conn.request("GET", "/index.html", headers={"Host": key})

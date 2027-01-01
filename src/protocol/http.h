@@ -255,15 +255,15 @@ static bool XS_HttpRespond(XS_HttpRecord* r, uint16 status, const char* type,
 	unsigned char local[2048];
 	unsigned char* head = local;
 	xhttpfield fields[XS_HTTP_MAX_EXTRA_FIELDS + 4];
-	size_t used = 0, size = sizeof(local);
+	size_t used = 0, size = sizeof(local), extraBytes = 0;
 	char text[32];
 	size_t digits;
 	if ( !xrtUIntWrite(length, 10, text, sizeof(text), &digits, 0) ) return false;
 	fields[used++] = (xhttpfield){XRT_STR_LITERAL("Content-Length"), xrtStrViewN(text, digits)};
 	if ( type ) fields[used++] = (xhttpfield){XRT_STR_LITERAL("Content-Type"), xrtStrView(type)};
-	if ( count ) {
-		memcpy(fields + used, extra, count * sizeof(*extra));
-		used += count;
+	for ( size_t i = 0; i < count; ++i ) {
+		fields[used++] = extra[i];
+		extraBytes += extra[i].Name.Size + extra[i].Value.Size;
 	}
 	/* 静态层的 405 必须声明支持的方法，保留自定义错误页已有的 Allow。 */
 	if ( status == 405 && !xrtHttpFieldGet(extra, count, XRT_STR_LITERAL("Allow")) )
@@ -273,8 +273,10 @@ static bool XS_HttpRespond(XS_HttpRecord* r, uint16 status, const char* type,
 		fields[used++] = (xhttpfield){XRT_STR_LITERAL("Connection"), XRT_STR_LITERAL("keep-alive")};
 
 	xstrview reason = xrtHttpStatusText(status);
-	/* 内置字段长度有界，只有附加响应头可能超出栈缓冲。 */
-	if ( count && !xrtHttp1ResponseWrite(version, status, reason, fields, used, NULL, 0, &size) )
+	/* 为状态行、内置字段和至多 8 个附加字段的分隔符留足 256 字节。
+	 * 只有可能装不下时才让 XRT 预先校验并计算精确大小。 */
+	if ( extraBytes > sizeof(local) - 256 &&
+	     !xrtHttp1ResponseWrite(version, status, reason, fields, used, NULL, 0, &size) )
 		return false;
 	if ( size > sizeof(local) ) {
 		head = xrtMalloc(size);
