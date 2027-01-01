@@ -1325,6 +1325,18 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
         with self.running():
             self.assertEqual(self.get('/')[0].status, 502)
 
+    def test_request_options(self):
+        self.full.update(websocket=True)
+        with self.running():
+            for fields, status in [(b'Upgrade: websocket', 400),
+                                   (b'Expect: other', 417),
+                                   (b'Expect: 100-continue\r\neXPeCt: 100-Continue', 417),
+                                   (b'Upgrade: websocket\r\nExpect: other', 417)]:
+                with self.subTest(fields=fields), connect(self.front) as s:
+                    s.sendall(b'GET / HTTP/1.1\r\nHost: api.test\r\n' + fields + b'\r\n\r\n')
+                    with s.makefile('rb') as reader:
+                        self.assertEqual(int(reader.readline().split()[1]), status)
+
     def test_framing(self):
         with self.running():
             c = self.client()

@@ -1211,7 +1211,8 @@ static int XS_HttpBegin(XS_HttpRecord* r, const xnetbuf* buf, size_t avail)
 		return route == XS_VHOST_BAD_REQUEST ? 400 : 404;
 	}
 	if ( !xrtHttp1RequestBodyPlan(&r->tHead, &r->tPlan) ) return 400;
-	int selected=XS_PSelect(r);
+	bool expect;
+	int selected=XS_PSelect(r,&expect);
 	if ( selected ) return selected;
 	xhttp1bodylimits limits=rt->tBodyLimits;
 	if ( r->route && r->route->bodyLimit ) limits.MaxBody=r->route->bodyLimit;
@@ -1224,8 +1225,7 @@ static int XS_HttpBegin(XS_HttpRecord* r, const xnetbuf* buf, size_t avail)
 			r->iBodyReserved=window;
 		}
 		static const char interim[]="HTTP/1.1 100 Continue\r\n\r\n";
-		if ( XS_PField(&r->tHead,"Expect") &&
-		     XS_HttpSend(&r->tReg,interim,sizeof(interim)-1)!=XNET_RESULT_OK ) return 503;
+		if ( expect && XS_HttpSend(&r->tReg,interim,sizeof(interim)-1)!=XNET_RESULT_OK ) return 503;
 	}
 	return XS_HttpConsume(r, r->tHead.Bytes) ? 1 : 500;
 }

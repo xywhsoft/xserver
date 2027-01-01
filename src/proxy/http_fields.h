@@ -8,11 +8,6 @@ static inline bool XS_PEqual(xstrview a, const char* literal)
 	return a.Size==strlen(literal) && xrtHttpTokenEqual(a,xrtStrViewN(literal,a.Size));
 }
 
-static const xhttpfield* XS_PField(const xhttp1head* h, const char* name)
-{
-	return xrtHttpFieldGet(h->Fields,h->FieldCount,xrtStrView(name));
-}
-
 static bool XS_PLine(xstrbuf* buf, xstrview name, xstrview value)
 {
 	return xrtStrBufAppend(buf,name) && XS_PADD(buf,": ") && xrtStrBufAppend(buf,value) &&
@@ -123,7 +118,7 @@ static bool XS_PRequestHead(XS_HttpRecord* r, xstrbuf* b)
 	     ((!target.Size || target.Data[0]!='/') && !XS_PADD(b,"/")) || !xrtStrBufAppend(b,target) ||
 	     !XS_PADD(b," HTTP/1.1\r\n") || !XS_PFields(b,h,r->route,NULL) ||
 	     !XS_PFraming(b,h,r->tPlan) ) return false;
-	if ( XS_PField(h,"Upgrade") && !XS_PADD(b,"Connection: Upgrade\r\nUpgrade: websocket\r\n") )
+	if ( (h->Flags&XHTTP1_UPGRADE) && !XS_PADD(b,"Connection: Upgrade\r\nUpgrade: websocket\r\n") )
 		return false;
 	char ip[64];
 	size_t n=xrtNetAddrText(&remote,ip,sizeof(ip));
@@ -146,7 +141,7 @@ static bool XS_PResponseHead(xstrbuf* b, xhttp1head* h, xhttp1bodyplan plan, boo
  * advertise extensions upstream, including permessage-deflate. */
 static bool XS_PUpgrade(xhttp1head* request,xhttp1head* response)
 {
-	const xhttpfield* key=XS_PField(request,"Sec-WebSocket-Key");
+	const xhttpfield* key=xrtHttp1Field(request,XRT_STR_LITERAL("Sec-WebSocket-Key"));
 	xwsupgradeclientconfig config;
 	xrtWsUpgradeClientConfigInit(&config);
 	xstrbuf protocols;

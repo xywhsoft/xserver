@@ -980,7 +980,7 @@ static int XS_PReadHead(XS_PTx* t)
 	if ( rc==XHTTP1_READY ) t->status=h.Status;
 	if ( rc==XHTTP1_READY && h.Status==101 ) {
 		XS_HttpRecord* r=t->client;
-		if ( !t->sent || !r->route->websocket || !XS_PField(&r->tHead,"Upgrade") ||
+		if ( !t->sent || !r->route->websocket || !(r->tHead.Flags&XHTTP1_UPGRADE) ||
 		     !XS_PUpgrade(&r->tHead,&h) ||
 		     !XS_PResponseHead(&t->response.bytes,&h,t->plan,false,r->route,p->peer) )
 			return -1;
@@ -1185,7 +1185,7 @@ static bool XS_PRetry(XS_PTx* t)
 		return false;
 	xrtAtomic64Store(&t->peer->failedUntil,XS_IdleNow()+g->cooldown,XMEMORY_RELEASE);
 	if ( !g->retry || t->attempts || t->wrote || t->committed || t->received ||
-	     r->tPlan.Mode!=XHTTP1_BODY_NONE || XS_PField(&r->tHead,"Upgrade") ||
+	     r->tPlan.Mode!=XHTTP1_BODY_NONE || (r->tHead.Flags&XHTTP1_UPGRADE) ||
 	     (r->tHead.MethodCode!=XHTTP_METHOD_GET && r->tHead.MethodCode!=XHTTP_METHOD_HEAD) ) return false;
 	++t->attempts;
 	XS_PReturn(t,false);
@@ -1316,8 +1316,9 @@ static int XS_PStart(XS_HttpRecord* r, size_t bufferedBody)
 	return 0;
 }
 
-static int XS_PSelect(XS_HttpRecord* r)
+static int XS_PSelect(XS_HttpRecord* r, bool* expect)
 {
+	*expect=false;
 	r->route=NULL;
 	XS_PConfig* c=&r->pRuntime->proxy;
 	if ( !c->sites ) return 0;
@@ -1328,11 +1329,17 @@ static int XS_PSelect(XS_HttpRecord* r)
 	r->route=XS_PMatch(s,r->tPath);
 	if ( !r->route ) return s->exclusive ? 404 : 0;
 	if ( r->tHead.Version!=XHTTP_VERSION_1_1 || (r->tHead.Flags&XHTTP1_TRANSFER_OTHER) ) return 400;
-	const xhttpfield* expect=XS_PField(&r->tHead,"Expect");
-	if ( expect && !XS_PEqual(expect->Value,"100-continue") ) return 417;
-	for ( size_t i=0;expect && i<r->tHead.FieldCount;++i )
-		if ( &r->tHead.Fields[i]!=expect && XS_PEqual(r->tHead.Fields[i].Name,"Expect") ) return 417;
-	if ( XS_PField(&r->tHead,"Upgrade") ) {
+	/* A bare Upgrade must still be rejected. Only use XHTTP1_UPGRADE after validation. */
+	bool upgrade=false;
+	for ( size_t i=0;i<r->tHead.FieldCount;++i ) {
+		const xhttpfield* f=&r->tHead.Fields[i];
+		if ( XS_PEqual(f->Name,"Upgrade") ) upgrade=true;
+		else if ( XS_PEqual(f->Name,"Expect") ) {
+			if ( *expect || !XS_PEqual(f->Value,"100-continue") ) return 417;
+			*expect=true;
+		}
+	}
+	if ( upgrade ) {
 		xwsupgradeserverconfig options;
 		xrtWsUpgradeServerConfigInit(&options);
 		xwsupgrade handshake;
