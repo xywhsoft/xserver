@@ -42,9 +42,9 @@ static void XS_GenerationFinalize(XS_ServerGeneration* pGeneration)
 
 	/* 所有异步资源均已终态：此后脚本 owner 引用可安全撤销。 */
 	if ( pServer != NULL ) {
-		XS_ScriptUnitHost(pServer->DefaultHost);
+		XS_HostSetScript(pServer->DefaultHost, NULL);
 		for ( i = 0; i < pServer->HostCount; i++ ) {
-			XS_ScriptUnitHost(pServer->Hosts[i]);
+			XS_HostSetScript(pServer->Hosts[i], NULL);
 		}
 	}
 

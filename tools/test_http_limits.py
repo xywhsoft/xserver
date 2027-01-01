@@ -333,6 +333,10 @@ def failed_batch_preparation(exe, packed, bind_conflict):
         unit = "void ServiceUnit(XS_HostInfo* pHost)\n{"
         assert unit in command
         (site.site / "app.c").write_text(command.replace(unit, unit + """
+    if (!g_Ready) {
+        puts("Unit before Init");
+        return;
+    }
     if (!g_ReloadCount) {
         puts("Holding first Unit");
         fflush(stdout);
@@ -396,6 +400,7 @@ def failed_batch_preparation(exe, packed, bind_conflict):
             finally:
                 release.touch()
         assert site.proc.returncode == 0, site.log()
+        assert "Unit before Init" not in site.log(), site.log()
         assert site.log().count("generation finalized:") == (8 if bind_conflict else 5), site.log()
 
 

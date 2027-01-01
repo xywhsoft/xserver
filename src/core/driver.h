@@ -195,11 +195,11 @@ static bool XS_ServerPrepareScripts(XS_ServerInfo* s, XS_VHostTable* table, uint
 		}
 		if ( ws && !script->procWsText && !script->procWsBinary ) {
 			snprintf(error, cap, "ws host '%s' requires script exporting WsText/WsBinary", h->Name);
-			XS_ScriptDiscardCompiled(script);
+			XS_ScriptRetire(script);
 			return false;
 		}
-		if ( initial ) XS_ScriptAttach(h, script);
-		else (void)XS_ScriptMountPrepared(h, script);
+		if ( initial ) XS_ScriptInitializePrepared(h, script);
+		XS_HostSetScript(h, script);
 	}
 	return true;
 }

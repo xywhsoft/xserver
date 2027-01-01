@@ -103,9 +103,10 @@ static void XS_TimerFlushPrepared(XS_ScriptRuntime* script, bool publish);
 
 static void XS_ScriptCallUnit(XS_ScriptRuntime* pRuntime)
 {
+	/* 编译或绑定失败的候选也会走最终释放，但未完成初始化时不调用 Unit。 */
 	if ( pRuntime != NULL &&
 	     xrtAtomic32Exchange(&pRuntime->tUnitCalled, 1, XMEMORY_ACQ_REL) == 0 &&
-	     pRuntime->procUnit != NULL ) {
+	     pRuntime->procUnit != NULL && xrtAtomic32Load(&pRuntime->tInitialized, XMEMORY_ACQUIRE) ) {
 		XS_ScriptRuntime* pPrevious = XS_ScriptEnter(pRuntime);
 
 		pRuntime->procUnit(pRuntime->pHost);
@@ -370,81 +371,16 @@ static void XS_ScriptInitializePrepared(XS_HostInfo* pHost, XS_ScriptRuntime* pR
 	xrtAtomic32Store(&pRuntime->tInitialized, 1, XMEMORY_RELEASE);
 }
 
-static XS_ScriptRuntime* XS_ScriptMountPrepared(
-	XS_HostInfo* pHost,
-	XS_ScriptRuntime* pRuntime)
+/* 仅在发布前挂载，或回滚、最终析构时摘下。运行中的连接借用本代脚本，
+ * 不在已发布的 host 上换代。锁外退役，避免 Unit 重入时持有主机锁。 */
+static void XS_HostSetScript(XS_HostInfo* pHost, XS_ScriptRuntime* pRuntime)
 {
-	XS_ScriptRuntime* pPrevious;
-
-	if ( pHost == NULL || pRuntime == NULL ) return NULL;
+	if ( !pHost || !pHost->RuntimeLock ) return;
 	xrtMutexLock((xmutex*)pHost->RuntimeLock);
-	pPrevious = (XS_ScriptRuntime*)pHost->Runtime;
+	XS_ScriptRuntime* pPrevious = pHost->Runtime;
 	pHost->Runtime = pRuntime;
 	xrtMutexUnlock((xmutex*)pHost->RuntimeLock);
-	return pPrevious;
-}
-
-static void XS_ScriptDiscardPrepared(XS_ScriptRuntime* pRuntime)
-{
-	if ( pRuntime == NULL ) return;
-	/* 纯编译/绑定阶段尚未执行 Init 时，不得为它调用 ServiceUnit。 */
-	if ( xrtAtomic32Load(&pRuntime->tInitialized, XMEMORY_ACQUIRE) == 0 ) {
-		xrtAtomic32Store(&pRuntime->tUnitCalled, 1, XMEMORY_RELEASE);
-	}
-	XS_ScriptRetire(pRuntime);
-}
-
-/* 整个 server 预编译阶段后续脚本失败：此 runtime 从未 Init，
- * 因此析构时不得调用 ServiceUnit。 */
-static void XS_ScriptDiscardCompiled(XS_ScriptRuntime* pRuntime)
-{
-	if ( pRuntime == NULL ) return;
-	xrtAtomic32Store(&pRuntime->tUnitCalled, 1, XMEMORY_RELEASE);
-	XS_ScriptRetire(pRuntime);
-}
-
-/* server/all 候选未发布：先从私有 host 槽位拆下，再退役。 */
-static void XS_ScriptDiscardMountedPrepared(
-	XS_HostInfo* pHost,
-	XS_ScriptRuntime* pRuntime)
-{
-	if ( pHost == NULL || pRuntime == NULL ) return;
-	xrtMutexLock((xmutex*)pHost->RuntimeLock);
-	if ( pHost->Runtime == pRuntime ) pHost->Runtime = NULL;
-	xrtMutexUnlock((xmutex*)pHost->RuntimeLock);
-	XS_ScriptDiscardPrepared(pRuntime);
-}
-
-/* 挂载并初始化（ServiceInit 内可 xsSwapTake 取回交接数据）。 */
-static void XS_ScriptAttach(XS_HostInfo* pHost, XS_ScriptRuntime* pRuntime)
-{
-	XS_ScriptRuntime* pPrevious = NULL;
-
-	if ( pRuntime != NULL ) {
-		XS_ScriptInitializePrepared(pHost, pRuntime);
-		pPrevious = XS_ScriptMountPrepared(pHost, pRuntime);
-	} else if ( pHost != NULL ) {
-		xrtMutexLock((xmutex*)pHost->RuntimeLock);
-		pPrevious = (XS_ScriptRuntime*)pHost->Runtime;
-		pHost->Runtime = NULL;
-		xrtMutexUnlock((xmutex*)pHost->RuntimeLock);
-	}
 	if ( pPrevious != NULL && pPrevious != pRuntime ) XS_ScriptRetire(pPrevious);
-}
-
-/* 卸载阶段一：ServiceUnit（脚本仍可使用全部宿主能力，含关闭自己的监听器） */
-static void XS_ScriptUnitHost(XS_HostInfo* pHost)
-{
-	XS_ScriptRuntime* pRuntime;
-
-	if ( pHost == NULL || pHost->RuntimeLock == NULL ) {
-		return;
-	}
-	xrtMutexLock((xmutex*)pHost->RuntimeLock);
-	pRuntime = (XS_ScriptRuntime*)pHost->Runtime;
-	pHost->Runtime = NULL;
-	xrtMutexUnlock((xmutex*)pHost->RuntimeLock);
-	XS_ScriptRetire(pRuntime);
 }
 
 /* custom 停机阶段：先通知脚本关闭自持资源，但保留 TCC owner 到引擎停止后。 */

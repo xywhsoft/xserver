@@ -875,7 +875,7 @@ static void XS_ReloadDiscardCandidate(XS_ReloadPlanItem* item)
 	XS_GenerationDiscard(pServer->Generation);
 	for ( uint32 i = 0; i <= pServer->HostCount; i++ ) {
 		XS_HostInfo* pHost = XS_ServerHostAt(pServer, i);
-		if ( pHost->Runtime ) XS_ScriptDiscardMountedPrepared(pHost, pHost->Runtime);
+		if ( pHost->Runtime ) XS_HostSetScript(pHost, NULL);
 	}
 	if ( !pServer->Generation ) {
 		/* 编译未完成，尚无异步引用或 Init，直接释放计划持有的资源。 */
