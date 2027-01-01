@@ -1089,15 +1089,19 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
             self.assertIn(b'\r\n\r\n' + SMALL_BODY + b'HTTP/1.1 200', packet)
             self.assertTrue(packet.endswith(b'local'))
 
-    def small_upload_window(self):
-        limit = 4096
+    def use_https_frontend(self):
         secure = port()
         while secure == self.front:
             secure = port()
         shutil.copytree(Path(__file__).resolve().parents[1]/'release/tls', self.root/'tls')
         self.s['host_default'].update(tls_cert='tls/xtps_cert.pem', tls_key='tls/xtps_key.pem')
-        self.s.update(tls=True, ip_tls='127.0.0.1', port_tls=secure, recv_limit=limit,
-                      header_limit=limit, body_timeout=0, idle_timeout=0)
+        self.s.update(tls=True, ip_tls='127.0.0.1', port_tls=secure)
+        return secure
+
+    def small_upload_window(self):
+        limit = 4096
+        secure = self.use_https_frontend()
+        self.s.update(recv_limit=limit, header_limit=limit, body_timeout=0, idle_timeout=0)
         self.full.update(stream_request=True, body_limit=65536)
         return secure
 
@@ -1274,15 +1278,32 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
             self.assertEqual(self.get('/large')[1], bytes(range(256))*8192)
             self.assertEqual(self.get('/eof')[1], b'bye')
 
+    def test_proxy_after_pipeline_yield(self):
+        # Switch hosts at the 32-request yield boundary, then resume the script.
+        from test_guard import SCRIPT
+        from test_http_limits import connect as http_connect, response
+        secure = self.use_https_frontend()
+        self.s['host_default']['devfile'] = 'app.c'
+        (self.root/'app.c').write_text(SCRIPT, encoding='utf8')
+        ready = b'GET /ready HTTP/1.1\r\nHost: www.test\r\n'
+        pipeline = ((ready + b'\r\n') * 32 + b'GET /empty HTTP/1.1\r\nHost: api.test\r\n\r\n'
+                    + ready + b'Connection: close\r\n\r\n')
+        for packed in (False, True):
+            with self.subTest(packed=packed), self.running(packed=packed):
+                for target, tls in ((self.front, False), (secure, True)):
+                    with self.subTest(tls=tls), http_connect(target, tls) as s, s.makefile('rb') as reader:
+                        s.sendall(pipeline)
+                        for _ in range(32):
+                            response(reader, expected=b'ready')
+                        self.assertIn(b'204 No Content', reader.readline())
+                        http.client.parse_headers(reader)
+                        response(reader, expected=b'ready')
+                        self.assertEqual(reader.read(1), b'')
+
     def test_downstream_drain_reuse(self):
         # Resume a large proxy response, then reuse the same stream for a
         # different host and a second proxy request after the write queue drains.
-        shutil.copytree(Path(__file__).resolve().parents[1]/'release/tls', self.root/'tls')
-        secure = port()
-        while secure == self.front:
-            secure = port()
-        self.s.update(tls=True, ip_tls='127.0.0.1', port_tls=secure)
-        self.s['host_default'].update(tls_cert='tls/xtps_cert.pem', tls_key='tls/xtps_key.pem')
+        secure = self.use_https_frontend()
         for packed in (False, True):
             with self.subTest(packed=packed), self.running(packed=packed):
                 for c in (http.client.HTTPConnection('127.0.0.1', self.front, timeout=8),
