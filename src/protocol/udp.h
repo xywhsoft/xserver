@@ -21,7 +21,7 @@ typedef struct XS_UdpRuntime {
 	XS_ListenerSlot*	pListenerSlot;
 	XS_ScriptRuntime*	pScript;
 	xatomic32		tStopping;
-	XS_PMap proxy;
+	XS_PMap* proxy;
 } XS_UdpRuntime;
 
 static void XS_UdpOnReceive(xnetudp* pUdp, const xnetudpmessage* pMsg, ptr pData)
@@ -37,7 +37,7 @@ static void XS_UdpOnReceive(xnetudp* pUdp, const xnetudpmessage* pMsg, ptr pData
 			XS_ScriptRuntime* previous = XS_ScriptEnter(script);
 			script->procEventDgram(script->pHost, pUdp, pMsg);
 			XS_ScriptLeave(previous);
-		} else XS_PDatagramSend(&r->proxy, pUdp, pMsg);
+		} else XS_PDatagramSend(r->proxy, pUdp, pMsg);
 	}
 	XS_GenerationConnectionRelease(generation);
 }
@@ -95,14 +95,16 @@ static bool XS_UdpStartEx(
 		tCfg.ReceiveSize = pServer->RecvLimit;
 	}
 	if ( proxy ) {
-		if ( host->Runtime || !XS_PMapInit(&pRuntime->proxy, pServer, proxy, xrtNetAddrIsUnspecified(&tAddr)) ) {
+		pRuntime->proxy = xrtCalloc(1, sizeof(*pRuntime->proxy));
+		if ( host->Runtime || !pRuntime->proxy ||
+		     !XS_PMapInit(pRuntime->proxy, pServer, proxy, xrtNetAddrIsUnspecified(&tAddr)) ) {
 			snprintf(sErr,iErrCap,"udp server '%s' invalid proxy",pServer->Name);
 			return false;
 		}
 		/* The listener survives reloads. Only recv_limit is immutable.
 		 * Apply max_datagram on each generation after checking truncation. */
 		if ( !pServer->RecvLimit ) tCfg.ReceiveSize=65507;
-		if ( pRuntime->proxy.wildcard ) tCfg.ReceiveMeta=XNET_DGRAM_META_DESTINATION;
+		if ( pRuntime->proxy->wildcard ) tCfg.ReceiveMeta=XNET_DGRAM_META_DESTINATION;
 	}
 	if ( bStartEndpoint ) {
 		XS_ListenerSlot* slot = XS_ListenerSlotCreate(pRuntime, pServer->Generation, NULL, false);
@@ -149,9 +151,11 @@ static void XS_UdpUnit(void* data)
 {
 	XS_UdpRuntime* pRuntime = data;
 	if ( pRuntime == NULL ) return;
-	XS_PUnshare(pRuntime->proxy.group.quota);
-	xrtFree(pRuntime->proxy.group.lanes);
-	xrtFree(pRuntime->proxy.buckets);
+	if ( pRuntime->proxy ) {
+		XS_PUnshare(pRuntime->proxy->group.quota);
+		xrtFree(pRuntime->proxy->buckets);
+		xrtFree(pRuntime->proxy);
+	}
 	XS_ScriptRelease(pRuntime->pScript);
 	xrtFree(pRuntime);
 }

@@ -7,6 +7,7 @@
 typedef struct XS_PDatagram XS_PDatagram;
 typedef struct XS_PMap {
 	XS_PGroup group;
+	XS_PLane lane;
 	XS_PDatagram** buckets;
 	uint32 perIp, maxPacket, rate, used[2];
 	uint64 window;
@@ -39,6 +40,7 @@ struct XS_PDatagram {
 static bool XS_PMapInit(XS_PMap* m,XS_ServerInfo* s,xvalue* options,bool wildcard)
 {
 	m->wildcard=wildcard;
+	m->lane.group=&m->group;
 	uint32 max=s->RecvLimit && s->RecvLimit<65507 ? (uint32)s->RecvLimit : 65507;
 	return XS_PKeys(options,"endpoint max_connections max_per_ip max_datagram packets_per_second idle_timeout") &&
 		XS_PTarget(&m->group,s,options,true) &&
@@ -46,7 +48,7 @@ static bool XS_PMapInit(XS_PMap* m,XS_ServerInfo* s,xvalue* options,bool wildcar
 		XS_PNumber(options,"max_datagram",&m->maxPacket,max,1,max) &&
 		XS_PNumber(options,"packets_per_second",&m->rate,10000,1,10000000) &&
 		XS_PNumber(options,"idle_timeout",&m->group.idleMs,30000,50,3600000) &&
-		XS_PLanes(&m->group) && (m->buckets=xrtCalloc(1024,sizeof(*m->buckets)))!=NULL;
+		(m->buckets=xrtCalloc(1024,sizeof(*m->buckets)))!=NULL;
 }
 
 static bool XS_PPacket(XS_PMap* m,const xnetudpmessage* packet,unsigned direction,uint64 now)
@@ -151,8 +153,9 @@ static const xnetudpevents g_PDatagramEvents={
 static bool XS_PDatagramOpen(XS_PDatagram* d)
 {
 	XS_PGroup* g=&d->map->group;
-	uint32 worker=xrtNetWorkerIndex(xrtNetUdpWorker(d->listener));
-	if ( !XS_PWatchStart(&g->lanes[worker],&d->watch,XS_PExpire) ) return false;
+	XS_PLane* lane=&d->map->lane;
+	lane->index=xrtNetWorkerIndex(xrtNetUdpWorker(d->listener));
+	if ( !XS_PWatchStart(lane,&d->watch,XS_PExpire) ) return false;
 	xnetudpconfig cfg;
 	xrtNetUdpConfigInit(&cfg);
 	cfg.ReceiveSize=d->map->maxPacket;
@@ -161,7 +164,7 @@ static bool XS_PDatagramOpen(XS_PDatagram* d)
 	cfg.SendLimit=XS_P_UDP_BYTES;
 	cfg.SendHighWater=cfg.SendLimit/2;
 	cfg.SendLowWater=cfg.SendLimit/4;
-	d->socket=xrtNetUdpConnect(g->gen->pServer->Engine,&g->endpoint.addr,worker,&cfg,
+	d->socket=xrtNetUdpConnect(g->gen->pServer->Engine,&g->endpoint.addr,lane->index,&cfg,
 		&g_PDatagramEvents,d);
 	if ( d->socket ) return true;
 	XS_PUnwatch(&d->watch);

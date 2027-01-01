@@ -1797,6 +1797,9 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
             service = {'class': 'udp', 'name': 'grams', 'ip': '127.0.0.1', 'port': held.getsockname()[1]}
             self.cfg['services'] = [service]
             service['proxy'] = {'endpoint': f'udp://127.0.0.1:{port(True)}'}
+            service['proxy']['max_per_ip'] = 0
+            self.reject("udp server 'grams' invalid proxy")
+            del service['proxy']['max_per_ip']
             self.reject("udp server 'grams' bind failed")
             del service['proxy']
             service['devfile'] = 'udp.c'
@@ -1896,9 +1899,11 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
 
     def test_udp(self):
         # Each quota must reject a third port without blocking existing mappings.
-        for ip, limit in [('127.0.0.1', 'max_connections'), ('0.0.0.0', 'max_connections'),
-                          ('127.0.0.1', 'max_per_ip'), ('0.0.0.0', 'max_per_ip')]:
-            with self.subTest(ip=ip, limit=limit), socket.socket(type=socket.SOCK_DGRAM) as back:
+        cases = [(ip, limit, False) for ip in ('127.0.0.1', '0.0.0.0')
+                 for limit in ('max_connections', 'max_per_ip')]
+        for ip, limit, packed in cases + [('127.0.0.1', 'max_per_ip', True)]:
+            self.cfg['engine']['workers'] = 8 if packed else 2
+            with self.subTest(ip=ip, limit=limit, packed=packed), socket.socket(type=socket.SOCK_DGRAM) as back:
                 back.bind(('127.0.0.1', 0))
                 back.settimeout(1)
                 p = port(True)
@@ -1906,7 +1911,7 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
                            limit: 2, 'idle_timeout': 300, 'max_datagram': 32}
                 self.cfg['services'] = [{'name': 'udp', 'class': 'udp', 'ip': ip,
                                          'port': p, 'proxy': options}]
-                with self.running(), contextlib.ExitStack() as stack:
+                with self.running(packed=packed), contextlib.ExitStack() as stack:
                     a, b, c = [stack.enter_context(socket.socket(type=socket.SOCK_DGRAM)) for _ in range(3)]
                     for s in [a, b, c]:
                         s.connect(('127.0.0.1', p))
@@ -1928,7 +1933,12 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
                     self.assertEqual(back.recvfrom(64), (b'next', first))
                     time.sleep(.42)
                     c.send(b'after')
-                    self.assertEqual(back.recv(64), b'after')
+                    data, peer = back.recvfrom(64)
+                    self.assertEqual(data, b'after')
+                    c.send(b'')
+                    self.assertEqual(back.recvfrom(64), (b'', peer))
+                    back.sendto(b'', peer)
+                    self.assertEqual(c.recv(64), b'')
 
     def test_tcp(self):
         class Echo(socketserver.StreamRequestHandler):
