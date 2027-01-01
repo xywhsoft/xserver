@@ -18,6 +18,8 @@
 #ifdef _WIN32
 #include <mstcpip.h>
 #include <versionhelpers.h>
+#else
+#include <errno.h>
 #endif
 
 #include "../sdk/xsbase.h"
@@ -1411,10 +1413,15 @@ static XS_HttpHostHdrs* XS_HttpHdrCacheBuild(
 	}
 	pHdrs->pRoot = xrtRootOpen(sRoot);
 	if ( pHdrs->pRoot == NULL ) {
-		/* 站点 VFS 单文件模式：磁盘根缺失不阻断装配——
-		 * 请求期 XS_HttpTryFile 以包内条目兜底（pRoot 留空） */
-		if ( !XS_VfsActive() ) {
-			const xerror* pError = xrtGetError();
+		/* 只有磁盘目录缺失才能回退包内。XERR_NOT_FOUND 还包含 ENOTDIR 等错误。 */
+		const xerror* pError = xrtGetError();
+		int code = xrtErrorSystemCode(pError);
+#ifdef _WIN32
+		bool missing = code == ERROR_PATH_NOT_FOUND || code == ERROR_FILE_NOT_FOUND;
+#else
+		bool missing = code == ENOENT;
+#endif
+		if ( !XS_VfsActive() || !missing ) {
 			const char* sMessage = pError != NULL ? xrtErrorMessage(pError) : NULL;
 
 			snprintf(sErr, iErrCap, "http host '%s' cannot open static root '%s'%s%s",

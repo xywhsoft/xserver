@@ -237,6 +237,12 @@ def check(exe: Path) -> None:
         hosts[0]["static"]["index"] = []
         hosts[0]["static"]["error_pages"]["404"] = "index.html"
         disk_config.write_text(json.dumps(config), encoding="utf-8")
+        # A file occupying the disk root must reject startup and reload.
+        blocked = run / "alternate"
+        blocked.write_bytes(b"not a directory")
+        invalid = subprocess.run([str(packed)], cwd=site, capture_output=True, timeout=10)
+        assert invalid.returncode != 0 and b"cannot open static root" in invalid.stdout, invalid.stdout
+        blocked.unlink()
         with subprocess.Popen([str(packed)], cwd=site, stdout=subprocess.DEVNULL,
                               stderr=subprocess.STDOUT) as cold:
             try:
@@ -252,6 +258,10 @@ def check(exe: Path) -> None:
                 assert get(port, "/config") == (200, "disk")
                 assert get(port, "/") == (404, "alternate index")
                 assert get(port, "/", "h1.local") == (200, "default index")
+                blocked.write_bytes(b"not a directory")
+                reload_site(port, "all", "failed")
+                assert get(port, "/") == (404, "alternate index")
+                blocked.unlink()
                 hosts[0]["static"]["index"] = ["index.html", 123]
                 disk_config.write_text(json.dumps(config), encoding="utf-8")
                 reload_site(port, "all", "failed")
