@@ -42,7 +42,8 @@ class Backend(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_HEAD(self):
-        self.wfile.write(b'HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n')
+        size = (1 << 64) - 1 if self.path == '/head-max' else 999
+        self.wfile.write(b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n' % size)
 
     def do_GET(self):
         if self.path == '/empty':
@@ -1340,8 +1341,9 @@ XS_RequestResult RequestProc(XS_HttpReq* req) {
     def test_framing(self):
         with self.running():
             c = self.client()
-            r, body = self.get('/head', c, method='HEAD')
-            self.assertEqual((r.status, r.headers.get('Content-Length'), body), (200, '999', b''))
+            for path, size in [('/head', '999'), ('/head-max', '18446744073709551615')]:
+                r, body = self.get(path, c, method='HEAD')
+                self.assertEqual((r.status, r.headers.get('Content-Length'), body), (200, size, b''))
             self.assertEqual(self.get('/empty', c)[0].status, 204)
             self.assertEqual(self.get('/fragment', c)[1], b'abc')
             with self.assertRaises(http.client.IncompleteRead):

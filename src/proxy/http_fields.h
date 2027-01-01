@@ -100,7 +100,7 @@ static bool XS_PFraming(xstrbuf* b, const xhttp1head* h, xhttp1bodyplan plan)
 	if ( plan.Mode==XHTTP1_BODY_CHUNKED || plan.Mode==XHTTP1_BODY_CLOSE )
 		return XS_PADD(b,"Transfer-Encoding: chunked\r\n");
 	if ( (h->Flags&XHTTP1_CONTENT_LENGTH) && h->Status!=204 && (!h->Status || h->Status>=200) )
-		return xrtStrBufAppendFormat(b,"Content-Length: %llu\r\n",(unsigned long long)h->ContentLength);
+		return XS_PADD(b,"Content-Length: ") && XS_PAppendUInt(b,h->ContentLength,10) && XS_PADD(b,"\r\n");
 	return true;
 }
 
@@ -131,7 +131,7 @@ static bool XS_PResponseHead(xstrbuf* b, xhttp1head* h, xhttp1bodyplan plan, boo
 	XS_PRoute* route,XS_PBackend* peer)
 {
 	return xrtStrBufReserve(b,h->Bytes>1024 ? 1024 : h->Bytes) &&
-		xrtStrBufAppendFormat(b,"HTTP/1.1 %u ",(unsigned)h->Status) &&
+		XS_PADD(b,"HTTP/1.1 ") && XS_PAppendUInt(b,h->Status,10) && XS_PADD(b," ") &&
 		xrtStrBufAppend(b,h->Reason) && XS_PADD(b,"\r\n") && XS_PFields(b,h,route,peer) &&
 		(h->Status!=101 || XS_PADD(b,"Connection: Upgrade\r\nUpgrade: websocket\r\n")) &&
 		XS_PFraming(b,h,plan) && (!close || XS_PADD(b,"Connection: close\r\n")) && XS_PADD(b,"\r\n");

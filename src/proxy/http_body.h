@@ -11,6 +11,13 @@ typedef struct {
 
 #define XS_PADD(buf,s) xrtStrBufAppend(buf,XRT_STR_LITERAL(s))
 
+static bool XS_PAppendUInt(xstrbuf* b, uint64 value, uint32 base)
+{
+	char text[21]; /* Decimal uint64 and its terminator. */
+	size_t n;
+	return xrtUIntWrite(value,base,text,sizeof(text),&n,0) && xrtStrBufAppend(b,xrtStrViewN(text,n));
+}
+
 /* A contiguous read-only view is valid until consume/read-more. Rebuild
  * the outgoing bytes in owned storage before calling either transport. */
 static cbytes XS_PSnapshot(const xnetbuf* input, unsigned char* scratch, size_t n, bool writable)
@@ -83,7 +90,7 @@ static int XS_PBody(XS_PWire src, xhttp1body* body, size_t window,
 	bool chunk=body->Mode==XHTTP1_BODY_CHUNKED || body->Mode==XHTTP1_BODY_CLOSE;
 	xstrbuf* b=&out->bytes;
 	if ( payload ) {
-		if ( chunk && !xrtStrBufAppendFormat(b,"%x\r\n",(unsigned)payload) ) return -1;
+		if ( chunk && (!XS_PAppendUInt(b,payload,16) || !XS_PADD(b,"\r\n")) ) return -1;
 		if ( !xrtStrBufAppend(b,xrtStrViewN((const char*)view,payload)) ||
 		     (chunk && !XS_PADD(b,"\r\n")) ) return -1;
 	}
