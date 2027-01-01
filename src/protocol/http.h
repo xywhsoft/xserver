@@ -249,8 +249,10 @@ static bool XS_HttpPinHead(XS_HttpRecord* pRec, xnetspan span, xhttp1errorinfo* 
  * 响应写出（静态层与错误页专用；业务响应由脚本自建）
  * ============================================================ */
 
-static bool XS_HttpRespond(XS_HttpRecord* r, uint16 status, const char* type,
-	uint64 length, const xhttpfield* extra, size_t count)
+typedef enum { XS_HTTP_SEND_FAILED, XS_HTTP_SENT_HEAD, XS_HTTP_SENT_BOTH } XS_HttpSent;
+
+static XS_HttpSent XS_HttpRespond(XS_HttpRecord* r, uint16 status, const char* type,
+	uint64 length, const xhttpfield* extra, size_t count, const void* body)
 {
 	unsigned char local[2048];
 	unsigned char* head = local;
@@ -258,7 +260,7 @@ static bool XS_HttpRespond(XS_HttpRecord* r, uint16 status, const char* type,
 	size_t used = 0, size = sizeof(local), extraBytes = 0;
 	char text[32];
 	size_t digits;
-	if ( !xrtUIntWrite(length, 10, text, sizeof(text), &digits, 0) ) return false;
+	if ( !xrtUIntWrite(length, 10, text, sizeof(text), &digits, 0) ) return XS_HTTP_SEND_FAILED;
 	fields[used++] = (xhttpfield){XRT_STR_LITERAL("Content-Length"), xrtStrViewN(text, digits)};
 	if ( type ) fields[used++] = (xhttpfield){XRT_STR_LITERAL("Content-Type"), xrtStrView(type)};
 	for ( size_t i = 0; i < count; ++i ) {
@@ -277,15 +279,23 @@ static bool XS_HttpRespond(XS_HttpRecord* r, uint16 status, const char* type,
 	 * 只有可能装不下时才让 XRT 预先校验并计算精确大小。 */
 	if ( extraBytes > sizeof(local) - 256 &&
 	     !xrtHttp1ResponseWrite(version, status, reason, fields, used, NULL, 0, &size) )
-		return false;
+		return XS_HTTP_SEND_FAILED;
 	if ( size > sizeof(local) ) {
 		head = xrtMalloc(size);
-		if ( !head ) return false;
+		if ( !head ) return XS_HTTP_SEND_FAILED;
 	}
-	bool ok = xrtHttp1ResponseWrite(version, status, reason, fields, used, head, size, &size) &&
-		XS_HttpSend(&r->tReg, head, size) == XNET_RESULT_OK;
+	bool ok = xrtHttp1ResponseWrite(version, status, reason, fields, used, head, size, &size);
+	/* 小正文借用栈上剩余空间。额度在检查后仍可能变化，AGAIN 未入队，可单发头部。 */
+	if ( ok && body && length && r->tReg.pTcp && head == local &&
+	     length <= sizeof(local) - size && size + length <= xrtNetStreamWritable(r->tReg.pTcp) ) {
+		memcpy(head + size, body, (size_t)length);
+		xnetresult sent = xrtNetStreamSend(r->tReg.pTcp, head, size + (size_t)length);
+		if ( sent == XNET_RESULT_OK ) return XS_HTTP_SENT_BOTH;
+		if ( sent != XNET_RESULT_AGAIN ) return XS_HTTP_SEND_FAILED;
+	}
+	if ( ok ) ok = XS_HttpSend(&r->tReg, head, size) == XNET_RESULT_OK;
 	if ( head != local ) xrtFree(head);
-	return ok;
+	return ok ? XS_HTTP_SENT_HEAD : XS_HTTP_SEND_FAILED;
 }
 
 static const char* XS_HttpMime(const char* sName);
@@ -466,42 +476,40 @@ static void XS_HttpResume(XS_HttpRecord* r)
 	}
 }
 
-/* 接管磁盘句柄，内存视图仍归 VFS。两类发送源共用发送状态 和终态。 */
-static bool XS_HttpSendFileData(XS_HttpRecord* pRec, xfile hFile, const unsigned char* pMem, uint64 iSize)
+/* 磁盘和包使用相同的响应头及完成语义。非空 file 在这里移交或关闭。 */
+static void XS_HttpServeFile(XS_HttpRecord* r, uint16 status, const char* name,
+	uint64 size, xfile file, const unsigned char* mem)
 {
-	int iPreviousPhase = pRec->iPhase;
-	if ( iPreviousPhase == XS_HTTP_FILE || !iSize || (!hFile && !pMem) ) {
-		if ( hFile ) xrtClose(hFile);
-		return false;
-	}
-	pRec->hSendFile = hFile;
-	pRec->pSendMem = pMem;
-	pRec->iSendRemaining = iSize;
-	pRec->iPhase = XS_HTTP_FILE;
-	int iPump = XS_HttpPumpFileData(pRec);
-	if ( iPump != 0 ) {
-		XS_HttpFileStateReset(pRec);
-		pRec->iPhase = iPreviousPhase;
-	} else XS_HttpPause(pRec);
-	return iPump >= 0;
-}
-
-/* 磁盘和包使用相同的响应头及完成语义。非空 hFile 在这里移交或关闭。 */
-static void XS_HttpServeFile(XS_HttpRecord* pRec, uint16 iStatus, const char* sName,
-	uint64 iSize,
-	xfile hFile, const unsigned char* pMem)
-{
-	const XS_HttpHostHdrs* pSite = pRec->pRuntime->arrHdrCache[pRec->iSite];
-	const char* type = iStatus != 200 && !strchr(sName, '.') ?
-		"text/html; charset=utf-8" : XS_HttpMime(sName);
-	bool headOnly = pRec->tHead.MethodCode == XHTTP_METHOD_HEAD;
-	if ( !XS_HttpRespond(pRec, iStatus, type, iSize, pSite->arrFields, pSite->iCount) ) {
-		pRec->bKeepAlive = false;
-	} else if ( !headOnly && iSize ) {
-		if ( !XS_HttpSendFileData(pRec, hFile, pMem, iSize) ) pRec->bKeepAlive = false;
+	const XS_HttpHostHdrs* site = r->pRuntime->arrHdrCache[r->iSite];
+	const char* type = status != 200 && !strchr(name, '.') ?
+		"text/html; charset=utf-8" : XS_HttpMime(name);
+	bool headOnly = r->tHead.MethodCode == XHTTP_METHOD_HEAD;
+	int phase = r->iPhase;
+	XS_HttpSent sent = XS_HttpRespond(r, status, type, size, site->arrFields, site->iCount,
+		headOnly ? NULL : mem);
+	if ( !sent || headOnly || !size || phase == XS_HTTP_FILE ) {
+		if ( file ) xrtClose(file);
+		if ( !sent || phase == XS_HTTP_FILE ) r->bKeepAlive = false;
 		return;
 	}
-	if ( hFile ) xrtClose(hFile);
+
+	/* 合并发送也要等队列排空，才能继续流水线或关闭连接。 */
+	if ( sent == XS_HTTP_SENT_BOTH ) {
+		XS_RegistryTouch(&r->tReg);
+		r->bSendQueuedAll = true;
+	} else {
+		r->hSendFile = file;
+		r->pSendMem = mem;
+		r->iSendRemaining = size;
+	}
+	r->iPhase = XS_HTTP_FILE;
+	int result = XS_HttpPumpFileData(r);
+	if ( !result ) XS_HttpPause(r);
+	else {
+		XS_HttpFileStateReset(r);
+		r->iPhase = phase;
+		if ( result < 0 ) r->bKeepAlive = false;
+	}
 }
 
 static int XS_HttpVfsEntry(XS_HttpRecord* pRec, const char* sRel)
@@ -564,9 +572,10 @@ static void XS_HttpErrorPage(XS_HttpRecord* pRec, uint16 iStatus)
 		"<!DOCTYPE html><html><head><title>%u</title></head><body><h1>%u</h1><hr>xs</body></html>",
 		(unsigned)iStatus, (unsigned)iStatus);
 	bool headOnly = pRec->tHead.MethodCode == XHTTP_METHOD_HEAD;
-	if ( !XS_HttpRespond(pRec, iStatus, "text/html; charset=utf-8", (uint64)iLen, NULL, 0) ||
-	     (!headOnly &&
-	      XS_HttpSend(&pRec->tReg, arrBody, (size_t)iLen) != XNET_RESULT_OK) ) {
+	XS_HttpSent sent = XS_HttpRespond(pRec, iStatus, "text/html; charset=utf-8", (uint64)iLen,
+		NULL, 0, headOnly ? NULL : arrBody);
+	if ( !sent || (sent == XS_HTTP_SENT_HEAD && !headOnly &&
+	     XS_HttpSend(&pRec->tReg, arrBody, (size_t)iLen) != XNET_RESULT_OK) ) {
 		pRec->bKeepAlive = false;
 	}
 }
@@ -1221,7 +1230,7 @@ static void XS_HttpProcess(XS_HttpRecord* pRec)
 			if ( status == 503 ) {
 				/* 预算不足时避免加载自定义大错误页。 */
 				xhttpfield closeField = {XRT_STR_LITERAL("Connection"), XRT_STR_LITERAL("close")};
-				(void)XS_HttpRespond(pRec, 503, NULL, 0, &closeField, 1);
+				(void)XS_HttpRespond(pRec, 503, NULL, 0, &closeField, 1, NULL);
 			} else XS_HttpErrorPage(pRec, (uint16)status);
 			XS_HttpFinishRequest(pRec, true);
 			return;

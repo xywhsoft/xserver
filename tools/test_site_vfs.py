@@ -61,6 +61,25 @@ def check_mime(source: str) -> None:
                       f"status={response.status} type={actual}")
 
 
+def check_file_pipeline(port: int, secure: bool, files: dict[int, bytes]) -> None:
+    # With these .bin headers, 1967 bytes exactly fill a 2048-byte response.
+    cases = [("GET", 1967), ("HEAD", 1967), ("GET", 1968), ("GET", 0), ("GET", 1)] * 8
+    with contextlib.ExitStack() as stack:
+        sock = stack.enter_context(socket.create_connection(("127.0.0.1", port), timeout=8))
+        if secure:
+            sock = stack.enter_context(ssl._create_unverified_context().wrap_socket(sock))
+        reader = stack.enter_context(sock.makefile("rb"))
+        requests = [f"{method} /{n}.bin HTTP/1.1\r\nHost: h.local\r\n" for method, n in cases]
+        requests[-1] += "Connection: close\r\n"
+        sock.sendall("".join(req + "\r\n" for req in requests).encode())
+        for method, n in cases:
+            assert reader.readline().startswith(b"HTTP/1.1 200 ")
+            assert int(http.client.parse_headers(reader)["Content-Length"]) == n
+            if method == "GET":
+                assert reader.read(n) == files[n]
+        check(f"{'TLS' if secure else 'TCP'} packed file pipeline and final close", reader.read(1) == b"")
+
+
 def run_xs(exe: Path, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
     return subprocess.run([str(exe), *args], capture_output=True, text=True,
                          encoding="utf-8", errors="replace", timeout=120,
@@ -388,6 +407,9 @@ def main() -> int:
             "{ (void)req; return XS_FALLBACK; }\n", encoding="utf-8")
         large = bytes(range(256)) * 16384
         (www2 / "large.bin").write_bytes(large)
+        files = {n: large[:n] for n in (0, 1, 1967, 1968)}
+        for n, data in files.items():
+            (www2 / f"{n}.bin").write_bytes(data)
         for name in MIME_CASES:
             (www2 / name).write_bytes(name.encode())
         with socket.socket() as tls_sock:
@@ -421,6 +443,8 @@ def main() -> int:
         try:
             check("server up without disk root", wait_up(PORT))
             check_mime("packed")
+            check_file_pipeline(PORT, False, files)
+            check_file_pipeline(tls_port, True, files)
             conn = http.client.HTTPSConnection("127.0.0.1", tls_port, timeout=8,
                                                 context=ssl._create_unverified_context())
             try:
